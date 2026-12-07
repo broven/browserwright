@@ -291,3 +291,145 @@ def test_facade_target_create_sniffer_tracks_requests_and_skips_hot_path(
     before = loads_calls
     sniff_u2c('{"id":100,"result":{}}')
     assert loads_calls == before
+
+
+def test_facade_target_create_sniffer_caps_and_expires_pending_ids(monkeypatch):
+    """Unanswered Target.createTarget requests are capped by max_pending and
+    expired after ttl_s so memory and hot-path parsing stay bounded."""
+    seen: list[str] = []
+    now = [100.0]
+    sniff_c2u, sniff_u2c = _make_target_create_sniffer(
+        seen.append, max_pending=2, ttl_s=10.0, clock=lambda: now[0],
+    )
+
+    # Exceed max_pending=2: id=1 is evicted, ids 2 and 3 remain.
+    for rid in (1, 2, 3):
+        sniff_c2u(json.dumps({"id": rid, "method": "Target.createTarget", "params": {}}))
+    sniff_u2c(json.dumps({"id": 1, "result": {"targetId": "T1"}}))
+    sniff_u2c(json.dumps({"id": 2, "result": {"targetId": "T2"}}))
+    assert seen == ["T2"]
+
+    # Advance past ttl_s=10.0: id=3 expires before json.loads runs on u->c.
+    now[0] += 11.0
+    real_loads = json.loads
+    loads_calls = 0
+
+    def counting_loads(raw):
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(raw)
+
+    monkeypatch.setattr("browserwright.daemon.server.facade.json.loads",
+                        counting_loads)
+    sniff_u2c(json.dumps({"id": 3, "result": {"targetId": "T3"}}))
+    assert seen == ["T2"]
+    assert loads_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_cold_end_session_closes_temp_connection_on_cancel_and_error(
+    monkeypatch,
+):
+    """Cold attach end_session opens a temporary upstream connection to close
+    owned tabs; cancelling or failing during Target.getTargets must still
+    close that temporary connection without leaking websocket/tasks."""
+    from types import SimpleNamespace
+
+    rows = {
+        "s1": {"id": "s1", "backend": "cdp", "owner": "attach",
+               "runtime": {"current_target_id": "a-1"}},
+    }
+    monkeypatch.setattr("browserwright.session_registry.get", rows.get)
+
+    # Variant A: open() succeeds, Target.getTargets hangs and caller cancels.
+    closed_reasons: list[str] = []
+    entered_get_targets = asyncio.Event()
+
+    up = CdpUpstream(
+        _noop, _noop, cfg=SimpleNamespace(), session_id="s1", owns_browser=False,
+    )
+
+    async def fake_open(ws_url=None, *, timeout=None):
+        up._ws = object()  # type: ignore[assignment]
+        up._owned_targets.add("a-1")
+
+    async def fake_close(*, code=1000, reason=""):
+        closed_reasons.append(reason)
+        up._ws = None
+
+    async def hanging_cmd(method, params=None, session_id=None, timeout=10.0):
+        if method == "Target.getTargets":
+            entered_get_targets.set()
+            await asyncio.Future()
+        raise AssertionError(method)
+
+    up.open = fake_open  # type: ignore[method-assign]
+    up.close = fake_close  # type: ignore[method-assign]
+    up.send_command = hanging_cmd  # type: ignore[method-assign]
+
+    task = asyncio.create_task(up.end_session("s1"))
+    await entered_get_targets.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed_reasons == ["end_session"]
+    assert up._ws is None
+
+    # Variant B: open() succeeds, Target.getTargets raises ConnectionError.
+    closed_reasons_b: list[str] = []
+    up_b = CdpUpstream(
+        _noop, _noop, cfg=SimpleNamespace(), session_id="s1", owns_browser=False,
+    )
+
+    async def fake_open_b(ws_url=None, *, timeout=None):
+        up_b._ws = object()  # type: ignore[assignment]
+        up_b._owned_targets.add("a-1")
+
+    async def fake_close_b(*, code=1000, reason=""):
+        closed_reasons_b.append(reason)
+        up_b._ws = None
+
+    async def failing_cmd(method, params=None, session_id=None, timeout=10.0):
+        if method == "Target.getTargets":
+            raise ConnectionError("ws dropped mid-enumeration")
+        raise AssertionError(method)
+
+    up_b.open = fake_open_b  # type: ignore[method-assign]
+    up_b.close = fake_close_b  # type: ignore[method-assign]
+    up_b.send_command = failing_cmd  # type: ignore[method-assign]
+
+    res = await up_b.end_session("s1")
+    assert res["ok"] is False
+    assert res["partial"] is True
+    assert res["failed"] == ["a-1"]
+    assert closed_reasons_b == ["end_session"]
+    assert up_b._ws is None
+
+    # Variant C: open() partially sets _ws then gets cancelled mid-reseed
+    # (before open() returns) -> temporary connection is still closed.
+    closed_reasons_c: list[str] = []
+    entered_reseed = asyncio.Event()
+    up_c = CdpUpstream(
+        _noop, _noop, cfg=SimpleNamespace(), session_id="s1", owns_browser=False,
+    )
+
+    async def partial_open(ws_url=None, *, timeout=None):
+        up_c._ws = object()  # type: ignore[assignment]
+        entered_reseed.set()
+        await asyncio.Future()
+
+    async def fake_close_c(*, code=1000, reason=""):
+        closed_reasons_c.append(reason)
+        up_c._ws = None
+
+    up_c.open = partial_open  # type: ignore[method-assign]
+    up_c.close = fake_close_c  # type: ignore[method-assign]
+
+    task_c = asyncio.create_task(up_c.end_session("s1"))
+    await entered_reseed.wait()
+    task_c.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_c
+    assert closed_reasons_c == ["end_session"]
+    assert up_c._ws is None
+

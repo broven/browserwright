@@ -58,6 +58,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qs, urlparse
 
@@ -758,8 +759,16 @@ class PlaywrightFacade:
             return
 
 
+_CREATE_SNIFF_TTL_S = 60.0
+_CREATE_SNIFF_MAX_PENDING = 128
+
+
 def _make_target_create_sniffer(
     on_target_created: Callable[[str], None],
+    *,
+    max_pending: int = _CREATE_SNIFF_MAX_PENDING,
+    ttl_s: float = _CREATE_SNIFF_TTL_S,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[Callable[[Any], None], Callable[[Any], None]]:
     """Return read-only `(sniff_c2u, sniff_u2c)` callbacks for `/cdp` raw
     passthrough.
@@ -768,9 +777,20 @@ def _make_target_create_sniffer(
     `result.targetId` without rewriting any frame. Cheap on the hot path:
     client→upstream frames without the substring `Target.createTarget` and
     upstream→client frames when no create is pending (or lacking `"id"`) are
-    never JSON-parsed.
+    never JSON-parsed. Pending ids are bounded by `max_pending` and expire
+    after `ttl_s` so unanswered requests cannot grow memory or keep parsing
+    enabled for the life of the connection.
     """
-    pending: set[int | str] = set()
+    pending: dict[int | str, float] = {}
+
+    def _prune(now: float) -> None:
+        cutoff = now - ttl_s
+        while pending:
+            oldest_id = next(iter(pending))
+            if pending[oldest_id] < cutoff or len(pending) > max_pending:
+                del pending[oldest_id]
+            else:
+                break
 
     def sniff_c2u(raw: Any) -> None:
         if isinstance(raw, str):
@@ -789,9 +809,15 @@ def _make_target_create_sniffer(
                 and msg.get("method") == "Target.createTarget"):
             req_id = msg.get("id")
             if isinstance(req_id, (int, str)) and not isinstance(req_id, bool):
-                pending.add(req_id)
+                now = clock()
+                pending.pop(req_id, None)
+                pending[req_id] = now
+                _prune(now)
 
     def sniff_u2c(raw: Any) -> None:
+        if not pending:
+            return
+        _prune(clock())
         if not pending:
             return
         if isinstance(raw, str):
@@ -813,7 +839,7 @@ def _make_target_create_sniffer(
             return
         if cid not in pending:
             return
-        pending.discard(cid)
+        pending.pop(cid, None)
         result = msg.get("result")
         if isinstance(result, dict):
             tid = result.get("targetId")

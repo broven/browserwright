@@ -496,15 +496,20 @@ class CdpUpstream:
         self._keepalive_task = asyncio.create_task(keep_alive(
             self._ws, label=f"{self.backend_name} upstream"))
         if lifecycle:
-            # Tell Chrome to gossip about all targets so the router can keep
-            # its target table without the client having to enable it.
             try:
-                await self.send_command(
-                    "Target.setDiscoverTargets", {"discover": True})
-            except Exception as e:
-                logger.warning("setDiscoverTargets failed: %r", e)
-            if self._scopes_targets:
-                await self._reseed_owned_targets()
+                # Tell Chrome to gossip about all targets so the router can keep
+                # its target table without the client having to enable it.
+                try:
+                    await self.send_command(
+                        "Target.setDiscoverTargets", {"discover": True})
+                except Exception as e:
+                    logger.warning("setDiscoverTargets failed: %r", e)
+                if self._scopes_targets:
+                    await self._reseed_owned_targets()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self.close(reason="open_aborted"))
+                raise
 
     async def _launch_browser(self) -> None:
         """Launch the Chrome a ``--create`` session owns: a dedicated process
@@ -907,59 +912,62 @@ class CdpUpstream:
                 "backend": self.backend_name,
             }
 
+        was_closed = self._ws is None
         opened_for_teardown = False
-        if self._ws is None and self._cfg is not None:
-            remaining = budget_left()
-            if remaining is not None and remaining <= 0:
-                pending = sorted(self._owned_targets | ({seed} if seed else set()))
-                return {
-                    "ok": False,
-                    "partial": True,
-                    "timedOut": True,
-                    "closed": [],
-                    "failed": pending,
-                    "unknown": pending,
-                    "kept": [],
-                    "backend": self.backend_name,
-                }
-            try:
-                open_timeout = (min(10.0, remaining)
-                                if remaining is not None else 10.0)
-                await self.open(timeout=open_timeout)
-                opened_for_teardown = True
-            except asyncio.TimeoutError:
-                pending = sorted(self._owned_targets | ({seed} if seed else set()))
-                return {
-                    "ok": False,
-                    "partial": True,
-                    "timedOut": True,
-                    "closed": [],
-                    "failed": pending,
-                    "unknown": pending,
-                    "kept": [],
-                    "backend": self.backend_name,
-                }
-            except Exception as e:  # noqa: BLE001 — external browser already gone
-                logger.info(
-                    "end_session(%s): external browser unreachable (%r); "
-                    "no attached tabs to close", session_id, e)
-                self._owned_targets.clear()
-                return {
-                    "ok": True,
-                    "partial": False,
-                    "timedOut": False,
-                    "closed": [],
-                    "failed": [],
-                    "unknown": [],
-                    "kept": [],
-                    "backend": self.backend_name,
-                }
-
         closed: list[str] = []
         failed: list[str] = []
         unknown: list[str] = []
         timed_out = False
         try:
+            if self._ws is None and self._cfg is not None:
+                remaining = budget_left()
+                if remaining is not None and remaining <= 0:
+                    pending = sorted(
+                        self._owned_targets | ({seed} if seed else set()))
+                    return {
+                        "ok": False,
+                        "partial": True,
+                        "timedOut": True,
+                        "closed": [],
+                        "failed": pending,
+                        "unknown": pending,
+                        "kept": [],
+                        "backend": self.backend_name,
+                    }
+                try:
+                    open_timeout = (min(10.0, remaining)
+                                    if remaining is not None else 10.0)
+                    await self.open(timeout=open_timeout)
+                    opened_for_teardown = True
+                except asyncio.TimeoutError:
+                    pending = sorted(
+                        self._owned_targets | ({seed} if seed else set()))
+                    return {
+                        "ok": False,
+                        "partial": True,
+                        "timedOut": True,
+                        "closed": [],
+                        "failed": pending,
+                        "unknown": pending,
+                        "kept": [],
+                        "backend": self.backend_name,
+                    }
+                except Exception as e:  # noqa: BLE001 — external browser already gone
+                    logger.info(
+                        "end_session(%s): external browser unreachable (%r); "
+                        "no attached tabs to close", session_id, e)
+                    self._owned_targets.clear()
+                    return {
+                        "ok": True,
+                        "partial": False,
+                        "timedOut": False,
+                        "closed": [],
+                        "failed": [],
+                        "unknown": [],
+                        "kept": [],
+                        "backend": self.backend_name,
+                    }
+
             targets_to_close = sorted(self._owned_targets)
             if targets_to_close:
                 remaining = budget_left()
@@ -996,6 +1004,20 @@ class CdpUpstream:
                         "ok": False,
                         "partial": True,
                         "timedOut": True,
+                        "closed": [],
+                        "failed": targets_to_close,
+                        "unknown": targets_to_close,
+                        "kept": [],
+                        "backend": self.backend_name,
+                    }
+                except ConnectionError as e:
+                    logger.warning(
+                        "end_session(%s): popup refresh lost connection: %r",
+                        session_id, e)
+                    return {
+                        "ok": False,
+                        "partial": True,
+                        "timedOut": False,
                         "closed": [],
                         "failed": targets_to_close,
                         "unknown": targets_to_close,
@@ -1055,9 +1077,9 @@ class CdpUpstream:
                 closed.append(target_id)
                 self._forget_target(target_id)
         finally:
-            if opened_for_teardown:
+            if opened_for_teardown or (was_closed and self._ws is not None):
                 with contextlib.suppress(Exception):
-                    await self.close(reason="end_session")
+                    await asyncio.shield(self.close(reason="end_session"))
 
         ok = not failed and not timed_out
         return {
