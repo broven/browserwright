@@ -27,7 +27,7 @@ async def test_old_tab_takes_no_tap_or_navigation_while_the_switch_stops_it():
         switch = asyncio.create_task(workspace.live.switch_to_session_tab("b"))
         await asyncio.wait_for(old.stop_entered.wait(), timeout=2)
         # The phone still shows A; its tap and URL must not reach A any more.
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         with pytest.raises(RuntimeError):
             workspace.live.dispatch_navigate("https://evil.example/")
         await workspace.drain()
@@ -184,7 +184,7 @@ async def test_old_tab_takes_no_tap_while_the_new_tab_channel_is_still_opening()
         switch = asyncio.create_task(workspace.live.switch_to_session_tab("c"))
         try:
             await asyncio.wait_for(entered.wait(), timeout=2)
-            assert workspace.live.dispatch_tap(10, 10, "a") is False
+            assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
             await workspace.drain()
         finally:
             gate.set()
@@ -210,7 +210,7 @@ async def test_abandoned_auto_switch_never_restores_a_tab_that_left_the_session(
         shown.resume_stop.set()
         await workspace.drain()
         assert workspace.live._channel is not shown, "restored a tab that left the session"
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         assert _clicks(shown) == []
     finally:
         await workspace.close()
@@ -233,7 +233,7 @@ async def test_cancelled_switch_restores_the_healthy_previous_tab():
         await workspace.live.refresh_tabs()
         assert workspace.live.target_id == "a"
         assert workspace.live._channel is old
-        assert workspace.live.dispatch_tap(10, 10, "a") is True
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is True
         assert workspace.live._streaming, "poll did not restart the stream"
     finally:
         await workspace.close()
@@ -310,10 +310,10 @@ async def test_tab_leaving_during_the_stop_is_not_regranted_input_after_an_aband
         shown.resume_stop.set()
         await workspace.drain()
         # Before any poll re-queries membership, A must not be re-granted input.
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         await workspace.live.refresh_tabs()
         assert workspace.live.target_id == "b"
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         await workspace.drain()
         assert _clicks(shown) == []
     finally:
