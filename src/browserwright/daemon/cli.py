@@ -152,8 +152,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_restart = sub.add_parser(
         "restart",
-        help=("restart the daemon after an upgrade: the LaunchAgent if one is "
-              "installed, else the CLI-owned `serve`"))
+        help=("restart the daemon after an upgrade: the installed service "
+              "(LaunchAgent plist / systemd unit) if there is one, else the "
+              "CLI-owned `serve`"))
     p_restart.add_argument("--timeout", type=float, default=5.0,
                            help="seconds to wait for the replacement daemon to "
                                 "come up and report its version")
@@ -352,8 +353,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # and is reachable on the same socket across reboots.
     p_inst = sub.add_parser(
         "install",
-        help=("register the single global daemon as a macOS LaunchAgent "
-              "(auto-start + KeepAlive)"))
+        help=("register the single global daemon as an OS service — a macOS "
+              "LaunchAgent or a Linux systemd user unit (auto-start + restart)"))
     p_inst.add_argument("--backend", choices=names(), default=None,
                         help=argparse.SUPPRESS)
     p_inst.add_argument("--extension-port", type=int, default=None, metavar="N",
@@ -365,18 +366,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help=("bind the Playwright facade on this host (default 127.0.0.1 / "
               "loopback). Set a Tailscale/LAN IP or 0.0.0.0 to reach the "
               "installed daemon's facade from another machine. With --force "
-              "and no flag, the installed plist's value is kept; pass "
+              "and no flag, the installed service's value (LaunchAgent plist / "
+              "systemd unit) is kept; pass "
               "--facade-host '' to go back to loopback only."))
     p_inst.add_argument("--force", action="store_true",
-                        help="replace an existing LaunchAgent with the same name")
+                        help="replace an existing service unit (LaunchAgent "
+                             "plist / systemd unit) with the same name")
 
     sub.add_parser(
         "uninstall",
-        help="remove the LaunchAgent (stops auto-start)")
+        help="remove the OS service unit (stops auto-start)")
 
     p_ls = sub.add_parser(
         "list",
-        help="enumerate installed LaunchAgents + running daemon instances")
+        help="enumerate the installed service unit + running daemon instance")
     p_ls.add_argument("--json", action="store_true",
                       help="emit JSON instead of pretty text")
 
@@ -1226,50 +1229,70 @@ def _forwarding_handler(spec: _Forward):
     return handler
 
 
-# ---- LaunchAgent service (macOS) -------------------------------------------
-#
-# The operations live in `launchagent.py`; these three handlers only translate
-# its return values / LaunchAgentError into stdout, stderr and exit codes.
+# ---- service registration (LaunchAgent on macOS, systemd user on Linux) ----
+
+
+def _service_module():
+    """The platform's service backend: ``launchagent`` or ``systemd_unit``.
+
+    One place decides this, so the handlers and `list`/`doctor` cannot disagree.
+    Anything else (Windows) is *not* silently treated as macOS: the selected
+    module's own guard refuses loudly.
+    """
+    from . import launchagent, systemd_unit
+
+    if sys.platform.startswith("linux"):
+        return systemd_unit
+    return launchagent
+
+
+def _is_systemd(svc) -> bool:
+    from . import systemd_unit
+    return svc is systemd_unit
 
 
 def _cmd_install(args, cfg: Config) -> int:
-    from . import launchagent
+    svc = _service_module()
 
     def op() -> dict:
         # Platform first: on Linux the `--backend` warning would be noise on top
-        # of a hard "macOS-only" refusal.
-        launchagent.require_darwin("install")
+        # of a hard "unsupported" refusal.
+        if _is_systemd(svc):
+            svc.require_linux("install")
+        else:
+            svc.require_darwin("install")
         if getattr(args, "backend", None):
             print("warning: `browserwright-daemon install --backend` is "
-                  "ignored; the LaunchAgent runs the single global daemon and "
+                  "ignored; the service runs the single global daemon and "
                   "session backends route per session", file=sys.stderr)
-        return launchagent.install(
+        return svc.install(
             extension_port=args.extension_port,
             facade_host=getattr(args, "facade_host", None),
             facade_port=getattr(args, "facade_port", None),
             force=args.force,
         )
 
-    return _launchagent_cmd(op)
+    return _service_cmd(op)
 
 
 def _cmd_uninstall(args, cfg: Config) -> int:
-    from . import launchagent
-    return _launchagent_cmd(launchagent.uninstall)
+    return _service_cmd(_service_module().uninstall)
 
 
 def _cmd_restart(args, cfg: Config) -> int:
-    from . import launchagent
-    return _launchagent_cmd(lambda: launchagent.restart(
+    svc = _service_module()
+    return _service_cmd(lambda: svc.restart(
         cfg, force=args.force, timeout=args.timeout))
 
 
-def _launchagent_cmd(op) -> int:
-    """Run a `launchagent` operation; print its report or its error."""
+def _service_cmd(op) -> int:
+    """Run a service operation; print its report or its error."""
     from .launchagent import LaunchAgentError
+    from .systemd_unit import SystemdUnitError
+
     try:
         report = op()
-    except LaunchAgentError as e:
+    except (LaunchAgentError, SystemdUnitError) as e:
         print(f"error: {e}", file=sys.stderr)
         return e.exit_code
     print(json.dumps(report, sort_keys=True))
@@ -1277,16 +1300,20 @@ def _launchagent_cmd(op) -> int:
 
 
 def _cmd_list(args, cfg: Config) -> int:
-    """Report the single global daemon: whether it's installed as a
-    LaunchAgent and whether it's running on the socket."""
-    from . import launchagent
-    plist_path = launchagent.plist_path()
-    installed = plist_path.exists()
-    service = "launchagent" if installed else "manual"
+    """Report the single global daemon: whether it's installed as an OS
+    service (LaunchAgent or systemd user unit) and whether it's running."""
+    svc = _service_module()
+    systemd = _is_systemd(svc)
+    service_path = svc.unit_path() if systemd else svc.plist_path()
+    installed = service_path.exists()
+    service = "manual"
+    if installed:
+        service = "systemd" if systemd else "launchagent"
     running_pid = _ipc_ping()
     info = {
         "service": service,
-        "plist": str(plist_path) if installed else None,
+        "unit" if service == "systemd" else "plist":
+            str(service_path) if installed else None,
         "running": running_pid is not None,
         "pid": running_pid,
     }

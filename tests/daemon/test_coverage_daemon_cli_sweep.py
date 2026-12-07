@@ -90,6 +90,11 @@ def test_status_list_and_stop_error_branches(monkeypatch, capsys, tmp_path):
     assert cli._cmd_status(_ns(json=False), Config(),
                            probe=_DeadProbe(Config())) == 2
     monkeypatch.setattr(launchagent, "plist_path", lambda: tmp_path / "absent.plist")
+    # Linux dispatches `list` to the systemd backend, so pin that path too —
+    # otherwise the test reads the developer's real user unit (#151).
+    from browserwright.daemon import systemd_unit
+    monkeypatch.setattr(systemd_unit, "unit_path",
+                        lambda: tmp_path / "absent.service")
     monkeypatch.setattr(cli, "_ipc_ping", lambda: None)
     assert cli._cmd_list(_ns(json=False), Config()) == 0
 

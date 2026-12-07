@@ -83,6 +83,14 @@ dir = "{{config_root}}"
 # three wrong.
 run = "uv run pytest tests/daemon/test_issue57_launchctl_semantics.py -m launchd -q"
 
+[tasks."test:systemd"]
+description = "Linux-only: exercise install/restart/uninstall against a throwaway systemd --user unit (#151)"
+dir = "{{config_root}}"
+# Needs a running user manager: locally with linger on; in CI under
+# ubuntu-latest after `loginctl enable-linger` and `XDG_RUNTIME_DIR` is set.
+# The unit name is `bw-test-<random>.service` and is always removed again.
+run = "uv run pytest -m systemd tests/daemon/test_systemd_real.py -v"
+
 [tasks."test:e2e"]
 description = "Real-Chrome + unpacked-extension E2E (needs Chrome for Testing; opt-in)"
 dir = "{{config_root}}"

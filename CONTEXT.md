@@ -154,17 +154,19 @@ was replaced — there is nothing left to replace.
 
 ### daemon ownership
 Which process owns the single **endpoint**: `launchd` (an installed LaunchAgent
-plist runs `serve`, ADR-0012 rules 1–3) or `cli` (the CLI started the same
-`serve` detached — `browserwright-daemon restart` / `serve`, or
-`daemon_lifecycle.ensure`'s on-demand spawn — with no plist anywhere). Both are
-supported modes; `restart` works in both, takes the plist case through launchd
-unchanged, and reports which one it bounced (`owner`).
+plist runs `serve`, ADR-0012 rules 1–3), `systemd` (the same, via a Linux
+systemd user unit — identical meaning, identical contract), or `cli` (the CLI
+started the same `serve` detached — `browserwright-daemon restart` / `serve`, or
+`daemon_lifecycle.ensure`'s on-demand spawn — with no service unit anywhere).
+All three are supported modes; `restart` works in all of them, takes the
+service-owned case through launchd/systemd unchanged, and reports which one it
+bounced (`owner`).
 
 **Trap:** this is not the **owner** above, which is about *browsers*. This one
 is about the *daemon process*, and it is what decides where durable bind config
-lives: in the plist's `ProgramArguments` (launchd-owned) or in the config file
-(`--config`, else `$BD_CONFIG`, else `$BS_HOME/config.toml`) — where a flag the
-plist passes still tops the file.
+lives: in the plist's `ProgramArguments` / unit's `ExecStart` (service-owned) or
+in the config file (`--config`, else `$BD_CONFIG`, else `$BS_HOME/config.toml`)
+— where a flag the service passes still tops the file.
 
 ### downstream
 Everything that connects **into** the daemon: the CLI, the skill client, a

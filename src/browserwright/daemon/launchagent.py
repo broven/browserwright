@@ -3,9 +3,9 @@
 The daemon was originally a one-shot ``serve`` subprocess, but the "zero manual
 ops after install" extension flow needs it to be a *service*: started at login,
 restarted on crash, reachable on the same socket across reboots. On macOS that
-primitive is a LaunchAgent. Linux/systemd-user support is deferred (nobody has
-hit it on this codebase yet); the three verbs refuse loudly off darwin rather
-than pretending.
+primitive is a LaunchAgent; on Linux it is a systemd user unit
+(:mod:`systemd_unit`). The three verbs refuse loudly on a platform with neither
+rather than pretending.
 
 There is exactly one global daemon, so there is exactly one label and one
 plist — no per-instance name (``BD_NAME`` is retired; see CONTEXT.md).
@@ -23,20 +23,25 @@ import time
 from pathlib import Path
 from xml.sax.saxutils import escape as _xml_escape
 
-from .errors import UserError
+# The platform-neutral pieces are shared with systemd_unit via service_common.
+# They are imported under the module's historical private names so existing
+# call sites and tests (which monkeypatch e.g. ``launchagent.LOG_DIR`` or
+# ``launchagent._live_daemon_version``) keep working unchanged.
+from .service_common import (
+    ENV_PATH as _ENV_PATH,
+    LOG_DIR,
+    daemon_log_tail as _daemon_log_tail,
+    live_daemon_version as _live_daemon_version,
+    resolve_daemon_bin,
+    restart_endpoint,
+    restart_failure_message as _shared_restart_failure_message,
+    session_states_text as _session_states_text,
+    version_from_program,
+)
 
 
 #: The single global daemon's LaunchAgent label.
 LABEL = "com.browserwright-daemon"
-
-#: Where the daemon's stdout/stderr land. Created by :func:`install` before
-#: ``launchctl load``, because launchd will not create it for us.
-LOG_DIR = "~/.cache/browserwright-daemon/logs"
-
-#: PATH handed to the daemon. LaunchAgents inherit almost nothing, and the
-#: daemon spawns Chrome, so both Homebrew layouts (Intel + Apple Silicon) are
-#: on it. Constant — never interpolated from user input, so never escaped.
-_ENV_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 
 
 class LaunchAgentError(Exception):
@@ -48,13 +53,16 @@ class LaunchAgentError(Exception):
 
 
 def require_darwin(verb: str) -> None:
-    """Raise unless we're on macOS. ``verb`` names the offending subcommand."""
+    """Raise unless we're on macOS. ``verb`` names the offending subcommand.
+
+    Linux is served by :mod:`systemd_unit`; this guard is only the last-resort
+    refusal for platforms with neither manager.
+    """
     if sys.platform == "darwin":
         return
-    hint = ("; for Linux run `browserwright-daemon serve` from a systemd-user "
-            "unit yourself for now") if verb == "install" else ""
     raise LaunchAgentError(
-        f"`{verb}` is macOS-only (LaunchAgent){hint}", 1)
+        f"`{verb}` is unavailable here: this platform has neither a macOS "
+        "LaunchAgent nor a Linux systemd user unit", 1)
 
 
 def plist_dir() -> Path:
@@ -67,25 +75,6 @@ def plist_path() -> Path:
 
 def is_installed() -> bool:
     return plist_path().exists()
-
-
-def resolve_daemon_bin() -> str:
-    """Absolute path to the ``browserwright-daemon`` console script.
-
-    The plist needs it fully qualified — LaunchAgents don't inherit the user's
-    shell PATH, so a bare name would never resolve.
-    """
-    import shutil
-    path = shutil.which("browserwright-daemon")
-    if path:
-        return path
-    candidate = Path(sys.prefix) / "bin" / "browserwright-daemon"
-    if candidate.exists():
-        return str(candidate)
-    raise UserError(
-        "browserwright-daemon binary not found on PATH; "
-        "install it via pip/uv before running `browserwright-daemon install`"
-    )
 
 
 def build_plist(*, extension_port: int | None,
@@ -382,37 +371,7 @@ def expected_version(path: Path, fallback: str) -> str:
     installed version (which is exactly the drift issue #57 is about), and from a
     checkout it is whatever the global install provides.
     """
-    program = plist_program(path)
-    if not program:
-        return fallback
-    import subprocess
-
-    try:
-        proc = subprocess.run([program, "version"], capture_output=True,
-                              text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return fallback
-    if proc.returncode != 0:
-        return fallback
-    # `browserwright-daemon version` prints "browserwright-daemon X.Y.Z".
-    parts = proc.stdout.strip().split()
-    return parts[-1] if parts else fallback
-
-
-def _live_daemon_version(cfg) -> str | None:
-    """The version the *running* daemon reports, or None if nothing answers.
-
-    Deliberately the relay's `/__status__` and not the binary on disk: the whole
-    of issue #57 is the gap between those two answers.
-    """
-    from .relay_status import fetch_json
-
-    host, port = cfg.backends.extension.resolved_host_port()
-    payload = fetch_json(host, port, timeout=1.0)
-    if not payload:
-        return None
-    version = payload.get("daemon_version")
-    return str(version) if version else None
+    return version_from_program(plist_program(path), fallback)
 
 
 def _stop_incumbent(timeout: float) -> dict:
@@ -731,78 +690,19 @@ def _cli_owned_failure_message(*, before_pid: int | None,
             f"command will not signal that one.")
 
 
-def _daemon_log_tail(lines: int = 12) -> str:
-    """Last lines of the daemon's own log file — the CLI-owned daemon's channel."""
-    from . import _ipc
-
-    return _ipc.log_tail(lines)
-
-
-def restart_endpoint(cfg):
-    """The endpoint `restart` diagnoses: THIS command's configured port.
-
-    Wildcards and specific remote binds are reached locally through the
-    co-bound loopback listener; a configured loopback/hostname is used
-    verbatim. The port must come from this command's ``cfg``, never a stale
-    global endpoint state file belonging to another dev instance (ADR-0012
-    rule 6).
-    """
-    from ..daemon_url import DaemonEndpoint
-    from .config import LOOPBACK_HOST, needs_loopback_cobind
-
-    host = str(getattr(cfg, "facade_host", LOOPBACK_HOST) or LOOPBACK_HOST)
-    probe_host = LOOPBACK_HOST if (
-        needs_loopback_cobind(host) or host in ("0.0.0.0", "::", "::0", "*")) else host
-    port = int(cfg.resolved_facade_port())
-    return DaemonEndpoint(url=f"http://{probe_host}:{port}",
-                          explicit=True, source="restart_config")
-
-
-def _session_states_text(cfg) -> str:
-    """Per-session recovery states from the running daemon, one line each,
-    for the restart refusal. Empty when the daemon cannot be asked."""
-    from . import restart_guard
-    snap = restart_guard._fetch_snapshot(cfg, timeout=2.0)  # noqa: SLF001
-    rows = (snap or {}).get("sessions") or []
-    lines = []
-    for row in rows:
-        rec = row.get("recovery") or {}
-        if rec:
-            lines.append(f"  - session {row.get('session_id')}: {rec.get('state')}"
-                         + (f" ({rec.get('reason')})" if rec.get("reason") else ""))
-    return ("Session states:\n" + "\n".join(lines) + "\n") if lines else ""
-
-
 def _restart_failure_message(*, before: dict, after: dict,
                              live_version: str | None,
                              expected: str, timeout: float) -> str:
-    """Name the specific way the restart failed, not just "it failed".
-
-    Each branch below was a real observed outcome in issue #57, and they call
-    for different fixes — collapsing them into one message is how the original
-    bug stayed invisible for a whole release.
-    """
-    pid_after = after.get("pid")
-    if not after.get("loaded"):
-        return ("restart failed: the LaunchAgent job is not loaded after "
-                "`launchctl load`. Re-run `browserwright-daemon install "
-                "--force`.")
-    if pid_after is None:
-        tail = _log_tail()
-        hint = f"\nLast daemon log lines:\n{tail}" if tail else ""
-        return (f"restart failed: the job is loaded but has no running process "
-                f"(state={after.get('state')!r}). The daemon exited on startup; "
-                f"launchd does not revive a non-zero exit.{hint}")
-    if pid_after == before.get("pid"):
-        tail = _log_tail()
-        hint = f"\nLast daemon log lines:\n{tail}" if tail else ""
-        return (f"restart failed: pid {pid_after} is unchanged after "
-                f"{timeout:g}s — nothing was replaced.{hint}")
-    if live_version is None:
-        return (f"restart failed: a new process started (pid {pid_after}) but "
-                f"nothing answered `/__status__` within {timeout:g}s.")
-    return (f"restart failed: a new process started (pid {pid_after}) but the "
-            f"daemon answering `/__status__` reports {live_version}, not "
-            f"{expected}. Either it is still loading old code, or the relay "
-            f"port is held by a daemon that is not ours (issue #44 B) — this "
-            f"command will not signal that one.")
+    """Name the specific way the LAUNCHD restart failed; shared text in common."""
+    return _shared_restart_failure_message(
+        before=before, after=after, live_version=live_version,
+        expected=expected, timeout=timeout,
+        not_loaded=("restart failed: the LaunchAgent job is not loaded after "
+                    "`launchctl load`. Re-run `browserwright-daemon install "
+                    "--force`."),
+        no_pid_template=("restart failed: the job is loaded but has no running "
+                         "process (state={state!r}). The daemon exited on "
+                         "startup; launchd does not revive a non-zero exit."
+                         "{hint}"),
+        log_tail=_log_tail,
+    )

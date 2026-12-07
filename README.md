@@ -62,8 +62,18 @@ and keeps the single daemon endpoint at:
 http://127.0.0.1:19990        # override with --facade-host / --facade-port
 ```
 
-Linux currently does not auto-install a service; run `browserwright-daemon serve`
-from your own systemd-user unit or process supervisor.
+On Linux the same three verbs manage a **systemd user unit** at
+`${XDG_CONFIG_HOME:-~/.config}/systemd/user/browserwright-daemon.service`:
+
+```bash
+browserwright-daemon install      # listen on :19990, start now, enable at login
+browserwright-daemon restart      # replace the process; verifies the new version
+browserwright-daemon uninstall    # disable + remove the unit
+```
+
+Linger must be on for the user unit to keep running without an interactive
+login (`loginctl enable-linger "$USER"`). Without a unit installed the daemon
+stays CLI-owned, and `browserwright session new` starts one on demand.
 
 The browser extension is intentionally not part of the PyPI packaging contract:
 it ships through the **Chrome Web Store** and installs from there like any
