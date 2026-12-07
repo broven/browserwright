@@ -721,6 +721,85 @@ def test_commit_from_old_tab_is_rejected_after_popup_switch(
         _cli(["session", "end", sid], e2e_cdp_daemon)
 
 
+def test_focus_ring_top_uses_the_jpeg_width_scale_with_offset_top_40(
+    e2e_cdp_daemon, kb_site, takeover_phone,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "kb-ring-offset")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Keyboard ring geometry")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_editables_pipeline(phone, sid, e2e_cdp_daemon)
+            phone.capture_input_wire()
+            phone.tap_remote(500, 330)
+            phone.page.wait_for_function("() => Boolean(window.__bwTestSocket)")
+            phone.page.evaluate("""() => {
+                const socket = window.__bwTestSocket;
+                const receive = socket.onmessage;
+                socket.onmessage = function(event) {
+                    if (typeof event.data === 'string') {
+                        const msg = JSON.parse(event.data);
+                        if (msg.type === 'frame') {
+                            msg.metadata.offsetTop = 40;
+                            event = new MessageEvent('message', {data: JSON.stringify(msg)});
+                        }
+                    }
+                    return receive.call(this, event);
+                };
+            }""")
+            rect = phone.editable_matching(type="password")
+            phone.tap_editable(type="password")
+            phone.page.wait_for_function("() => window.__bwTakeover.lastFrameMeta.offsetTop === 40")
+            geometry = phone.page.evaluate("""remote => {
+                const img = document.getElementById('live-frame');
+                const fit = window.bwTakeoverGeom.fittedImageRect(img.getBoundingClientRect(),
+                    img.naturalWidth, img.naturalHeight);
+                const width = window.__bwTakeover.lastFrameMeta.deviceWidth;
+                return {expectedTop: fit.top + remote.y * fit.width / width,
+                    top: document.getElementById('proxy-focus-ring').getBoundingClientRect().top};
+            }""", rect)
+            assert geometry["top"] == pytest.approx(geometry["expectedTop"], abs=1)
+            phone.hand_back()
+            phone.wait_for_ws_closed()
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+def test_keyboard_button_flushes_a_deferred_plain_tap_before_paste(
+    e2e_cdp_daemon, kb_site, takeover_phone,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "kb-button-order")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Keyboard button tap order")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_editables_pipeline(phone, sid, e2e_cdp_daemon)
+            phone.capture_input_wire()
+            point = phone.remote_to_client(500, 330)
+            phone.page.evaluate("""([x, y]) => {
+                const stage = document.getElementById('live-stage');
+                for (const type of ['pointerdown', 'pointerup']) {
+                    stage.dispatchEvent(new PointerEvent(type, {bubbles: true,
+                        pointerId: 2, pointerType: 'touch', button: 0, clientX: x, clientY: y}));
+                }
+                document.getElementById('keyboard-btn').click();
+                const data = new DataTransfer(); data.setData('text/plain', 'queued-paste');
+                document.getElementById('proxy-input').dispatchEvent(new ClipboardEvent('paste',
+                    {clipboardData: data, bubbles: true, cancelable: true}));
+            }""", point)
+            phone.page.wait_for_timeout(350)
+            kinds = [msg["type"] for msg in phone.input_wire() if msg["type"] in ("tap", "insert")]
+            assert kinds == ["tap", "insert"]
+            phone.hand_back()
+            phone.wait_for_ws_closed()
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
 # ---- 7. Secret hygiene: typed text never reaches logs or disk -------------
 
 

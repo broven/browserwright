@@ -674,15 +674,15 @@
     const fitted = geom.fittedImageRect(imgRect, natW, natH);
     if (!fitted || fitted.width <= 0 || fitted.height <= 0) return null;
     const dw = Number(meta.deviceWidth) || Number(natW) || 0;
-    const dh = Number(meta.deviceHeight) || Number(natH) || 0;
-    const ot = Math.max(0, Number(meta.offsetTop) || 0);
-    if (dw <= 0 || dh <= 0) return null;
-    const effH = Math.max(1, dh - ot);
+    if (dw <= 0) return null;
+    // Match tap geometry: JPEG row zero is remote y=0. offsetTop is only
+    // DevTools display chrome, and both axes use the width-derived DIP scale.
+    const scale = fitted.width / dw;
     return {
-      left: fitted.left + (rect.x / dw) * fitted.width,
-      top: fitted.top + ((rect.y - ot) / effH) * fitted.height,
-      width: (rect.w / dw) * fitted.width,
-      height: (rect.h / effH) * fitted.height,
+      left: fitted.left + rect.x * scale,
+      top: fitted.top + rect.y * scale,
+      width: rect.w * scale,
+      height: rect.h * scale,
     };
   }
 
@@ -901,6 +901,9 @@
     });
     keyboardBtn.addEventListener("click", function (ev) {
       ev.stopPropagation();
+      // A canvas/hidden editor may only acquire remote focus through that
+      // deferred click. Preserve tap-before-text order for the manual path too.
+      flushPendingTap();
       // Default text proxy for canvas editors / cross-origin frames (E3).
       focusProxy(null, null);
     });
