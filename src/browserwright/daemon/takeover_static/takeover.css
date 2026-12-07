@@ -240,6 +240,43 @@ h1 {
   border: 1px solid var(--border);
 }
 
+/* #155: summons the proxy input for canvas editors / cross-origin frames. */
+.keyboard-btn {
+  position: fixed;
+  left: 12px;
+  bottom: calc(12px + env(safe-area-inset-bottom));
+  z-index: 10;
+  padding: 6px 12px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  border-radius: 999px;
+  background: rgba(15, 17, 23, 0.85);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+/* #155: hidden-but-focusable proxy input. It must never be display:none or
+ * visibility:hidden (iOS would not raise the keyboard), must stay >=16px so
+ * iOS does not zoom the page, and must not intercept taps meant for the live
+ * frame (pointer-events:none); it is positioned over the tapped field. */
+.proxy-input {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  opacity: 0.01;
+  font-size: 16px;
+  pointer-events: none;
+  z-index: 3;
+}
+
 .no-frames-hint {
   position: absolute;
   inset: 0;

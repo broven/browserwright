@@ -31,6 +31,8 @@
   const dialogInputEl = document.getElementById("js-dialog-input");
   const dialogCancelBtn = document.getElementById("js-dialog-cancel");
   const dialogOkBtn = document.getElementById("js-dialog-ok");
+  const proxyInput = document.getElementById("proxy-input");
+  const keyboardBtn = document.getElementById("keyboard-btn");
 
   let expiresAt = Number(root.dataset.expiresAt || "0");
   let currentState = root.dataset.state || "pending";
@@ -50,6 +52,13 @@
   let previousBlobUrl = null;
   let noFramesTimer = null;
   const NO_FRAMES_TIMEOUT_MS = 5000;
+  // Phone keyboard input (#155): remote editable rects and the proxy state.
+  let editables = [];
+  let editablesTargetId = "";
+  let composing = false;
+  let lastCompositionText = "";
+  let compositionEchoTimer = null;
+  let suppressNextDelete = false;
 
   function applyZoomState(next) {
     zoomState = {
@@ -117,6 +126,23 @@
       },
       get zoom() {
         return Object.assign({}, zoomState);
+      },
+      get editables() {
+        return editables.map(function (r) {
+          return Object.assign({}, r);
+        });
+      },
+      get proxy() {
+        if (!proxyInput) return null;
+        const r = proxyInput.getBoundingClientRect();
+        return {
+          active: document.activeElement === proxyInput,
+          type: proxyInput.type,
+          autocomplete: proxyInput.getAttribute("autocomplete"),
+          inputmode: proxyInput.getAttribute("inputmode"),
+          enterkeyhint: proxyInput.getAttribute("enterkeyhint"),
+          rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+        };
       },
       get wsState() {
         return ws ? ws.readyState : WebSocket.CLOSED;
@@ -217,6 +243,7 @@
     if (msg.gone) {
       currentTab = { targetId: "", url: "", title: "" };
       lastFrameTargetId = "";
+      clearEditables();
       resetZoom();
       if (frameImg) frameImg.hidden = true;
       showNoFramesHintNow();
@@ -242,6 +269,7 @@
 
     if (switchedTarget) {
       resetZoom();
+      clearEditables();
       // Wait for a frame from the newly focused tab; show E4 hint if none arrives.
       scheduleNoFramesHint();
     }
@@ -407,6 +435,13 @@
       hideDialogModal();
       if (addressInput) addressInput.disabled = true;
       if (addressGoBtn) addressGoBtn.disabled = true;
+      if (keyboardBtn) keyboardBtn.disabled = true;
+      if (proxyInput) {
+        proxyInput.value = "";
+        proxyInput.blur();
+        proxyInput.disabled = true;
+      }
+      clearEditables();
       if (tabBarEl) {
         tabBarEl.querySelectorAll("button").forEach(function (b) {
           b.disabled = true;
@@ -525,6 +560,257 @@
     });
   }
 
+  // ---- Phone keyboard input (#155): editables, proxy input, IME pipeline --
+
+  function normalizeEditableRect(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const x = Number(raw.x);
+    const y = Number(raw.y);
+    const w = Number(raw.w);
+    const h = Number(raw.h);
+    if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return null;
+    function attr(name) {
+      return typeof raw[name] === "string" ? raw[name] : "";
+    }
+    return {
+      x: x,
+      y: y,
+      w: w,
+      h: h,
+      type: attr("type") || "text",
+      autocomplete: attr("autocomplete"),
+      inputmode: attr("inputmode"),
+      enterkeyhint: attr("enterkeyhint"),
+      disabled: raw.disabled === true,
+      readonly: raw.readonly === true,
+    };
+  }
+
+  function applyEditables(msg) {
+    if (!msg || !Array.isArray(msg.rects)) return;
+    const cleaned = [];
+    for (let i = 0; i < msg.rects.length; i++) {
+      const r = normalizeEditableRect(msg.rects[i]);
+      if (r) cleaned.push(r);
+    }
+    editables = cleaned;
+    editablesTargetId = typeof msg.targetId === "string" ? msg.targetId : "";
+  }
+
+  function clearEditables() {
+    editables = [];
+    editablesTargetId = "";
+  }
+
+  function editableAtRemotePoint(x, y) {
+    // Later DOM nodes win; the daemon returns document order.
+    for (let i = editables.length - 1; i >= 0; i--) {
+      const r = editables[i];
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return r;
+    }
+    return null;
+  }
+
+  function proxyTypeFor(editable) {
+    if (!editable) return "text";
+    if (editable.type === "password") return "password";
+    if (editable.type === "email") return "email";
+    if (editable.type === "tel") return "tel";
+    if (editable.type === "url") return "url";
+    // number/search/textarea/contenteditable -> plain text proxy; inputmode is
+    // mirrored (number without one gets numeric below).
+    return "text";
+  }
+
+  function setOrRemoveAttr(el, name, value) {
+    if (typeof value === "string" && value) el.setAttribute(name, value);
+    else el.removeAttribute(name);
+  }
+
+  function remoteRectToClient(rect, imgRect, meta, natW, natH) {
+    if (!geom || !rect) return null;
+    const fitted = geom.fittedImageRect(imgRect, natW, natH);
+    if (!fitted || fitted.width <= 0 || fitted.height <= 0) return null;
+    const dw = Number(meta.deviceWidth) || Number(natW) || 0;
+    const dh = Number(meta.deviceHeight) || Number(natH) || 0;
+    const ot = Math.max(0, Number(meta.offsetTop) || 0);
+    if (dw <= 0 || dh <= 0) return null;
+    const effH = Math.max(1, dh - ot);
+    return {
+      left: fitted.left + (rect.x / dw) * fitted.width,
+      top: fitted.top + ((rect.y - ot) / effH) * fitted.height,
+      width: (rect.w / dw) * fitted.width,
+      height: (rect.h / effH) * fitted.height,
+    };
+  }
+
+  function focusProxy(editable, clientRect) {
+    if (!proxyInput) return;
+    if (editable) {
+      proxyInput.type = proxyTypeFor(editable);
+      setOrRemoveAttr(proxyInput, "autocomplete", editable.autocomplete);
+      let inputmode = editable.inputmode;
+      if (!inputmode && editable.type === "number") inputmode = "numeric";
+      setOrRemoveAttr(proxyInput, "inputmode", inputmode);
+      setOrRemoveAttr(proxyInput, "enterkeyhint", editable.enterkeyhint);
+    } else {
+      proxyInput.type = "text";
+      setOrRemoveAttr(proxyInput, "autocomplete", "off");
+      setOrRemoveAttr(proxyInput, "inputmode", "");
+      setOrRemoveAttr(proxyInput, "enterkeyhint", "");
+    }
+    proxyInput.value = "";
+    let left = 0;
+    let top = 0;
+    let width = 1;
+    let height = 1;
+    if (clientRect) {
+      left = clientRect.left;
+      top = clientRect.top;
+      width = Math.max(1, clientRect.width);
+      height = Math.max(1, clientRect.height);
+    } else if (stageEl) {
+      const s = stageEl.getBoundingClientRect();
+      left = s.left + s.width / 2;
+      top = s.top + s.height / 2;
+    }
+    // Keep the (invisible) input inside the visual viewport so iOS does not
+    // scroll the takeover page when the keyboard rises.
+    left = Math.max(0, Math.min(window.innerWidth - 1, left));
+    top = Math.max(0, Math.min(window.innerHeight - 1, top));
+    proxyInput.style.left = left + "px";
+    proxyInput.style.top = top + "px";
+    proxyInput.style.width = Math.max(1, Math.min(window.innerWidth - left, width)) + "px";
+    proxyInput.style.height = Math.max(1, Math.min(window.innerHeight - top, height)) + "px";
+    try {
+      // Called synchronously inside the user gesture (iOS requirement).
+      proxyInput.focus();
+    } catch (_err) {
+      // focus can fail on non-interactive documents; taps still click remotely
+    }
+  }
+
+  function sendInsert(text) {
+    if (typeof text !== "string" || !text) return;
+    sendJson({ type: "insert", text: text });
+  }
+
+  function commitProxyText(text) {
+    const value = typeof text === "string" ? text : "";
+    if (!value) return;
+    if (proxyInput) proxyInput.value = "";
+    sendInsert(value);
+  }
+
+  function sendKey(key, shift) {
+    sendJson({ type: "key", key: key, shift: Boolean(shift) });
+  }
+
+  if (proxyInput) {
+    proxyInput.addEventListener("compositionstart", function () {
+      composing = true;
+    });
+    proxyInput.addEventListener("compositionupdate", function () {
+      composing = true;
+    });
+    proxyInput.addEventListener("compositionend", function (ev) {
+      composing = false;
+      const text = ev && typeof ev.data === "string" ? ev.data : "";
+      // An empty compositionend cancels the composition, not a partial commit.
+      proxyInput.value = "";
+      lastCompositionText = text;
+      if (compositionEchoTimer !== null) clearTimeout(compositionEchoTimer);
+      // A composition's native input echo belongs to this event task. A new
+      // commit on a later task may legitimately contain the same text; never
+      // discard it based on a wall-clock window.
+      compositionEchoTimer = setTimeout(function () {
+        lastCompositionText = "";
+        compositionEchoTimer = null;
+      }, 0);
+      commitProxyText(text);
+    });
+    proxyInput.addEventListener("input", function (ev) {
+      if (composing || (ev && ev.isComposing)) return;
+      const inputType =
+        ev && typeof ev.inputType === "string" ? ev.inputType : "";
+      // `insertCompositionText` belongs to the composition path above; clear
+      // any value the browser applied after compositionend so the proxy stays
+      // empty between commits.
+      if (inputType === "insertCompositionText") {
+        proxyInput.value = "";
+        return;
+      }
+      if (inputType && inputType !== "insertText" && inputType !== "insertReplacementText") {
+        proxyInput.value = "";
+        return;
+      }
+      let text = ev && typeof ev.data === "string" ? ev.data : "";
+      if (!text) text = proxyInput.value;
+      if (!text) return;
+      // Some browsers echo the committed composition as a trailing input event.
+      if (inputType !== "insertReplacementText" && text === lastCompositionText) {
+        lastCompositionText = "";
+        proxyInput.value = "";
+        return;
+      }
+      commitProxyText(text);
+    });
+    proxyInput.addEventListener("beforeinput", function (ev) {
+      if (!ev || ev.inputType !== "deleteContentBackward") return;
+      if (composing || ev.isComposing) return;
+      // The keydown path already sent this Backspace.
+      if (suppressNextDelete) {
+        suppressNextDelete = false;
+        ev.preventDefault();
+        return;
+      }
+      // Soft keyboards may swallow the keydown and only emit beforeinput.
+      ev.preventDefault();
+      proxyInput.value = "";
+      sendKey("Backspace", false);
+    });
+    proxyInput.addEventListener("keydown", function (ev) {
+      if (!ev || composing || ev.isComposing) return;
+      if (ev.key === "Backspace") {
+        ev.preventDefault();
+        suppressNextDelete = true;
+        setTimeout(function () {
+          suppressNextDelete = false;
+        }, 0);
+        sendKey("Backspace", ev.shiftKey);
+        return;
+      }
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        sendKey("Enter", ev.shiftKey);
+        return;
+      }
+      if (ev.key === "Tab") {
+        ev.preventDefault();
+        sendKey("Tab", ev.shiftKey);
+      }
+    });
+    proxyInput.addEventListener("paste", function (ev) {
+      if (!ev) return;
+      const dt = ev.clipboardData;
+      const text =
+        dt && typeof dt.getData === "function" ? dt.getData("text") : "";
+      ev.preventDefault();
+      commitProxyText(text);
+    });
+  }
+
+  if (keyboardBtn) {
+    keyboardBtn.addEventListener("pointerdown", function (ev) {
+      ev.stopPropagation();
+    });
+    keyboardBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      // Default text proxy for canvas editors / cross-origin frames (E3).
+      focusProxy(null, null);
+    });
+  }
+
   // ---- Interactive gesture engine: tap, double-tap zoom, pan, pinch -------
 
   const activePointers = new Map();
@@ -540,6 +826,10 @@
   let lastTapTime = 0;
   let lastTapX = 0;
   let lastTapY = 0;
+  // #155: after a tap focuses the proxy, the synthesized mouse events that
+  // follow touchend would focus the body and blur it again. `touchend` is the
+  // cancelable point that suppresses them.
+  let suppressCompatMouse = false;
   const DOUBLE_TAP_MS = 260;
   const DOUBLE_TAP_PX = 28;
   const TAP_MOVE_PX = 10;
@@ -576,6 +866,9 @@
     stageEl.addEventListener("pointerdown", function (ev) {
       if (currentState !== "pending") return;
       if (zoomResetBtn && (ev.target === zoomResetBtn || zoomResetBtn.contains(ev.target))) {
+        return;
+      }
+      if (keyboardBtn && (ev.target === keyboardBtn || keyboardBtn.contains(ev.target))) {
         return;
       }
       if (ev.pointerType === "mouse" && ev.button !== 0) return;
@@ -668,6 +961,37 @@
         const now = Date.now();
         const cx = ev.clientX;
         const cy = ev.clientY;
+        const imgRect = frameImg.getBoundingClientRect();
+        const metaCopy = lastFrameMeta ? Object.assign({}, lastFrameMeta) : {};
+        const natW = frameImg.naturalWidth;
+        const natH = frameImg.naturalHeight;
+        const tid = lastFrameTargetId || currentTab.targetId;
+
+        // #155: hit-test the remote editables locally and focus the proxy
+        // input synchronously, inside this user gesture (iOS only raises the
+        // keyboard then). The remote click goes out immediately (not through
+        // the double-tap delay) so the remote field is focused before any
+        // keyboard input that follows the tap.
+        let editableHandled = false;
+        if (editablesTargetId && editablesTargetId === tid && geom) {
+          const pt = geom.mapClientPointToRemote(
+            cx, cy, imgRect, metaCopy, natW, natH
+          );
+          const hit = pt ? editableAtRemotePoint(pt.x, pt.y) : null;
+          if (hit && !hit.disabled && !hit.readonly) {
+            focusProxy(
+              hit,
+              remoteRectToClient(hit, imgRect, metaCopy, natW, natH)
+            );
+            // Keep the synthesized mouse events (which would blur the proxy
+            // by focusing the body) from undoing the in-gesture focus.
+            suppressCompatMouse = ev.pointerType === "touch";
+            if (noteEl) noteEl.textContent = "";
+            sendJson({ type: "tap", x: pt.x, y: pt.y, targetId: tid });
+            editableHandled = true;
+          }
+        }
+
         const isDoubleTap =
           lastTapTime > 0 &&
           now - lastTapTime < DOUBLE_TAP_MS &&
@@ -688,16 +1012,13 @@
           lastTapTime = now;
           lastTapX = cx;
           lastTapY = cy;
-          const imgRect = frameImg.getBoundingClientRect();
-          const metaCopy = lastFrameMeta ? Object.assign({}, lastFrameMeta) : {};
-          const natW = frameImg.naturalWidth;
-          const natH = frameImg.naturalHeight;
-          const tid = lastFrameTargetId || currentTab.targetId;
-          cancelPendingTap();
-          pendingTapTimer = setTimeout(function () {
-            pendingTapTimer = null;
-            dispatchRemoteTap(cx, cy, imgRect, metaCopy, natW, natH, tid);
-          }, DOUBLE_TAP_MS);
+          if (!editableHandled) {
+            cancelPendingTap();
+            pendingTapTimer = setTimeout(function () {
+              pendingTapTimer = null;
+              dispatchRemoteTap(cx, cy, imgRect, metaCopy, natW, natH, tid);
+            }, DOUBLE_TAP_MS);
+          }
         }
       }
 
@@ -710,6 +1031,15 @@
 
     stageEl.addEventListener("pointerup", onPointerEnd);
     stageEl.addEventListener("pointercancel", onPointerEnd);
+    stageEl.addEventListener(
+      "touchend",
+      function (ev) {
+        if (!suppressCompatMouse) return;
+        suppressCompatMouse = false;
+        ev.preventDefault();
+      },
+      { passive: false }
+    );
   }
 
   // ---- WebSocket connection -----------------------------------------------
@@ -741,6 +1071,8 @@
           renderTabs(msg.tabs);
         } else if (msg.type === "frame") {
           pendingFrameMeta = msg;
+        } else if (msg.type === "editables") {
+          applyEditables(msg);
         } else if (msg.type === "dialog") {
           showDialogModal(msg);
         } else if (msg.type === "dialog-closed") {

@@ -22,6 +22,13 @@ A ``HandoffLiveView`` belongs to each pending handoff, with zero or more viewers
     and JS dialogs (``Page.javascriptDialogOpening`` / ``Closed`` +
     ``Page.handleJavaScriptDialog``, including switching to a non-shown session
     tab that raises a dialog).
+  - Phone keyboard input (#155): an isolated-world collector on the main frame
+    reports the visible editable rects, refreshed on scroll metadata changes,
+    navigation/load and a ~750 ms timer and sent as ``{"type":"editables",...}``
+    only when changed. Taps, ``insert`` (``Input.insertText``) and the
+    Backspace/Enter/Tab whitelist (``Input.dispatchKeyEvent``) share one FIFO
+    worker so a tap's remote focus lands before the text typed after it. Typed
+    text is never logged or persisted.
   - Backpressure: each ``Page.screencastFrame`` is acked with
     ``Page.screencastFrameAck`` **after** handing the frame to every viewer's
     single-slot send queue (slow viewers drop older unsent frames rather than
@@ -38,6 +45,7 @@ import base64
 import contextlib
 import json
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -51,6 +59,63 @@ SCREENCAST_MAX_WIDTH = 1280
 SCREENCAST_MAX_HEIGHT = 1280
 SCREENCAST_EVERY_NTH_FRAME = 1
 TAB_POLL_INTERVAL_S = 0.75
+EDITABLES_POLL_INTERVAL_S = 0.75
+EDITABLES_EVAL_TIMEOUT_S = 3.0
+EDITABLES_WORLD_NAME = "browserwright-editables"
+
+#: The only keys the takeover page may forward (keyboard whitelist, #155).
+#: Maps key -> (DOM ``code``, Windows virtual key code); CDP also uses the
+#: virtual key as ``nativeVirtualKeyCode``.
+KEY_WHITELIST: dict[str, tuple[str, int]] = {
+    "Backspace": ("Backspace", 8),
+    "Enter": ("Enter", 13),
+    "Tab": ("Tab", 9),
+}
+KEY_MODIFIER_SHIFT = 8  # CDP's Input modifier bitmask
+
+#: Collector evaluated in a main-frame isolated world through the page
+#: channel. Returns visible editable elements of the top document as
+#: ``{x,y,w,h,type,autocomplete,inputmode,enterkeyhint,disabled,readonly}``.
+#: Deliberately returns no element handles and never reads field values.
+EDITABLES_JS = r"""
+(() => {
+  const out = [];
+  const NON_EDITABLE_INPUT_TYPES = ["hidden", "button", "submit", "reset", "image"];
+  const round2 = (v) => Math.round(v * 100) / 100;
+  const attr = (el, name) => {
+    const v = el.getAttribute(name);
+    return typeof v === "string" ? v : "";
+  };
+  const candidates = document.querySelectorAll(
+    'input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'
+  );
+  for (const el of candidates) {
+    if (el.tagName === "INPUT" && NON_EDITABLE_INPUT_TYPES.includes(el.type)) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    if (rect.bottom <= 0 || rect.right <= 0) continue;
+    if (rect.top >= window.innerHeight || rect.left >= window.innerWidth) continue;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden") continue;
+    const isFormField = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+    out.push({
+      x: round2(rect.left),
+      y: round2(rect.top),
+      w: round2(rect.width),
+      h: round2(rect.height),
+      type: el.tagName === "INPUT" ? el.type : "text",
+      autocomplete: attr(el, "autocomplete"),
+      inputmode: attr(el, "inputmode"),
+      enterkeyhint: attr(el, "enterkeyhint"),
+      disabled: isFormField
+        ? Boolean(el.disabled)
+        : el.getAttribute("aria-disabled") === "true",
+      readonly: isFormField ? Boolean(el.readOnly) : false,
+    });
+  }
+  return out;
+})()
+"""
 
 OpenChannelFn = Callable[[str, str], Awaitable[PageChannel]]
 ResolveFrontTabFn = Callable[[str], Awaitable[dict[str, str]]]
@@ -204,6 +269,23 @@ class HandoffLiveView:
         self._started = False
         self._streaming = False
         self._gap_announced = False
+        # Editable rects for phone keyboard input (#155). The isolated-world
+        # execution context is tied to one channel generation and re-created
+        # after navigation; the last payload is replayed to joining viewers.
+        self._editables_task: asyncio.Task[None] | None = None
+        self._editables_wake = asyncio.Event()
+        self._editables_doc_gen = 0
+        self._editables_ctx: tuple[int, int, int] | None = None
+        self._last_editables_json: str | None = None
+        self._last_frame_meta_key: tuple[float, ...] | None = None
+        # Taps, inserts and whitelisted keys are serialized through ONE FIFO
+        # worker: a tap's remote click must focus the remote field before the
+        # text typed after it, without blocking the WebSocket reader on a click
+        # that opens a JS dialog.
+        self._action_queue: asyncio.Queue[
+            tuple[int, PageChannel, tuple[Any, ...]]
+        ] = asyncio.Queue()
+        self._action_worker: asyncio.Task[None] | None = None
         self._stopped = False
 
     @property
@@ -350,6 +432,8 @@ class HandoffLiveView:
                     active_dialog = self._open_dialogs.get(self._target_id)
                     if active_dialog is not None:
                         viewer.enqueue_control(json.dumps(active_dialog))
+                    if self._last_editables_json is not None:
+                        viewer.enqueue_control(self._last_editables_json)
                     if self._last_frame is not None:
                         viewer.enqueue_frame(*self._last_frame)
             except BaseException:
@@ -369,6 +453,14 @@ class HandoffLiveView:
             self._viewers.discard(viewer)
             await viewer.stop()
             empty = not self._viewers
+            if empty:
+                collector = self._editables_task
+                self._editables_task = None
+                if collector is not None and not collector.done():
+                    collector.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await collector
+                self._last_editables_json = None
             if empty and self._channel is not None:
                 await self._stop_screencast_locked(self._channel)
                 self._last_frame = None
@@ -455,21 +547,20 @@ class HandoffLiveView:
             await self._refresh_tabs_locked()
 
     def dispatch_tap(self, x: float, y: float, target_id: str) -> bool:
-        """Dispatch a left click at remote CSS coordinates ``(x, y)`` on ``target_id``.
+        """Queue a left click at remote CSS coordinates ``(x, y)`` on ``target_id``.
 
-        Ignores taps whose ``target_id`` is no longer the shown tab. Runs CDP
-        dispatch in a background task so a click that triggers ``alert()`` /
-        ``confirm()`` / ``prompt()`` never blocks the WebSocket reader loop or
-        ``self._lock``.
+        Ignores taps whose ``target_id`` is no longer the shown tab. The tap
+        joins the same FIFO worker as typed text so the click's remote focus
+        lands before the text typed after it, while a click that triggers
+        ``alert()`` / ``confirm()`` / ``prompt()`` never blocks the WebSocket
+        reader loop or ``self._lock``.
         """
         if self._stopped or not target_id or target_id != self._target_id:
             return False
         ch = self._channel
         if ch is None:
             return False
-        gen = self._channel_gen
-        self._spawn_bg(self._run_tap(gen, ch, x, y))
-        return True
+        return self._enqueue_action(("tap", float(x), float(y)), ch=ch)
 
     async def _run_tap(self, gen: int, ch: PageChannel, x: float, y: float) -> None:
         if self._stopped or gen != self._channel_gen:
@@ -517,6 +608,238 @@ class HandoffLiveView:
             )
         else:
             self._tab_poll_wake.set()
+
+    # ---- phone keyboard input (#155) --------------------------------------
+
+    def enqueue_insert(self, text: str) -> bool:
+        """Queue committed text for ``Input.insertText`` on the shown tab."""
+        if not isinstance(text, str) or not text:
+            return False
+        return self._enqueue_action(("insert", text))
+
+    def enqueue_key(self, key: str, shift: bool = False) -> bool:
+        """Queue one whitelisted key for ``Input.dispatchKeyEvent``."""
+        if key not in KEY_WHITELIST:
+            raise ValueError(f"key not in the takeover whitelist: {key!r}")
+        return self._enqueue_action(("key", key, bool(shift)))
+
+    def _enqueue_action(
+        self, action: tuple[Any, ...], *, ch: PageChannel | None = None,
+    ) -> bool:
+        if self._stopped:
+            return False
+        channel = ch if ch is not None else self._channel
+        if channel is None:
+            return False
+        self._action_queue.put_nowait((self._channel_gen, channel, action))
+        if self._action_worker is None or self._action_worker.done():
+            self._action_worker = asyncio.create_task(self._action_worker_loop())
+        return True
+
+    async def _action_worker_loop(self) -> None:
+        """Run queued taps/inserts/keys strictly in order (concurrency 1)."""
+        try:
+            while not self._stopped:
+                gen, ch, action = await self._action_queue.get()
+                if self._stopped or gen != self._channel_gen:
+                    continue
+                try:
+                    if action[0] == "tap":
+                        await self._run_tap(gen, ch, float(action[1]), float(action[2]))
+                    elif action[0] == "insert":
+                        await ch.send(
+                            "Input.insertText", {"text": action[1]}, timeout=10.0,
+                        )
+                    else:
+                        await self._dispatch_key(ch, str(action[1]), bool(action[2]))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001 - e.g. dialog blocks the send
+                    logger.debug(
+                        "live_view(%s): input %s ended (%s)",
+                        self.handoff_id,
+                        action[0],
+                        type(e).__name__,
+                    )
+        except asyncio.CancelledError:
+            raise
+
+    async def _dispatch_key(
+        self, ch: PageChannel, key: str, shift: bool,
+    ) -> None:
+        code, vk = KEY_WHITELIST[key]
+        base: dict[str, Any] = {
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+            "modifiers": KEY_MODIFIER_SHIFT if shift else 0,
+        }
+        await ch.send(
+            "Input.dispatchKeyEvent", {"type": "rawKeyDown", **base}, timeout=10.0,
+        )
+        if key == "Enter":
+            # A ``char`` event carries the newline so forms submit like a real
+            # Enter key press (rawKeyDown alone only fires keydown).
+            await ch.send(
+                "Input.dispatchKeyEvent",
+                {"type": "char", "text": "\r", "unmodifiedText": "\r", **base},
+                timeout=10.0,
+            )
+        await ch.send(
+            "Input.dispatchKeyEvent", {"type": "keyUp", **base}, timeout=10.0,
+        )
+
+    async def refresh_editables(self) -> None:
+        """Collect and broadcast the shown tab's visible editable rects."""
+        if self._stopped or not self._viewers:
+            return
+        ch = self._channel
+        gen = self._channel_gen
+        doc_gen = self._editables_doc_gen
+        target_id = self._target_id
+        if ch is None or not target_id:
+            return
+        ctx_id = await self._ensure_editables_context(gen, doc_gen, ch)
+        if ctx_id is None:
+            return
+        try:
+            res = await ch.send(
+                "Runtime.evaluate",
+                {
+                    "expression": EDITABLES_JS,
+                    "contextId": ctx_id,
+                    "returnByValue": True,
+                },
+                timeout=EDITABLES_EVAL_TIMEOUT_S,
+            )
+        except Exception:
+            # A navigation destroyed the isolated world; recreate on next tick.
+            if self._editables_ctx is not None and self._editables_ctx[:2] == (gen, doc_gen):
+                self._editables_ctx = None
+            raise
+        result = res.get("result") if isinstance(res, dict) else None
+        raw = result.get("value") if isinstance(result, dict) else None
+        if not isinstance(raw, list):
+            return
+        rects = [
+            cleaned for item in raw
+            if isinstance(item, dict)
+            for cleaned in (self._sanitize_editable(item),)
+            if cleaned is not None
+        ]
+        if self._stopped or gen != self._channel_gen or doc_gen != self._editables_doc_gen:
+            return
+        payload = json.dumps({
+            "type": "editables",
+            "targetId": target_id,
+            "rects": rects,
+        })
+        if payload != self._last_editables_json:
+            self._last_editables_json = payload
+            self._broadcast_control(payload)
+
+    @staticmethod
+    def _sanitize_editable(item: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            x = float(item.get("x"))
+            y = float(item.get("y"))
+            w = float(item.get("w"))
+            h = float(item.get("h"))
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in (x, y, w, h)):
+            return None
+        if w <= 0 or h <= 0:
+            return None
+
+        def _attr(name: str) -> str:
+            value = item.get(name)
+            return value if isinstance(value, str) else ""
+
+        return {
+            "x": x,
+            "y": y,
+            "w": w,
+            "h": h,
+            "type": _attr("type") or "text",
+            "autocomplete": _attr("autocomplete"),
+            "inputmode": _attr("inputmode"),
+            "enterkeyhint": _attr("enterkeyhint"),
+            "disabled": bool(item.get("disabled")),
+            "readonly": bool(item.get("readonly")),
+        }
+
+    async def _ensure_editables_context(
+        self, gen: int, doc_gen: int, ch: PageChannel,
+    ) -> int | None:
+        cached = self._editables_ctx
+        if cached is not None and cached[:2] == (gen, doc_gen):
+            return cached[2]
+        try:
+            tree = await ch.send(
+                "Page.getFrameTree", {}, timeout=EDITABLES_EVAL_TIMEOUT_S,
+            )
+        except Exception:  # noqa: BLE001 - retried by the next refresh
+            return None
+        frame_tree = tree.get("frameTree") if isinstance(tree, dict) else None
+        frame = frame_tree.get("frame") if isinstance(frame_tree, dict) else None
+        frame_id = frame.get("id") if isinstance(frame, dict) else None
+        if not isinstance(frame_id, str) or not frame_id:
+            return None
+        if self._stopped or gen != self._channel_gen or doc_gen != self._editables_doc_gen:
+            return None
+        if self._main_frame_id is None:
+            self._main_frame_id = frame_id
+        try:
+            created = await ch.send(
+                "Page.createIsolatedWorld",
+                {
+                    "frameId": frame_id,
+                    "worldName": EDITABLES_WORLD_NAME,
+                    "grantUniveralAccess": False,
+                },
+                timeout=EDITABLES_EVAL_TIMEOUT_S,
+            )
+        except Exception:  # noqa: BLE001 - retried by the next refresh
+            return None
+        ctx_id = created.get("executionContextId") if isinstance(created, dict) else None
+        if not isinstance(ctx_id, int):
+            return None
+        if self._stopped or gen != self._channel_gen or doc_gen != self._editables_doc_gen:
+            return None
+        self._editables_ctx = (gen, doc_gen, ctx_id)
+        return ctx_id
+
+    def _ensure_editables_loop(self) -> None:
+        if self._stopped:
+            return
+        if self._editables_task is None or self._editables_task.done():
+            self._editables_task = asyncio.create_task(self._editables_loop())
+
+    async def _editables_loop(self) -> None:
+        try:
+            while not self._stopped:
+                if not self._viewers:
+                    return
+                try:
+                    await self.refresh_editables()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001 - the loop must survive
+                    logger.debug(
+                        "live_view(%s): editables refresh ended (%s)",
+                        self.handoff_id,
+                        type(e).__name__,
+                    )
+                self._editables_wake.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        self._editables_wake.wait(),
+                        timeout=EDITABLES_POLL_INTERVAL_S,
+                    )
+        except asyncio.CancelledError:
+            raise
 
     def dispatch_navigate(self, url: str) -> None:
         """Navigate the currently shown tab to a pre-validated ``http(s)`` URL."""
@@ -950,6 +1273,12 @@ class HandoffLiveView:
             raise
         return ch
 
+    def _reset_editables_for_target(self) -> None:
+        self._editables_doc_gen += 1
+        self._editables_ctx = None
+        self._last_editables_json = None
+        self._last_frame_meta_key = None
+
     async def _close_target_locked(self, target_id: str) -> None:
         ch = self._channels.get(target_id)
         if ch is None:
@@ -965,6 +1294,7 @@ class HandoffLiveView:
             self._set_streaming(False)
             self._last_frame = None
             self._main_frame_id = None
+            self._reset_editables_for_target()
         # Retain cleanup ownership if this await is cancelled. Handoff end can
         # still find and close every channel, even an interrupted retirement.
         await ch.close()
@@ -1091,6 +1421,7 @@ class HandoffLiveView:
                 self._channel = None
                 self._channel_gen += 1
                 self._last_frame = None
+                self._reset_editables_for_target()
                 # Stop its stream first, so `_streaming` never claims a stream
                 # while no channel is shown (a later restart would no-op).
                 if previous_channel is not None:
@@ -1224,6 +1555,8 @@ class HandoffLiveView:
         )
         self._set_streaming(True)
         logger.debug("live_view(%s): screencast started", self.handoff_id)
+        self._ensure_editables_loop()
+        self._editables_wake.set()
 
     async def _stop_screencast_locked(self, ch: PageChannel) -> None:
         if self._streaming:
@@ -1239,6 +1572,16 @@ class HandoffLiveView:
             poll.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await poll
+        for task in (self._editables_task, self._action_worker):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        self._editables_task = None
+        self._action_worker = None
+        while not self._action_queue.empty():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._action_queue.get_nowait()
         for task in list(self._bg_tasks):
             if not task.done():
                 task.cancel()
@@ -1258,6 +1601,9 @@ class HandoffLiveView:
         self._known_tab_ids.clear()
         self._followed_ids.clear()
         self._last_tabs_json = None
+        self._editables_ctx = None
+        self._last_editables_json = None
+        self._last_frame_meta_key = None
         worker = self._worker_task
         self._worker_task = None
         if worker is not None and not worker.done():
@@ -1307,6 +1653,23 @@ class HandoffLiveView:
                     self._tab_url = new_url
                     self._broadcast_tab()
                     self._update_cached_tab_meta(self._target_id, url=new_url)
+                # The isolated world died with the old document. Retire any
+                # in-flight result too; it must not repopulate this cache.
+                self._editables_doc_gen += 1
+                self._editables_ctx = None
+                if self._last_editables_json is not None:
+                    empty = json.dumps({
+                        "type": "editables", "targetId": self._target_id, "rects": [],
+                    })
+                    if empty != self._last_editables_json:
+                        self._last_editables_json = empty
+                        self._broadcast_control(empty)
+                self._editables_wake.set()
+            return
+        if method == "Page.loadEventFired":
+            self._editables_doc_gen += 1
+            self._editables_ctx = None
+            self._editables_wake.set()
             return
         if method == "Page.navigatedWithinDocument":
             fid = params.get("frameId") if isinstance(params, dict) else None
@@ -1381,6 +1744,19 @@ class HandoffLiveView:
                     "scrollOffsetY": raw_meta.get("scrollOffsetY", 0),
                     "timestamp": raw_meta.get("timestamp"),
                 }
+                # Editables are viewport-relative: any scroll/size/scale change
+                # invalidates them, so refresh as soon as the frame says so.
+                meta_key = (
+                    float(metadata["deviceWidth"] or 0),
+                    float(metadata["deviceHeight"] or 0),
+                    float(metadata["offsetTop"] or 0),
+                    float(metadata["pageScaleFactor"] or 1),
+                    float(metadata["scrollOffsetX"] or 0),
+                    float(metadata["scrollOffsetY"] or 0),
+                )
+                if meta_key != self._last_frame_meta_key:
+                    self._last_frame_meta_key = meta_key
+                    self._editables_wake.set()
                 self._seq += 1
                 header_json = json.dumps({
                     "type": "frame",

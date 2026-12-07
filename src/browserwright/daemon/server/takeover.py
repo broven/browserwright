@@ -13,7 +13,10 @@ Wire format contract (recorded in ADR-0018):
       * ``GET /static/<name>``— packaged JS/CSS assets
   - WebSocket ``GET /h/<id>/ws``:
       * text frames: JSON control messages (``{"type": ...}``)
-      * binary frames: reserved for #159's live screencast frames
+      * binary frames: live screencast frames (#159)
+      * phone keyboard actions (#155): ``insert`` (committed text),
+        ``key`` (Backspace/Enter/Tab only); typed text never enters a log
+        record — the ws handler logs the message type only
       * future vault actions (#157) also travel as ws JSON messages (no POST)
   - Security (ADR-0011): no app-layer auth; the network boundary is the gate,
     paired with an **allowed-host set** checked against ``Host`` on every
@@ -50,7 +53,7 @@ from ..config import (
     needs_loopback_cobind,
 )
 from .handoff import Handoff, HandoffRegistry
-from .live_view import LiveViewManager, LiveViewViewer
+from .live_view import KEY_WHITELIST, LiveViewManager, LiveViewViewer
 
 logger = logging.getLogger(__name__)
 
@@ -299,6 +302,8 @@ class TakeoverServer:
         self.register_ws_handler("handback", self._on_ws_handback)
         self.register_ws_handler("decline", self._on_ws_decline)
         self.register_ws_handler("tap", self._on_ws_tap)
+        self.register_ws_handler("insert", self._on_ws_insert)
+        self.register_ws_handler("key", self._on_ws_key)
         self.register_ws_handler("switch", self._on_ws_switch)
         self.register_ws_handler("navigate", self._on_ws_navigate)
         self.register_ws_handler("dialog-answer", self._on_ws_dialog_answer)
@@ -712,11 +717,15 @@ class TakeoverServer:
             '<img id="live-frame" class="live-frame" draggable="false" alt="Live browser view" hidden>\n'
             '</div>\n'
             '<button type="button" id="zoom-reset" class="zoom-reset" hidden>1&times; Reset</button>\n'
+            '<button type="button" id="keyboard-btn" class="keyboard-btn" aria-label="Show keyboard">Keyboard</button>\n'
             '<div id="no-frames-hint" class="no-frames-hint" hidden>'
             'No picture from the browser. If this is your own Chrome, unlock the Mac / bring Chrome to the front.'
             '</div>\n'
             '<div id="stage-loading" class="stage-loading">Connecting to browser&hellip;</div>\n'
             '</div>\n'
+            '<input id="proxy-input" class="proxy-input" type="text" autocomplete="off" '
+            'autocorrect="off" autocapitalize="off" spellcheck="false" '
+            'aria-hidden="true" tabindex="-1">\n'
             '<div id="action-buttons" class="actions">'
             '<button type="button" data-action="handback">Hand back</button>'
             '<button type="button" data-action="decline">Decline</button>'
@@ -969,6 +978,57 @@ class TakeoverServer:
             return
         # Silently ignore taps whose targetId is no longer the shown tab.
         lv.dispatch_tap(float(x), float(y), target_id)
+
+    async def _on_ws_insert(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        """Committed phone text -> ``Input.insertText`` on the shown tab.
+
+        The text never enters a log line: this handler logs nothing, and the
+        live-view/relay layers log message types and counts only.
+        """
+        text = msg.get("text")
+        if not isinstance(text, str) or not text:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_insert",
+                "message": "insert requires non-empty text",
+            }))
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None or not lv.enqueue_insert(text):
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "live_view_unavailable",
+                "message": "live view is not active",
+            }))
+
+    async def _on_ws_key(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        key = msg.get("key")
+        if not isinstance(key, str) or key not in KEY_WHITELIST:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_key",
+                "message": "key must be one of Backspace, Enter, Tab",
+            }))
+            return
+        shift = msg.get("shift", False)
+        if not isinstance(shift, bool):
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_key",
+                "message": "shift must be a boolean",
+            }))
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None or not lv.enqueue_key(key, shift):
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "live_view_unavailable",
+                "message": "live view is not active",
+            }))
 
     async def _on_ws_switch(
         self, h: Handoff, msg: dict[str, Any], conn: ServerConnection

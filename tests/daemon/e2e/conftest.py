@@ -923,7 +923,7 @@ def daemon_extra_env() -> dict[str, str]:
 
 
 @pytest.fixture
-def e2e_cdp_daemon(e2e_chrome_cdp, e2e_artifacts_dir, daemon_extra_env):
+def e2e_cdp_daemon(e2e_chrome_cdp, e2e_artifacts_dir, daemon_extra_env, request):
     """Spawn the single daemon with a test CDP port for the cdp scenario.
 
     Single-global-daemon: no `--name`. Isolated from the developer's daemon (and
@@ -961,9 +961,30 @@ def e2e_cdp_daemon(e2e_chrome_cdp, e2e_artifacts_dir, daemon_extra_env):
     subprocess.run(["browserwright-daemon", "stop"],
                    capture_output=True, env=env)
 
+    # The serve CLI's -v flag doesn't raise the logger level. The keyboard
+    # privacy case opts in via an indirect "debug" parameter: wrap the daemon's
+    # logging setup, before any WebSocket is created, without a production knob.
+    daemon_entry = [sys.executable, "-m", "browserwright.daemon.cli"]
+    if getattr(request, "param", None) == "debug":
+        daemon_entry = [sys.executable, "-c", (
+            "import logging, sys\n"
+            "from browserwright.daemon.server import listener\n"
+            "from browserwright.daemon.cli import main\n"
+            "wire_logging = listener._wire_logging\n"
+            "def debug_logging():\n"
+            "    wire_logging()\n"
+            "    logging.getLogger().setLevel(logging.DEBUG)\n"
+            "    logging.getLogger('browserwright.daemon').debug('e2e root DEBUG enabled')\n"
+            "listener._wire_logging = debug_logging\n"
+            "sys.exit(main(sys.argv[1:]))\n"
+        )]
+        # Avoid a vacuous marker search: websockets normally truncates commands
+        # at 75 characters, which can hide the middle of Input.insertText.text.
+        env["WEBSOCKETS_MAX_LOG_SIZE"] = "4096"
+
     proc = subprocess.Popen(
         [
-            sys.executable, "-m", "browserwright.daemon.cli",
+            *daemon_entry,
             "serve",
             "--backend", "cdp",
             "--facade-port", str(TEST_CDP_FACADE_PORT),

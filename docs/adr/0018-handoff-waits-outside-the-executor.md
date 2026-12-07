@@ -327,6 +327,78 @@ answerable through their owner channel. Native browser UI other than JS dialogs
 (file chooser, permissions, HTTP Basic Auth, passkeys/WebAuthn, credential-save
 bubbles) is not represented in the live view.
 
+### 4d. Phone keyboard input (#155, slice 4)
+
+Everything below rides the same `PageChannel` and the same pending gate; the
+page and the daemon never branch on backend (ADR-0003).
+
+- **Editable rects.** A small collector script is evaluated in the shown tab
+  through the page channel, in an **isolated world** on the main frame
+  (`Page.getFrameTree` → `Page.createIsolatedWorld`, world name
+  `browserwright-editables`, then `Runtime.evaluate{returnByValue:true}`), so
+  the page's own JavaScript can neither observe nor tamper with it. It returns
+  the visible editable elements of the top document — non-hidden/non-button
+  `input`, `textarea`,
+  `[contenteditable]:not([contenteditable="false"])`, `[role=textbox]` — as
+  viewport CSS-pixel rects `{x,y,w,h}` with `type`, `autocomplete`,
+  `inputmode`, `enterkeyhint`, `disabled` and `readonly`. Same-origin iframes
+  are not collected; cross-origin frames are a known limitation (E3) where the
+  keyboard button is the fallback.
+- **Refresh & wire.** While ≥ 1 viewer is connected the daemon refreshes the
+  list: the execution context is dropped and re-created after a main-frame
+  `Page.frameNavigated` (retiring in-flight old-document results too); a refresh
+  is poked on `Page.loadEventFired`, on every
+  `Page.screencastFrame` whose scroll/size/scale metadata changed, and by a
+  ~750 ms timer (covers DOM changes). `{"type":"editables","targetId",
+  "rects":[...]}` is broadcast only when the list changed (and replayed from
+  the cached payload to a joining viewer). A stale-context `Runtime.evaluate`
+  error just drops the context; the next tick recreates it.
+- **Proxy input.** One hidden-but-focusable `<input id="proxy-input">` sits on
+  the takeover page: `opacity: 0.01`, `font-size: 16px` (iOS must not zoom),
+  `pointer-events: none`, `position: fixed` over the mapped field. A tap is
+  hit-tested locally against the rects. On a non-disabled/non-readonly hit the
+  `pointerup` handler synchronously mirrors the attributes and calls
+  `.focus()` **inside the user gesture** (iOS only raises the keyboard then),
+  and sends the remote click right there (not through the double-tap delay) so
+  the remote field is focused before any keyboard input that follows. The
+  `touchend` that trails the gesture is canceled so the synthesized mouse
+  events cannot blur the proxy again. A miss stays a plain click.
+  - Attribute mapping: `password` stays password; email / tel / url
+    stay themselves; number becomes `type=text` + `inputmode=numeric` unless
+    the field declares its own `inputmode`; everything else is `type=text`.
+    `autocomplete`, `inputmode` and `enterkeyhint` are mirrored verbatim, so
+    `autocomplete=one-time-code` keeps `inputmode=numeric` and iOS offers SMS
+    codes.
+  - A fixed **keyboard button** focuses the proxy with
+    defaults (`type=text`) for canvas editors and cross-origin frames.
+- **Text pipeline (IME-safe).** The proxy is kept empty between commits; its
+  value is never exposed by the test hook. While a `compositionstart` …
+  `compositionend` cycle is active, `input` events are ignored;
+  `compositionend` sends `e.data` once and the browser's follow-up `input`
+  echo of the same string is de-duped within that event task (never with a
+  time window that could discard a new, identical commit). Outside composition,
+  `input`/`beforeinput` with `insertText` / `insertReplacementText` sends the
+  inserted data and clears the proxy. Paste
+  (`clipboardData.getData('text')`) sends the same way and is
+  `preventDefault`ed. Each commit travels as `{"type":"insert","text"}`.
+- **Keys.** The proxy's `keydown` sends `{"type":"key","key","shift"}` for a
+  **whitelist of three keys**. Backspace also accepts `beforeinput
+  deleteContentBackward` (some soft keyboards swallow the keydown) and de-dupes
+  the pair. The daemon rejects anything outside the whitelist and dispatches
+  `Input.dispatchKeyEvent`: `rawKeyDown` + `keyUp` with `key`, `code`,
+  `windowsVirtualKeyCode` / `nativeVirtualKeyCode` (8 / 13 / 9) and the Shift
+  modifier, plus a `char` event with `text="\r"` for Enter so forms submit.
+  Inserts and keys share one FIFO worker per live view, so typing order is
+  preserved and a send blocked by a JS dialog cannot reorder later input.
+- **Logging.** The takeover ws handler logs the message **type only**. Typed
+  text, key payloads and `Input.insertText` params never reach a log record at
+  any level, and nothing is written to disk. The takeover socket, raw-CDP
+  upstream and extension relay use dedicated WebSocket loggers clamped to INFO
+  so enabling root DEBUG cannot dump command/event bodies. The E2E launches a
+  daemon at root DEBUG (the serve CLI's `-v` flag does not do that), commits a
+  whole unique marker, and scans logs plus state/runtime files with `grep -r`
+  before and after session shutdown.
+
 ## Consequences
 
 - Agents never wedge the executor waiting for a human and never lose `state`

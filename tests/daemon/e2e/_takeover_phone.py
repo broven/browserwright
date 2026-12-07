@@ -496,6 +496,145 @@ class TakeoverPhone:
         btn = "#js-dialog-ok" if accept else "#js-dialog-cancel"
         self.page.locator(btn).tap()
 
+    # ---- keyboard helpers (#155) ----------------------------------------
+
+    def editables(self) -> list[dict[str, Any]]:
+        """The remote editable rects last received from the daemon."""
+        val = self.page.evaluate(
+            "() => (window.__bwTakeover && Array.isArray(window.__bwTakeover.editables))"
+            " ? window.__bwTakeover.editables : []"
+        )
+        return list(val) if isinstance(val, list) else []
+
+    def wait_for_editables(
+        self,
+        predicate: Callable[[list[dict[str, Any]]], bool],
+        *,
+        timeout: float = 15.0,
+    ) -> list[dict[str, Any]]:
+        deadline = time.monotonic() + timeout
+        last: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            last = self.editables()
+            if predicate(last):
+                return last
+            time.sleep(0.1)
+        raise TimeoutError(
+            f"phone editables did not match predicate within {timeout:.1f}s (last={last!r})"
+        )
+
+    def editable_matching(self, **attrs: Any) -> dict[str, Any]:
+        """Wait for and return one editable rect whose attributes match."""
+        def _match(rects: list[dict[str, Any]]) -> bool:
+            return any(
+                all(r.get(k) == v for k, v in attrs.items()) for r in rects
+            )
+        rects = self.wait_for_editables(_match)
+        return next(
+            r for r in rects
+            if all(r.get(k) == v for k, v in attrs.items())
+        )
+
+    def tap_editable(self, **attrs: Any) -> tuple[float, float]:
+        rect = self.editable_matching(**attrs)
+        return self.tap_remote(
+            float(rect["x"]) + float(rect["w"]) / 2.0,
+            float(rect["y"]) + float(rect["h"]) / 2.0,
+        )
+
+    def proxy_state(self) -> dict[str, Any]:
+        """Whether the phone's proxy input is focused, and its mirrored attrs.
+
+        Deliberately exposes no ``value``: typed text must never be observable
+        through the test hook.
+        """
+        val = self.page.evaluate(
+            """() => {
+                const hook = window.__bwTakeover;
+                const el = document.getElementById('proxy-input');
+                if (!hook || !el) return null;
+                const r = el.getBoundingClientRect();
+                return {
+                    active: document.activeElement === el,
+                    type: el.type,
+                    autocomplete: el.getAttribute('autocomplete'),
+                    inputmode: el.getAttribute('inputmode'),
+                    enterkeyhint: el.getAttribute('enterkeyhint'),
+                    rect: {left: r.left, top: r.top, width: r.width, height: r.height},
+                };
+            }"""
+        )
+        return dict(val) if isinstance(val, dict) else {}
+
+    def wait_for_proxy(
+        self,
+        predicate: Callable[[dict[str, Any]], bool],
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        last: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            last = self.proxy_state()
+            if predicate(last):
+                return last
+            time.sleep(0.1)
+        raise TimeoutError(
+            f"phone proxy did not match predicate within {timeout:.1f}s (last={last!r})"
+        )
+
+    def type_text(self, text: str) -> None:
+        """Type into the focused proxy input (real key + input events)."""
+        self.page.keyboard.type(text)
+
+    def press(self, key: str) -> None:
+        """Press one key (e.g. ``Backspace``, ``Enter``, ``Shift+Tab``)."""
+        self.page.keyboard.press(key)
+
+    def ime_compose(self, stages: list[str], final: str) -> None:
+        """Drive a real IME composition on the focused proxy input.
+
+        ``Input.imeSetComposition`` starts/updates a composition (composition
+        events fire in the page); ``Input.insertText`` commits it, which is
+        what a real IME does when the user picks a candidate.
+        """
+        cdp = self.context.new_cdp_session(self.page)
+        try:
+            for text in stages:
+                cdp.send(
+                    "Input.imeSetComposition",
+                    {
+                        "text": text,
+                        "selectionStart": len(text),
+                        "selectionEnd": len(text),
+                    },
+                )
+            cdp.send("Input.insertText", {"text": final})
+        finally:
+            with contextlib.suppress(Exception):
+                cdp.detach()
+
+    def paste(self, text: str) -> None:
+        """Dispatch a paste ClipboardEvent with ``text`` on the proxy input."""
+        self.page.evaluate(
+            """(text) => {
+                const el = document.getElementById('proxy-input');
+                if (!el) throw new Error('proxy input missing');
+                const dt = new DataTransfer();
+                dt.setData('text/plain', text);
+                el.dispatchEvent(new ClipboardEvent('paste', {
+                    clipboardData: dt,
+                    bubbles: true,
+                    cancelable: true,
+                }));
+            }""",
+            text,
+        )
+
+    def keyboard_button(self) -> None:
+        """Tap the always-available keyboard button (summons the proxy input)."""
+        self.page.locator("#keyboard-btn").tap()
+
     def close(self) -> None:
         if self._closed:
             return
