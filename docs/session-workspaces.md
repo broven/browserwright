@@ -24,7 +24,7 @@ The word "workspace" is backend-specific:
 |---|---|---|---|
 | `extension` | One Chrome tab group inside the user's real Chrome | The set of tabs in that group only | Required: exactly one group per session |
 | `cdp` create | One daemon-owned Chrome instance/profile for that session | The browser instance/profile | Never create or simulate tab groups |
-| `cdp` attach | An externally-owned browser at the session's recorded port or URL | That browser instance | Never create or simulate tab groups |
+| `cdp` attach | The session's owned tabs (opened tabs + transitive popups) in an externally-owned browser, sharing its default context | That session's owned target set (ADR-0017) | Never create or simulate tab groups |
 
 ## Executor Ownership
 
@@ -162,24 +162,49 @@ anti-detect browsers embed reusable tokens in the URL, and any normalisation
 would invalidate them. That also makes the record credential-bearing — the
 ledger is `0600`, and every path that prints an endpoint redacts it.
 
-Such a session is **attach-owned**: ending it reaps the executor and closes the
-daemon's own websocket, but never closes the external browser. Its workspace is
-that browser instance, not a tab group.
+Such a session is **attach-owned** with **per-session tab ownership**
+(ADR-0017):
+
+- A session never adopts a tab it did not open (neither the user's existing
+  tabs nor a sibling session's tabs). On first use it opens its own tab via
+  `Target.createTarget` in Chrome's default browser context (no
+  `browserContextId`), so multiple attached sessions on the same browser keep
+  sharing cookies, localStorage, and sign-ins.
+- The session's owned-target set lives in memory on its `CdpUpstream` adapter
+  and includes: (1) tabs created by the adapter (`open_tab` / `current_page`),
+  (2) tabs created by the session's Playwright client through `/cdp`
+  (`context.new_page()`, observed via a read-only `Target.createTarget` sniff
+  in `facade.py`), and (3) popups opened from owned tabs (`openerId` chain,
+  transitively). `list_tabs`, `get_targets`, and `target_belongs_to_session`
+  are scoped to this set.
+- **Daemon restart limitation:** the owned-target set is in memory only (no new
+  durable ledger field). After a daemon restart, re-opening the upstream
+  reseeds the set from the ledger's `runtime.current_target_id` if that target
+  is still alive, plus any live targets whose `openerId` chain leads back to
+  it. Other tabs the session opened before the daemon restarted are no longer
+  attributed to it — they will not appear in `tabs()` and will not be closed
+  on `session end`.
+- Ending the session reaps the executor, closes **only** this session's owned
+  tabs (`Target.closeTarget`), and closes the daemon's own websocket, leaving
+  the external browser, user tabs, and sibling sessions running.
 
 Hard invariants:
 
-- Do not create Chrome tab groups for `cdp` sessions.
+- Do not create Chrome tab groups for `cdp` sessions, and never pass a
+  `browserContextId` to isolate cookies on `cdp --attach`.
+- Never adopt an unowned tab on `cdp --attach` (`current_page` and
+  `resolve_current_target` must open a fresh tab when the owned set is empty).
 - The unified tab-lifecycle verbs (`openBackgroundTab` / `closeTab` /
   `recoverSession` / `attachActiveTab` / userscript) run their **raw
   browser-level CDP** implementation (`Target.createTarget` / `closeTarget`,
   etc.). `cdp` is not the extension relay; never route it through the
   relay-callback synthesis. The discriminator is `Router._raw_cdp_backend`
   ("backend is not `extension`"), never a name check.
-- Ending an attach-owned session must not close the external browser. This
-  holds through one data dependency inside `CdpUpstream`, not a teardown
-  branch: `_launch_browser` is the only writer of `browser_pid`, it runs only
-  when `owns_browser` (the ledger's `owner == "create"`) is true, and every kill
-  path is gated on `browser_pid is not None`.
+- Ending an attach-owned session must close only its own targets and must not
+  close the external browser. Browser safety holds through one data dependency
+  inside `CdpUpstream`: `_launch_browser` is the only writer of `browser_pid`,
+  it runs only when `owns_browser` (the ledger's `owner == "create"`) is true,
+  and every kill path is gated on `browser_pid is not None`.
 
 ### Driving N external profiles
 
@@ -238,8 +263,10 @@ Ending a session follows ownership:
 - Extension sessions close the session's agent-owned tabs/group but leave the
   user's real Chrome running.
 - `cdp` create-owned sessions close the daemon-owned Chrome.
-- `cdp` attach sessions leave the external browser running.
-- Env sessions (always attach-owned) leave the external browser running.
+- `cdp` attach sessions close only the tabs owned by that session (tabs it
+  opened plus their transitive popups, bounded by the teardown deadline) and
+  leave the external browser, user tabs, and sibling sessions running
+  (ADR-0017).
 
 Executor cleanup is separate from browser ownership and may run for any session.
 

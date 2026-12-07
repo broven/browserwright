@@ -54,7 +54,7 @@ What a session's browser *is*, materially. Backend-specific:
 |---|---|---|
 | `extension` | one Chrome tab group inside the user's real Chrome | the tabs in that group |
 | `cdp` create | a daemon-owned Chrome instance + profile | the browser instance |
-| `cdp` attach | an externally-owned browser at that session's recorded port or URL | the browser instance |
+| `cdp` attach | the tabs this session opened (plus their transitive popups) in an externally-owned browser, sharing its default context | that session's owned targets (ADR-0017) |
 
 **Trap:** tab groups are the extension workspace **only**. Never create or
 simulate them for `cdp`. And a tab group isolates tab membership — not
@@ -182,7 +182,7 @@ touches a browser. Two adapters:
 
 | adapter | backend | owns |
 |---|---|---|
-| `CdpUpstream` (`upstream.py`) | `cdp` | one raw CDP websocket; the Chrome a `--create` session launched (`owns_browser`, `browser_pid`); the endpoint `cfg` |
+| `CdpUpstream` (`upstream.py`) | `cdp` | one raw CDP websocket; the Chrome a `--create` session launched (`owns_browser`, `browser_pid`); the in-memory owned-target set for `--attach` (ADR-0017); the endpoint `cfg` |
 | `ExtensionUpstream` (`extension_upstream.py`) | `extension` | the relay; extension hello/closed and Target events; the session→tab-group binding |
 
 Members, grouped:
@@ -194,7 +194,8 @@ Members, grouped:
   `converge(session, force)` (steps 1 and 3 of the **drivable path**) ·
   `reconnect` (rung 1 of `recover`)
 - **tabs** — `open_tab` · `close_session_tab` · `list_tabs` · `get_targets` ·
-  `target_belongs_to_session` · `current_page` · `attach_active`
+  `target_belongs_to_session` · `note_owned_target` · `current_page` ·
+  `attach_active`
 - **teardown** — `end_session(session, deadline=None)`: the adapter applies
   the owner rule to the browser
 - **wire / misc** — `send_cdp` · `wait_session_announce` ·
@@ -461,8 +462,12 @@ nearest honest equivalent — never a fabricated value, and **never `-32601`**.
 
 ### binding
 The link from a session to its live browser handle: the numeric `group_id` on
-`extension`, the attached target on `cdp`. Live binding lives in
-process; the ledger holds the durable copy used to recover after a restart.
+`extension`, the browser instance on `cdp --create`, and the adapter's
+in-memory owned-target set on `cdp --attach` (ADR-0017: targets opened by the
+session or its `/cdp` passthrough plus their transitive `openerId` popups;
+reseeded on daemon restart from `ledger.runtime.current_target_id` if still
+alive). Live binding lives in process; the ledger holds the durable copy used
+to recover after a restart.
 
 **Extension anchor (ADR-0009):** the group **title** is the binding, and the
 only one. It is `<name>-BW<sid>` — the session's `--name`, then a visible `-BW`
