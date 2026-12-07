@@ -184,7 +184,10 @@ class HandoffLiveView:
         self._previous_target_id: str = ""
         self._last_tabs_json: str | None = None
         self._bg_channels: dict[str, tuple[PageChannel, Callable[[], None]]] = {}
-        self._active_dialog: dict[str, Any] | None = None
+        # Open JS dialogs keyed by target: a dialog stays open in its tab even
+        # when the user switches the live view away, so switching back must
+        # re-show its modal (CDP never re-emits javascriptDialogOpening).
+        self._open_dialogs: dict[str, dict[str, Any]] = {}
         self._stopped = False
 
     @property
@@ -252,16 +255,26 @@ class HandoffLiveView:
             self._broadcast_control(payload)
 
     def _broadcast_dialog(self, dialog: dict[str, Any]) -> None:
-        self._active_dialog = dialog
+        target_id = str(dialog.get("targetId") or "")
+        if target_id:
+            self._open_dialogs[target_id] = dialog
         self._broadcast_control(json.dumps(dialog))
 
     def _broadcast_dialog_closed(self, target_id: str) -> None:
-        if self._active_dialog is not None and self._active_dialog.get("targetId") == target_id:
-            self._active_dialog = None
+        self._open_dialogs.pop(target_id, None)
         self._broadcast_control(json.dumps({
             "type": "dialog-closed",
             "targetId": target_id,
         }))
+
+    def _hide_dialog_modal_for(self, target_id: str) -> None:
+        """Hide the phone's modal without forgetting that the dialog is still
+        open in ``target_id`` (so switching back re-shows it)."""
+        if target_id:
+            self._broadcast_control(json.dumps({
+                "type": "dialog-closed",
+                "targetId": target_id,
+            }))
 
     async def add_viewer(self, conn: Any) -> LiveViewViewer:
         viewer = LiveViewViewer(conn, handoff_id=self.handoff_id)
@@ -286,8 +299,9 @@ class HandoffLiveView:
                     viewer.enqueue_tab(self._tab_payload_json())
                 if self._last_tabs_json is not None:
                     viewer.enqueue_control(self._last_tabs_json)
-                if self._active_dialog is not None:
-                    viewer.enqueue_control(json.dumps(self._active_dialog))
+                active_dialog = self._open_dialogs.get(self._target_id)
+                if active_dialog is not None:
+                    viewer.enqueue_control(json.dumps(active_dialog))
                 if self._last_frame is not None:
                     viewer.enqueue_frame(*self._last_frame)
         logger.debug(
@@ -484,8 +498,7 @@ class HandoffLiveView:
         )
         await ch.send("Page.handleJavaScriptDialog", params, timeout=10.0)
         # Do not rely solely on javascriptDialogClosed in case a backend misses it.
-        if self._active_dialog is not None and self._active_dialog.get("targetId") == self._target_id:
-            self._active_dialog = None
+        self._open_dialogs.pop(self._target_id, None)
 
     def _schedule_tab_pokes(self) -> None:
         if self._list_tabs is None or self._stopped:
@@ -606,7 +619,9 @@ class HandoffLiveView:
             dead_entry = next((t for t in self._tabs if t["targetId"] == dead_tid), None)
             dead_opener = dead_entry.get("openerId", "") if dead_entry else ""
             await self._close_channel_locked()
-            self._active_dialog = None
+            if dead_tid in self._open_dialogs:
+                # The dialog died with its tab; clear the phone's modal too.
+                self._broadcast_dialog_closed(dead_tid)
             if self._list_tabs is not None and self._viewers:
                 try:
                     raw_tabs = await self._fetch_tabs_locked()
@@ -718,6 +733,8 @@ class HandoffLiveView:
                 switched = True
             else:
                 await self._close_channel_locked()
+                if self._target_id in self._open_dialogs:
+                    self._broadcast_dialog_closed(self._target_id)
                 self._target_id = ""
                 self._tab_url = ""
                 self._tab_title = ""
@@ -914,13 +931,13 @@ class HandoffLiveView:
             gen = self._channel_gen + 1
             self._channel_gen = gen
             self._channel = ch
-            if self._target_id and self._target_id != target_id:
-                self._previous_target_id = self._target_id
+            previous_shown = self._target_id
+            if previous_shown and previous_shown != target_id:
+                self._previous_target_id = previous_shown
             self._target_id = target_id
             self._tab_url = url
             self._tab_title = title
             self._main_frame_id = None
-            self._active_dialog = None
 
             if self._worker_task is None or self._worker_task.done():
                 self._worker_task = asyncio.create_task(self._frame_worker())
@@ -929,6 +946,18 @@ class HandoffLiveView:
                 lambda ev, _g=gen, _c=ch: self._on_channel_event(_g, _c, ev)
             )
             self._broadcast_tab()
+            # A JS dialog stays open in its tab while the user browses other
+            # tabs. Hide the old tab's modal (remembering it), and re-show the
+            # target's dialog if switching back to a tab that still has one.
+            if (
+                previous_shown
+                and previous_shown != target_id
+                and previous_shown in self._open_dialogs
+            ):
+                self._hide_dialog_modal_for(previous_shown)
+            stored_dialog = self._open_dialogs.get(target_id)
+            if stored_dialog is not None:
+                self._broadcast_control(json.dumps(stored_dialog))
 
             # Enable Page events for navigation & JS dialog updates (best-effort).
             if promoted is None:
@@ -982,7 +1011,7 @@ class HandoffLiveView:
         self._viewers.clear()
         await self._close_bg_channels_locked()
         await self._close_channel_locked()
-        self._active_dialog = None
+        self._open_dialogs.clear()
         self._tabs.clear()
         self._known_tab_ids.clear()
         self._last_tabs_json = None

@@ -226,7 +226,9 @@ page and the daemon never branch on backend (ADR-0003).
   lightweight `Page.enable` watcher channel; a dialog raised there switches the
   live view to that tab first, then shows the modal. Answers bypass the
   live-view lock (they must never queue behind a click that is blocked inside
-  the dialog).
+  the dialog). Open dialogs are remembered **per tab** (CDP re-emits
+  `javascriptDialogOpening` only once): switching away hides the modal but
+  keeps the record, and switching back re-shows it so it stays answerable.
 - **Playwright auto-dismiss hazard (executor).** Playwright's client
   auto-dismisses a dialog when it sees no `dialog` listener, and its
   subscription update can race a guarded read that pumps events. While the

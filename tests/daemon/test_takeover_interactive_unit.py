@@ -162,7 +162,6 @@ def test_geom_is_tab_switch_uses_shown_target_not_last_frame():
 
 # ---- 5. Shown target destroyed -> fallback / no-frames hint ----------------
 
-
 class _FakeViewerConn:
     def __init__(self) -> None:
         self.messages: list[str | bytes] = []
@@ -576,6 +575,100 @@ async def test_takeover_ws_tap_navigate_switch_popup_dialog_and_gate(caplog):
         assert "SUPER-SECRET-ANSWER-999" not in all_logs
         assert "SECRET-PROMPT-MSG" not in all_logs
         assert "example.com/next" not in all_logs
+    finally:
+        await srv.stop()
+        registry.close()
+
+
+@pytest.mark.asyncio
+async def test_switch_away_and_back_reuses_the_tabs_open_dialog():
+    """A JS dialog survives switching tabs (it lives in its tab); the modal is
+    hidden on switch-away and re-shown on switch-back so it stays answerable."""
+    from browserwright.daemon.config import Config
+    from browserwright.daemon.server.handoff import HandoffRegistry
+    from browserwright.daemon.server.takeover import TakeoverServer
+
+    registry = HandoffRegistry()
+    channels: dict[str, list[_FakePageChannel]] = {}
+    session_tabs: list[dict[str, Any]] = [
+        {"targetId": "t-a", "url": "https://a.example/", "title": "A"},
+        {"targetId": "t-b", "url": "https://b.example/", "title": "B"},
+    ]
+
+    async def open_channel(_sid: str, tid: str):
+        ch = _FakePageChannel(tid)
+        channels.setdefault(tid, []).append(ch)
+        return ch
+
+    async def resolve_front_tab(_sid: str):
+        return dict(session_tabs[0])
+
+    async def list_session_tabs(_sid: str):
+        return [dict(t) for t in session_tabs]
+
+    fake_daemon = SimpleNamespace(
+        handoffs=registry,
+        read_session_front_tab=resolve_front_tab,
+        resolve_session_front_tab=resolve_front_tab,
+        open_session_page_channel=open_channel,
+        list_session_tabs=list_session_tabs,
+    )
+    srv = TakeoverServer(cfg=Config(takeover_port=0, takeover_host="127.0.0.1"),
+                         daemon=fake_daemon)
+    port = await srv.start()
+    try:
+        h, _, _ = registry.start("s1", "demo", "Dialog tab switch", timeout_s=60)
+        ws_url = f"ws://127.0.0.1:{port}/h/{h.id}/ws"
+        async with websockets.connect(ws_url, proxy=None) as ws:
+            for _ in range(3):
+                await asyncio.wait_for(ws.recv(), timeout=2.0)
+
+            ch_a = channels["t-a"][-1]
+            ch_a.emit("Page.javascriptDialogOpening", {
+                "type": "prompt", "message": "Enter code", "defaultPrompt": "d",
+            })
+            dlg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            assert dlg["type"] == "dialog" and dlg["targetId"] == "t-a"
+
+            # Switch away: modal hides (dialog-closed) but is remembered.
+            await ws.send(json.dumps({"type": "switch", "targetId": "t-b"}))
+            hid_back = False
+            deadline = asyncio.get_running_loop().time() + 3.0
+            while not hid_back and asyncio.get_running_loop().time() < deadline:
+                m = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                if m["type"] == "dialog-closed" and m["targetId"] == "t-a":
+                    hid_back = True
+            assert hid_back
+
+            # Switch back: the open dialog is re-shown.
+            await ws.send(json.dumps({"type": "switch", "targetId": "t-a"}))
+            shown_again = None
+            deadline = asyncio.get_running_loop().time() + 3.0
+            while shown_again is None and asyncio.get_running_loop().time() < deadline:
+                m = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                if m["type"] == "dialog":
+                    shown_again = m
+            assert shown_again is not None
+            assert shown_again["targetId"] == "t-a"
+            assert shown_again["message"] == "Enter code"
+
+            # Answering reaches the tab that owns the dialog (switching opened a
+            # fresh channel for t-a, so use the current one).
+            ch_a_now = channels["t-a"][-1]
+            await ws.send(json.dumps({
+                "type": "dialog-answer", "accept": True, "promptText": "ABC",
+            }))
+            await asyncio.sleep(0.1)
+            calls = [p for mth, p in ch_a_now.sent if mth == "Page.handleJavaScriptDialog"]
+            assert calls == [{"accept": True, "promptText": "ABC"}]
+            ch_a_now.emit("Page.javascriptDialogClosed", {"result": True, "userInput": "ABC"})
+            closed = None
+            deadline = asyncio.get_running_loop().time() + 3.0
+            while closed is None and asyncio.get_running_loop().time() < deadline:
+                m = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                if m["type"] == "dialog-closed":
+                    closed = m
+            assert closed is not None
     finally:
         await srv.stop()
         registry.close()
