@@ -201,6 +201,14 @@
     }
   }
 
+  // The daemon says when the picture stopped without a new tab taking over
+  // (a failed or abandoned switch, a failed stream restart). A static page
+  // legitimately sends no frames, so only this signal (or waiting for a
+  // first frame) starts the no-frames countdown; the next frame clears it.
+  function applyStreamUpdate(msg) {
+    if (!msg.active) scheduleNoFramesHint();
+  }
+
   function applyTabUpdate(msg) {
     if (msg.gone) {
       currentTab = { targetId: "", url: "", title: "" };
@@ -723,6 +731,8 @@
           renderState(msg);
         } else if (msg.type === "tab") {
           applyTabUpdate(msg);
+        } else if (msg.type === "stream") {
+          applyStreamUpdate(msg);
         } else if (msg.type === "tabs") {
           renderTabs(msg.tabs);
         } else if (msg.type === "frame") {

@@ -372,3 +372,80 @@ async def test_handoff_replaced_while_arming_advances_the_stamp_for_older_execut
     finally:
         handoff_guard._active_handoff_id, handoff_guard._active_gen = None, 0
         await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_heal_never_regrants_a_tab_that_left_while_another_watcher_was_syncing():
+    workspace = await Workspace().start()
+    try:
+        workspace.live._tab_poll_task.cancel()
+        a = workspace.channels["a"]
+        # Abandon a switch so nothing is shown, then a poll sees A, B, C.
+        workspace.live._channel = None
+        workspace.live._channel_gen += 1
+        c_tab = {"targetId": "c", "url": "https://c.example/", "title": "C", "openerId": ""}
+        workspace.tabs.append(dict(c_tab))
+        # C is already a known member whose watcher isn't up yet (not "new"),
+        # so this poll's watcher sync is what awaits.
+        workspace.live._tabs.append(dict(c_tab))
+        workspace.live._known_tab_ids.add("c")
+        gate, entered = _gate_enable(workspace, "c")
+        poll = asyncio.create_task(workspace.live.refresh_tabs())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            # While C's watcher is being set up, A leaves the session.
+            workspace.tabs = [t for t in workspace.tabs if t["targetId"] != "a"]
+        finally:
+            gate.set()
+            await poll
+        assert workspace.live.target_id != "a"
+        assert workspace.live._channel is not a
+        assert workspace.live.dispatch_tap(10, 10, "a") is False
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_one_unattachable_member_does_not_block_healing_onto_a_healthy_one():
+    workspace = await Workspace().start()
+    try:
+        workspace.live._tab_poll_task.cancel()
+        open_real = workspace.open_channel
+
+        async def open_channel(session, tid):
+            if tid == "c":
+                raise RuntimeError("never attachable")
+            return await open_real(session, tid)
+
+        workspace.manager._open_channel = open_channel
+        workspace.live._open_channel = open_channel
+        # A is gone; C (unattachable) is listed before the healthy B.
+        workspace.tabs = [
+            {"targetId": "c", "url": "https://c.example/", "title": "C"},
+            {"targetId": "b", "url": "https://b.example/", "title": "B"},
+        ]
+        for _ in range(2):
+            await workspace.live.refresh_tabs()
+        assert workspace.live.target_id == "b"
+        assert workspace.live._channel is workspace.channels["b"]
+        assert workspace.live._streaming
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_abandoned_switch_tells_the_page_the_picture_stopped():
+    workspace = await Workspace().start()
+    try:
+        shown = workspace.channels["a"]
+        background = workspace.channels["b"]
+        shown.resume_stop = asyncio.Event()
+        workspace.live._tab_poll_task.cancel()
+        opening(background, "closes during stop")
+        await asyncio.wait_for(shown.stop_entered.wait(), timeout=2)
+        background.emit("Page.javascriptDialogClosed", {"result": False})
+        shown.resume_stop.set()
+        await workspace.drain()
+        assert {"type": "stream", "active": False} in workspace.viewer.messages
+    finally:
+        await workspace.close()

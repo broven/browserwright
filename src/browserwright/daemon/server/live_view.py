@@ -783,12 +783,7 @@ class HandoffLiveView:
                 self.handoff_id,
                 chosen["targetId"],
             )
-            await self._attach_target_locked(
-                chosen["targetId"],
-                url=chosen["url"],
-                title=chosen["title"],
-            )
-            switched = True
+            switched = await self._attach_or_log_locked(chosen)
         elif self._target_id and not any(t["targetId"] == self._target_id for t in raw_tabs):
             fallback = self._pick_fallback_tab(
                 raw_tabs, dead_target_id=self._target_id, dead_opener_id=dead_opener,
@@ -799,12 +794,7 @@ class HandoffLiveView:
                     self.handoff_id,
                     fallback["targetId"],
                 )
-                await self._attach_target_locked(
-                    fallback["targetId"],
-                    url=fallback["url"],
-                    title=fallback["title"],
-                )
-                switched = True
+                switched = await self._attach_or_log_locked(fallback)
             else:
                 if self._target_id in self._open_dialogs:
                     self._broadcast_dialog_closed(self._target_id)
@@ -837,27 +827,46 @@ class HandoffLiveView:
         await self._sync_bg_channels_locked()
         self._broadcast_tabs_if_changed()
 
-        # Self-heal after a failed attach (e.g. a popup Chrome refuses to
-        # expose): never leave viewers with no channel while a tab is live.
+        # Self-heal after a failed or abandoned attach: never leave viewers
+        # with no channel while a member tab is live. Membership is queried
+        # afresh right here (the sync above awaited), and every member is
+        # tried in turn so one unattachable tab can't block a healthy one.
         if self._channel is None and not self._stopped:
-            shown = next(
-                (t for t in raw_tabs if t["targetId"] == self._target_id), None
-            ) or (raw_tabs[0] if raw_tabs else None)
-            if shown is not None:
-                try:
-                    await self._attach_target_locked(
-                        shown["targetId"], url=shown["url"], title=shown["title"],
-                    )
-                    await self._sync_bg_channels_locked()
-                    self._broadcast_tabs_if_changed(force=True)
-                except Exception as e:  # noqa: BLE001 - retried by the next poll
-                    logger.debug(
-                        "live_view(%s): heal attach failed (%s)",
-                        self.handoff_id,
-                        type(e).__name__,
-                    )
+            await self._heal_shown_channel_locked()
         # Self-heal a stream whose start failed during a switch.
         await self._restart_screencast_best_effort_locked()
+
+    async def _attach_or_log_locked(self, tab: dict[str, str]) -> bool:
+        """Attach ``tab`` as the shown tab; a failure only logs (poll heals)."""
+        try:
+            return await self._attach_target_locked(
+                tab["targetId"], url=tab["url"], title=tab["title"],
+            )
+        except Exception as e:  # noqa: BLE001 - healed by the next poll
+            logger.debug(
+                "live_view(%s): attach failed (%s)", self.handoff_id, type(e).__name__,
+            )
+            return False
+
+    async def _heal_shown_channel_locked(self) -> None:
+        try:
+            raw_tabs = await self._fetch_tabs_locked()
+        except Exception as e:  # noqa: BLE001 - retried by the next poll
+            logger.debug(
+                "live_view(%s): heal list_tabs failed (%s)",
+                self.handoff_id, type(e).__name__,
+            )
+            return
+        self._tabs = list(raw_tabs)
+        self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+        candidates = sorted(raw_tabs, key=lambda t: t["targetId"] != self._target_id)
+        for tab in candidates:
+            if self._stopped or self._channel is not None:
+                break
+            if await self._attach_or_log_locked(tab):
+                await self._sync_bg_channels_locked()
+                self._broadcast_tabs_if_changed(force=True)
+                return
 
     async def _tab_poll_loop(self) -> None:
         try:
@@ -913,7 +922,7 @@ class HandoffLiveView:
         if self._channel is ch:
             self._channel = None
             self._channel_gen += 1
-            self._streaming = False
+            self._set_streaming(False)
             self._last_frame = None
             self._main_frame_id = None
         # Retain cleanup ownership if this await is cancelled. Handoff end can
@@ -1063,6 +1072,7 @@ class HandoffLiveView:
                 # membership snapshot taken before these awaits: leave no
                 # shown channel and let the tab poll, which re-queries the
                 # session's tabs, attach the right one and restart its stream.
+                self._announce_stream_gap()
                 self._tab_poll_wake.set()
         if not committed:
             return False
@@ -1085,6 +1095,19 @@ class HandoffLiveView:
         await self._restart_screencast_best_effort_locked()
         return True
 
+    def _set_streaming(self, active: bool) -> None:
+        self._streaming = active
+
+    def _announce_stream_gap(self) -> None:
+        """Tell viewers the picture stopped without a new tab taking over.
+
+        The page starts its no-frames countdown on this: a static page sends
+        no frames, so silence alone proves nothing. Normal switches don't
+        need it (their `tab` message starts the countdown).
+        """
+        if not self._stopped:
+            self._broadcast_control(json.dumps({"type": "stream", "active": False}))
+
     async def _restart_screencast_best_effort_locked(self) -> None:
         """Start the stream on the shown channel if viewers are waiting.
 
@@ -1101,6 +1124,7 @@ class HandoffLiveView:
                 "live_view(%s): startScreencast failed (%s)",
                 self.handoff_id, type(exc).__name__,
             )
+            self._announce_stream_gap()
 
     async def _start_screencast_locked(self, ch: PageChannel) -> None:
         with contextlib.suppress(Exception):
@@ -1115,12 +1139,12 @@ class HandoffLiveView:
                 "everyNthFrame": SCREENCAST_EVERY_NTH_FRAME,
             },
         )
-        self._streaming = True
+        self._set_streaming(True)
         logger.debug("live_view(%s): screencast started", self.handoff_id)
 
     async def _stop_screencast_locked(self, ch: PageChannel) -> None:
         if self._streaming:
-            self._streaming = False
+            self._set_streaming(False)
             with contextlib.suppress(Exception):
                 await ch.send("Page.stopScreencast", {}, timeout=3.0)
 
