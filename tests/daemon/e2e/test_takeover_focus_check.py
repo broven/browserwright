@@ -30,6 +30,28 @@ PAGES = {
         " srcdoc=\"<input id=a style='position:absolute;left:10px;top:10px'>"
         "<input id=b style='position:absolute;left:10px;top:100px'>\"></iframe>"
     ),
+    "input_in_editor": (
+        "<div id=ed contenteditable style='position:absolute;left:0;top:0;width:500px;height:300px'>"
+        "text <input id=inner style='position:absolute;left:10px;top:100px'></div>"
+    ),
+    "scaled_iframe": (
+        "<iframe id=f style='position:absolute;left:0;top:0;width:200px;height:200px;border:0;"
+        "transform:scale(2);transform-origin:0 0'"
+        " srcdoc=\"<body style='margin:0'><input id=a style='position:absolute;left:0;top:10px;width:40px'>"
+        "<input id=b style='position:absolute;left:0;top:60px;width:40px'></body>\"></iframe>"
+    ),
+    "nested_iframes": (
+        "<iframe id=f1 style='position:absolute;left:0;top:0;width:400px;height:300px;border:0'"
+        " srcdoc=\"<iframe id=f2 style='position:absolute;left:0;top:0;width:380px;height:280px;border:0'"
+        " srcdoc='<input id=a style=position:absolute;left:10px;top:10px>"
+        "<input id=b style=position:absolute;left:10px;top:100px>'></iframe>\"></iframe>"
+    ),
+    "shadowed_form": (
+        "<input id=outside style='position:absolute;left:300px;top:10px'>"
+        "<form id=frm><input name=getAttribute id=a"
+        " style='position:absolute;left:10px;top:10px'>"
+        "<span id=s style='position:absolute;left:10px;top:100px'>not a field</span></form>"
+    ),
     "body_editor": "<body contenteditable><p id=p style='margin:20px'>hello world</p></body>",
     "label": (
         "<label id=l style='position:absolute;left:10px;top:100px'>Name"
@@ -94,3 +116,43 @@ def test_label_tap_counts_for_its_control(browser):
     page.mouse.click(15, 105)
     assert page.evaluate("document.activeElement.id") == "a"
     assert _check(page, 15, 105) is True
+
+
+def test_native_input_inside_an_editor_keeps_its_own_identity(browser):
+    page = _page(browser, "input_in_editor")
+    page.focus("#inner")
+    assert _check(page, 20, 110) is True    # tapped the input, it has focus
+    page.focus("#ed")
+    assert _check(page, 20, 110) is False   # tapped the input, editor kept focus
+
+
+def test_scaled_iframe_maps_the_point_into_the_frame(browser):
+    page = _page(browser, "scaled_iframe")
+    page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
+    frame = "document.getElementById('f').contentDocument"
+    # B is at frame (0..40, 60..) -> top-level (0..80, 120..) at scale 2.
+    page.evaluate(f"{frame}.getElementById('b').focus()")
+    assert _check(page, 20, 130) is True
+    page.evaluate(f"{frame}.getElementById('a').focus()")
+    assert _check(page, 20, 130) is False
+
+
+def test_nested_same_origin_frames_are_followed(browser):
+    page = _page(browser, "nested_iframes")
+    inner = ("document.getElementById('f1').contentDocument"
+             ".getElementById('f2').contentDocument")
+    page.wait_for_function(f"{inner} && {inner}.getElementById('b')")
+    page.evaluate(f"{inner}.getElementById('b').focus()")
+    assert _check(page, 20, 110) is True
+    page.evaluate(f"{inner}.getElementById('a').focus()")
+    assert _check(page, 20, 110) is False
+
+
+def test_shadowed_dom_methods_never_throw(browser):
+    # Walking up from the span reaches the form, whose `getAttribute` is
+    # shadowed by the control named "getAttribute".
+    page = _page(browser, "shadowed_form")
+    page.focus("#outside")
+    assert _check(page, 20, 105) is False
+    page.focus("#a")
+    assert _check(page, 20, 20) is True
