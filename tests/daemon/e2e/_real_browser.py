@@ -267,6 +267,7 @@ def spawn_daemon(
             "--backend", "extension",
             "--extension-port", str(ext_port),
             "--facade-port", str(endpoint_port),
+            "--takeover-port", "0",
             "-v",
         ],
         stdout=log_fh,

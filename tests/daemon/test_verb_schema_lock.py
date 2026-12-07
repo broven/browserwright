@@ -59,6 +59,10 @@ DAEMON_VERBS: tuple[str, ...] = (
     "BrowserwrightDaemon.killExecutor",
     "BrowserwrightDaemon.recover",
     "BrowserwrightDaemon.recoverSession",
+    "BrowserwrightDaemon.handoff.start",
+    "BrowserwrightDaemon.handoff.wait",
+    "BrowserwrightDaemon.handoff.cancel",
+    "BrowserwrightDaemon.handoff.list",
     "BrowserwrightDaemon.extension.reload",
     "BrowserwrightDaemon.userscript.install",
     "BrowserwrightDaemon.userscript.list",
@@ -89,6 +93,10 @@ VERBS_NEVER_METHOD_NOT_FOUND: frozenset[str] = frozenset({
     "BrowserwrightDaemon.killExecutor",
     "BrowserwrightDaemon.recover",
     "BrowserwrightDaemon.recoverSession",
+    "BrowserwrightDaemon.handoff.start",
+    "BrowserwrightDaemon.handoff.wait",
+    "BrowserwrightDaemon.handoff.cancel",
+    "BrowserwrightDaemon.handoff.list",
 })
 
 #: `extension.reload` asks a Chrome extension to reload itself. On the raw-CDP

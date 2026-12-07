@@ -57,6 +57,7 @@ def e2e_cdp_facade_daemon(e2e_chrome_cdp, e2e_artifacts_dir):
             sys.executable, "-m", "browserwright.daemon.cli", "serve",
             "--backend", "cdp",
             "--facade-port", str(TEST_FACADE_PORT),
+            "--takeover-port", "0",
             "-v",
         ],
         stdout=log_fh,

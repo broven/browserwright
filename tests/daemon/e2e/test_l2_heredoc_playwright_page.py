@@ -121,6 +121,7 @@ def cdp_autofacade_daemon(e2e_chrome_cdp, e2e_artifacts_dir):
     env["TMPDIR"] = runtime_dir
     env["BD_CDP_PORT"] = str(TEST_CDP_PORT)
     env["BD_FACADE_PORT"] = str(TEST_AUTOFACADE_PORT)
+    env["BD_TAKEOVER_PORT"] = "0"
     # ADR-0011: clients in this subtree talk to THIS daemon's endpoint.
     env["BW_DAEMON_URL"] = f"http://127.0.0.1:{TEST_AUTOFACADE_PORT}"
     env["BS_HOME"] = str(Path(__file__).resolve().parent / "_bs_home" / "cdp")

@@ -96,7 +96,8 @@ def _start_private_daemon(env: dict, timeout: float = 15.0) -> int:
     """Start the isolated daemon and return its pid once it serves the
     private port and has published that port in the state file."""
     subprocess.Popen(
-        [sys.executable, "-m", "browserwright.daemon.cli", "serve"],
+        [sys.executable, "-m", "browserwright.daemon.cli", "serve",
+         "--takeover-port", "0"],
         env=env, start_new_session=True, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     port = int(env["BD_FACADE_PORT"])
