@@ -246,6 +246,14 @@ MVP 阶段 config 文件不是必须的——所有项都有合理默认值，en
 | `BD_LAUNCH_CHROME_ALLOW_DEFAULT_PROFILE` | EXPERT ESCAPE：绕过 launch-chrome 拒绝用户 default profile 的 guard。truthy 值 `1`/`true`/`yes`/`on`/`y`（case-insensitive）unlock。**仅当你完全理解会永久暴露日常 Chrome 给 CDP popup hazard 时** |
 | `BD_LOG_JSON` | `1` / `true` / `yes` → daemon log 输出 JSON 行（`{ts, level, logger, msg, extra?, exc_info?}`），方便日志聚合器消费。默认 plaintext |
 
+## 通知（handoff）
+
+每次**新建** handoff（`handoff(...)`）时，daemon 通过注册表的 `on_created` 钩子在后台发**一条** Bark 推送：标题是 handoff 的 reason，正文是「browserwright session <name> needs you」，`url` 指向 takeover 页（`<takeover_public_url>/h/<id>`），`group=browserwright-handoff`，`level=active`。对已 pending 的 handoff 再次调用 `handoff(...)` 不会重发，也没有重试、升级或 critical 级别。
+
+推送地址在**发送时**解析，顺序与 `notifyuser` skill 一致：环境变量 `BARK_ENDPOINT`（去首尾空白）优先，否则读 `${XDG_CONFIG_HOME:-~/.config}/notifyuser/endpoint` 的文件内容。所以 daemon 启动后再写配置也能生效。两处都没有时只打一条 WARNING（提示设置 `BARK_ENDPOINT` 或写入 `~/.config/notifyuser/endpoint`），handoff 照常进行。
+
+安全：endpoint 里含设备 key，**任何日志都不会出现它**（包括 HTTP 客户端自己的请求行，已做脱敏）；发送失败只记通用 WARNING。
+
 ## 范围（Layer 1 不做的事）
 
 - ❌ **不**做截图、点击、DOM 读取、snapshot。这些属于 Layer 2 的 skill（`browserwright` CLI）。

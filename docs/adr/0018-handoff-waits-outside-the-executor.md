@@ -136,3 +136,8 @@ the port and fix, and never silently falls back to another port.
 - Every new Playwright API added in an upstream upgrade is blocked by default
   until explicitly classified in `repl/handoff_guard.py`.
 - `AuthWall` and `Captcha` `[fix]` lines direct agents straight to `handoff()`.
+- Creating a handoff fires at most one Bark push (#154) via the registry's
+  `on_created` hook — an idempotent re-`start` of a pending handoff sends
+  nothing. The daemon sends it in the background, so `handoff.start` never
+  waits on push latency. The Bark endpoint embeds the device key and is never
+  logged; a missing endpoint only logs one warning and the handoff proceeds.

@@ -908,7 +908,17 @@ def e2e_chrome_cdp(tmp_path_factory, _cdp_chrome_headless_env):
 
 
 @pytest.fixture
-def e2e_cdp_daemon(e2e_chrome_cdp, e2e_artifacts_dir):
+def daemon_extra_env() -> dict[str, str]:
+    """Extra environment for the per-test cdp daemon.
+
+    The default is empty. A test module can override this fixture to inject
+    config needed only for that test's daemon (e.g. ``BARK_ENDPOINT``).
+    """
+    return {}
+
+
+@pytest.fixture
+def e2e_cdp_daemon(e2e_chrome_cdp, e2e_artifacts_dir, daemon_extra_env):
     """Spawn the single daemon with a test CDP port for the cdp scenario.
 
     Single-global-daemon: no `--name`. Isolated from the developer's daemon (and
@@ -934,6 +944,8 @@ def e2e_cdp_daemon(e2e_chrome_cdp, e2e_artifacts_dir):
     env["BS_HOME"] = str(Path(__file__).resolve().parent / "_bs_home" / "cdp")
     # Don't inherit the user's toml (relay_url / ports / default_backend).
     env["BD_CONFIG"] = ""
+    # Per-test extras (defaults to {}; e.g. BARK_ENDPOINT for #154).
+    env.update(daemon_extra_env)
 
     # Clear any stale daemon at this fixed socket (leftover from a crash).
     subprocess.run(["browserwright-daemon", "stop"],
