@@ -956,6 +956,13 @@ class _Worker:
             return self._finish(
                 io.StringIO(), error=serialize(e), exit_code=e.exit_code,
                 terminal_reason=TERMINAL_TARGET_CLOSED)
+        except BrowserwrightError as e:
+            # A dropped facade during reconcile re-enters `_ensure_cold_started()`.
+            # Surface `FacadeUnavailable` / `PageBindTimeout` identically to the
+            # cold-start path above (non-terminal, retryable, preserving `state`
+            # per ADR-0013) instead of letting it escape to `_internal_error_response`.
+            return self._finish(
+                io.StringIO(), error=serialize(e), exit_code=e.exit_code)
         self._active_globals = globals_ = self._build_globals()
         buf = io.StringIO()
         return_value: str | None = None

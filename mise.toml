@@ -218,7 +218,7 @@ set -euo pipefail
 REPO="{{config_root}}"
 LOCAL_BIN="$HOME/.local/bin"
 DEV_ROOT="${BROWSERWRIGHT_DEV_ROOT:-$HOME/.cache/browserwright-dev}"
-mkdir -p "$LOCAL_BIN" "$DEV_ROOT/rt" "$DEV_ROOT/tmp" "$DEV_ROOT/home"
+mkdir -p "$LOCAL_BIN" "$DEV_ROOT/rt" "$DEV_ROOT/tmp" "$DEV_ROOT/home" "$DEV_ROOT/cache"
 
 venv="$REPO/.venv"
 echo "syncing deps with uv..."
@@ -243,7 +243,12 @@ DEV_TAKEOVER_PORT=${BROWSERWRIGHT_DEV_TAKEOVER_PORT:-21992}
 # One environment block, shared by both wrappers. `BW_DAEMON_URL` is what
 # actually isolates: without it `serve`'s stale-detect and `stop` resolve the
 # built-in default and reach the global daemon (issue #91).
+# `XDG_CACHE_HOME` must also be isolated (ADR-0012): `listener._cleanup_orphan_cdp_chrome`
+# sweeps `<cache>/browserwright-daemon/profiles/bs-s*` via `SingletonLock` on
+# startup, so sharing `~/.cache` lets a dev daemon SIGTERM the global daemon's
+# live `cdp --create` Chrome (and vice versa).
 env_block="export XDG_RUNTIME_DIR=\\"$DEV_ROOT/rt\\"
+export XDG_CACHE_HOME=\\"$DEV_ROOT/cache\\"
 export TMPDIR=\\"$DEV_ROOT/tmp\\"
 export BS_HOME=\\"$DEV_ROOT/home\\"
 export BD_EXTENSION_PORT=$DEV_EXT_PORT
@@ -342,7 +347,7 @@ if [[ -z "$production_tmpdir" ]]; then
 fi
 global_cmd() {
   env -u BW_DAEMON_URL -u BD_CONFIG \
-    -u XDG_RUNTIME_DIR -u TMPDIR -u BS_HOME \
+    -u XDG_RUNTIME_DIR -u XDG_CACHE_HOME -u TMPDIR -u BS_HOME \
     -u BD_EXTENSION_PORT -u BD_FACADE_PORT -u BD_CDP_PORT \
     -u BD_FACADE_HOST -u BD_TAKEOVER_PORT -u BD_TAKEOVER_HOST \
     -u BD_TAKEOVER_PUBLIC_URL -u BROWSERWRIGHT_DEV -u BROWSERWRIGHT_DEV_ROOT \

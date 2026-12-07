@@ -3,3 +3,5 @@
 reviewer 审本仓库的 diff 时逐条对照。每次返工或事故后，把根因追加一条。
 
 - teardown 里临时打开的连接（如 `CdpUpstream.end_session` 冷路径的短连接）：清理用的 `try/finally` 必须紧接在成功 `open()` 之后，覆盖后面所有 enumerate / close 以及取消（deadline 到期）路径，不能只包住关 tab 的循环，否则取消时 websocket / reader / heartbeat 泄漏。（#150 审查返工）
+- E2E / dev daemons must isolate XDG_CACHE_HOME, not just XDG_RUNTIME_DIR: the startup orphan sweep SIGTERMs live Chrome found via SingletonLock in the shared profiles/bs-s* dir. (#152 review rework)
+- HandoffActive (and any control exception) must never be classified as 'tab gone' by liveness probes or trigger a rebind; E2E must run several blocked/read calls back to back. (#152 review rework)

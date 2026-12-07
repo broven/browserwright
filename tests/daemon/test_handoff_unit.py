@@ -759,3 +759,86 @@ async def test_registry_async_hook_tasks_tracked_logged_and_cancelled_on_aclose(
         assert len(reg._hook_tasks) == 0
 
 
+def test_reconcile_facade_drop_reconnect_failure_preserves_state_and_recovers(monkeypatch):
+    """When `_on_facade_dead` fires during `_reconcile_page_binding`'s drain and
+    the real `_ensure_cold_started()` reconnect raises `FacadeUnavailable`,
+    `_execute` must return a retryable `FacadeUnavailable` (never an internal
+    error / reset() advice), keep `worker._state` intact, and succeed once the
+    facade comes back on the next call (ADR-0013)."""
+    from browserwright._executor.process import _Worker
+    from browserwright._executor.protocol import ExecuteRequest
+    from browserwright.daemon import _ipc
+    from browserwright.repl import playwright_handle as ph
+
+    worker = _Worker("s1", executor_id="e1")
+    worker._state["k"] = "v"
+
+    # Initial live state (as if already cold-started)
+    old_browser = SimpleNamespace(is_connected=lambda: True, on=lambda *_a: None)
+    old_context = object()
+    old_page = SimpleNamespace(is_closed=lambda: False)
+    worker._connected = True
+    worker._pw_cm = object()
+    worker._pw = object()
+    worker._browser = old_browser
+    worker._context = old_context
+    worker._page = old_page
+    worker._page_target_id = "t1"
+    worker._facade_daemon_pid = 100
+
+    # First call: _ensure_cold_started's drain passes; _reconcile_page_binding's
+    # drain delivers _on_facade_dead; real _ensure_cold_started() runs and
+    # connect_over_cdp raises FacadeUnavailable.
+    # Second call: facade is back -> connect_over_cdp succeeds and state['k'] survives.
+    drain_calls = {"n": 0}
+    facade_up = {"ok": False}
+    new_browser = SimpleNamespace(is_connected=lambda: True, on=lambda *_a: None)
+    new_context = object()
+    new_page = SimpleNamespace(is_closed=lambda: False)
+
+    def fake_drain(_ctx, **_kw):
+        drain_calls["n"] += 1
+        # 1st drain is inside _ensure_cold_started; 2nd is inside _reconcile_page_binding
+        if drain_calls["n"] == 2:
+            worker._on_facade_dead(old_browser)
+
+    def fake_connect_over_cdp(_pw, **_kw):
+        if not facade_up["ok"]:
+            raise ph.FacadeUnavailable("daemon restarting")
+        return new_browser
+
+    monkeypatch.setattr(ph, "drain_page_events", fake_drain)
+    monkeypatch.setattr(ph, "connect_over_cdp", fake_connect_over_cdp)
+    monkeypatch.setattr(ph, "context_for_browser", lambda _b: new_context)
+    monkeypatch.setattr(ph, "bind_current_page", lambda _c, _s: new_page)
+    monkeypatch.setattr(
+        _ipc, "ping_status_sync",
+        lambda *_a, **_kw: SimpleNamespace(pid=100),
+    )
+    monkeypatch.setattr(
+        "browserwright.session_ctx.resolve_session",
+        lambda sid: {"id": sid, "backend": "cdp", "owner": "create", "name": "demo", "workspace": {}},
+    )
+    monkeypatch.setattr(
+        "browserwright.session_registry.get",
+        lambda sid: {"id": sid, "runtime": {"current_target_id": "t1"}},
+    )
+
+    # Call 1: facade drops during reconcile and reconnect fails with FacadeUnavailable
+    resp1 = worker._execute(ExecuteRequest(code="state['k']"))
+    assert resp1.error is not None
+    assert resp1.error["type"] == "FacadeUnavailable"
+    assert resp1.exit_code == ph.FacadeUnavailable.exit_code
+    assert resp1.terminal_reason is None
+    assert "reset()" not in (resp1.error.get("fix") or "")
+    assert worker._state == {"k": "v"}
+    assert worker._connected is False
+
+    # Call 2: facade is back -> worker reconnects cleanly and state survives!
+    facade_up["ok"] = True
+    resp2 = worker._execute(ExecuteRequest(code="state['k']"))
+    assert resp2.error is None, resp2
+    assert resp2.exit_code == 0
+    assert resp2.return_value == "'v'"
+    assert worker._state == {"k": "v"}
+    assert worker._connected is True
