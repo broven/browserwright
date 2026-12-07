@@ -510,6 +510,67 @@ primitives, site skills, memory.
 **Trap:** raw CDP belongs to Layer 1. If Layer 2 code is opening a websocket to
 Chrome, it is either a test (mock it) or a mistake (don't).
 
+### handoff
+A daemon-tracked pause of one session's mutating browser calls while a human
+completes an auth wall, 2FA, or captcha and explicitly returns control
+(ADR-0018). Started asynchronously from `-e` via `handoff(reason, timeout=900)`
+(returns immediately with `{id, url, expires_at}`) and waited on outside the
+executor with `browserwright handoff wait <id>`. At most one pending handoff
+exists per session; starting another while pending returns the existing one
+unchanged (`created=false`).
+
+**Trap:** the handoff `id` (`secrets.token_urlsafe(16)`) **identifies** a
+handoff; it is **not a credential** (ADR-0011). State lives in daemon memory
+only, so a daemon restart turns every id into unknown (exit 1).
+
+### takeover page
+The mobile-friendly HTTP+WebSocket UI served by the daemon's separate
+**takeover listener** (`daemon/server/takeover.py`, default port **19991**,
+dev port **21992**, configurable via `--takeover-port` / `--takeover-host` /
+`--takeover-public-url`). `GET /` lists pending handoffs; `GET /h/<id>` shows
+one handoff's reason, session name, current domain, remaining time, and action
+buttons driven over `GET /h/<id>/ws`.
+
+**Trap:** the takeover listener is deliberately **separate from the endpoint**
+(19990) and never serves `/cdp`, `/control`, or `/exec`. Exposing the takeover
+page (e.g. via Tailscale Serve) must never expose CDP or code execution. It has
+no app-layer auth (network boundary + allowed-host set + same-origin ws rule),
+and HTTP is GET-only — every interactive action travels over the WebSocket.
+
+### hand back
+The user's explicit signal (on the takeover page, `{"type": "handback"}`) that
+they are done with the session's browser. Before transitioning to `handed_back`,
+the daemon reads the session's front tab URL and title via `Upstream`, unblocks
+the session's executor guard, closes the handoff's takeover sockets, and wakes
+`browserwright handoff wait <id>` with exit **0** and the final URL/title.
+
+**Trap:** hand back is **explicit** — nothing is ever inferred from page
+navigation, URL change, or login cookies. The session stays guarded until the
+user clicks **Hand back**, clicks **Decline**, the handoff expires, or the
+agent/session cancels it.
+
+### decline
+The user's explicit refusal (`{"type": "decline"}` on the takeover page) to
+complete the handoff. Transitions state to `declined`, closes takeover sockets,
+clears the guard, and wakes `browserwright handoff wait <id>` with exit **4**.
+
+**Trap:** declining clears the session guard just like hand back, but means the
+user did **not** complete the requested step — the agent must stop and ask or
+abort rather than retrying the blocked flow blindly.
+
+### HandoffActive
+The `BrowserwrightError` subclass (**exit code 9**) raised inside the executor
+whenever agent code calls a blocked Playwright method/property, JS evaluation,
+raw CDP, `switch_tab`, or `run_task` while a handoff is pending on that
+session. Enforced default-deny in `repl/handoff_guard.py` from daemon-stamped
+generation counters (`exec_relay`).
+
+**Trap:** **reads stay allowed** during a pending handoff (`snapshot()`,
+`read_markdown()`, `page.title()`, `page.url`, `page.screenshot()`, `tabs()`),
+and secrecy is a convention rather than a sandbox boundary (Q29). The guard
+blocks interference with the user, not observation; never rely on
+`HandoffActive` to hide DOM values from a same-machine agent.
+
 ---
 
 ## Being introduced

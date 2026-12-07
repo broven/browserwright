@@ -183,9 +183,37 @@ with `state` or `remember()`, and do not re-run the same call unchanged.
 | 1 | usage error (bad flags, missing code) |
 | 2 | no session / daemon unavailable — read the `fix` line |
 | 3 | the code raised (a Playwright error, an `ElementNotFound`, …) |
-| 4 / 5 | auth wall / captcha — stop and ask the user |
+| 4 / 5 | auth wall / captcha — call `handoff(...)` and tell the user |
 | 7 | `DeadlineExceeded`: the call deadline (`--timeout`) ran out |
 | 8 | `OperationTimeout`: one Playwright call ran out of its `timeout=` and your code did not catch it |
+| 9 | `HandoffActive`: the user has this session's browser — run `browserwright handoff wait <id>` until exit 0 |
+
+## Handing the browser to the user
+
+When you hit a login wall (`AuthWall`), 2FA prompt, or captcha (`Captcha`), do
+not type credentials or try to bypass it. Hand the session to the user:
+
+```bash
+# 1. Start the handoff from -e (returns immediately with id + takeover URL)
+browserwright -s "$sid" -e 'print(handoff("Sign in to Example"))'
+# 2. Tell the user the takeover URL in one line, then wait outside -e:
+browserwright handoff wait <id>
+# 3. Re-run `browserwright handoff wait <id>` if it exits 75 (still pending).
+```
+
+`browserwright handoff wait <id>` exits:
+
+- **0** — user handed back (prints the front tab's final URL and title); resume driving the session.
+- **75** — still pending; run the same `browserwright handoff wait <id>` command again.
+- **4** — user declined; stop and ask how to proceed.
+- **3** — expired or cancelled (message says which).
+- **1** — unknown handoff id or daemon unreachable.
+
+Use `browserwright handoff cancel <id>` to cancel a pending handoff. While a
+handoff is pending, mutating calls, JS evaluation, raw CDP, and `switch_tab`
+raise `HandoffActive` (exit 9); read-only calls (`snapshot()`,
+`read_markdown()`, `page.title()`, `page.url`, `page.screenshot()`, `tabs()`)
+still work.
 
 ## Driving The Browser: real Playwright
 
