@@ -245,6 +245,7 @@ MVP 阶段 config 文件不是必须的——所有项都有合理默认值，en
 | `BD_FACADE_HOST` | endpoint 的绑定 host（默认 `127.0.0.1`，loopback）。优先级：CLI `--facade-host` > `BD_FACADE_HOST` > toml `facade_host` > 默认。设成 Tailscale/LAN IP 或 `0.0.0.0` 让别的机器 `connect_over_cdp` 进来；cdp surface 的 `/json/version` 会按请求的 `Host` 头回填 `webSocketDebuggerUrl`，远端拿到的就是它自己用的地址 |
 | `BD_LAUNCH_CHROME_ALLOW_DEFAULT_PROFILE` | EXPERT ESCAPE：绕过 launch-chrome 拒绝用户 default profile 的 guard。truthy 值 `1`/`true`/`yes`/`on`/`y`（case-insensitive）unlock。**仅当你完全理解会永久暴露日常 Chrome 给 CDP popup hazard 时** |
 | `BD_LOG_JSON` | `1` / `true` / `yes` → daemon log 输出 JSON 行（`{ts, level, logger, msg, extra?, exc_info?}`），方便日志聚合器消费。默认 plaintext |
+| `BD_SECRETARY_BIN` | takeover 页 Vault 填值用的 `approved-secret` 绝对路径（等价 toml `secretary_bin`、`serve --secretary-bin`）。显式给但不存在时 fail closed；未设置时按 `PATH`、再按 `~/.local/bin/approved-secret` 解析。`install --secretary-bin PATH` 会把绝对路径写进 LaunchAgent/systemd 的 argv，`install --force` 无该旗标时沿用已安装值 |
 
 ## 通知（handoff）
 
@@ -253,6 +254,16 @@ MVP 阶段 config 文件不是必须的——所有项都有合理默认值，en
 推送地址在**发送时**解析，顺序与 `notifyuser` skill 一致：环境变量 `BARK_ENDPOINT`（去首尾空白）优先，否则读 `${XDG_CONFIG_HOME:-~/.config}/notifyuser/endpoint` 的文件内容。所以 daemon 启动后再写配置也能生效。两处都没有时只打一条 WARNING（提示设置 `BARK_ENDPOINT` 或写入 `~/.config/notifyuser/endpoint`），handoff 照常进行。
 
 安全：endpoint 里含设备 key，**任何日志都不会出现它**（包括 HTTP 客户端自己的请求行，已做脱敏）；发送失败只记通用 WARNING。
+
+## Vault 填值（handoff，secretary）
+
+takeover 页的 **Vault** 面板用 `approved-secret list --json` 搜 secretary 目录（只有 name / description / fields，永远没有值），把选中条目的一项填进 viewer 当前 focus binding 指向的远端输入框。细节见 ADR-0018 §4f；这里只列运维要点：
+
+- 每次用户点一次 fill 只跑**一次** `approved-secret exec`（退出码 75 = 尚未批准 → 页面给出 **Retry**，绝不自动重试，因为每次 exec 都会生成一张新的 Telegram 卡）。
+- 值通道：daemon 在 `XDG_RUNTIME_DIR`（无则 `BS_HOME`）下建 0700 私有目录和一次性 Unix socket，把 `"<socket path>\t<token>"` 一行写进 `approved-secret` 的 **stdin**；子进程 `browserwright.daemon.vault_child` 从 `BROWSERWRIGHT_VAULT_VALUE` 读值并写回 socket。argv 保持固定（reason 只含 item/field/domain），所以 secretary 的「首次命令通知」不会每次填值都打扰用户；值不进 argv、stdout/stderr、日志或磁盘。
+- `exec` 的 cwd 固定为 daemon state dir（`BS_HOME`，默认 `~/.browserwright`），使 secretary 的 grant（按 caller/client/repo/item/field）在服务方式启动时也能复用。
+- handoff 结束（hand back / decline / cancel / 过期）会取消等待中的搜索/填值并杀掉 daemon 自己启动的进程组；结束后的 `vault-*` 消息被中央 pending gate 拒绝。
+- 日志只有消息类型和退出码；收到的值只在内存里存在到 `Input.insertText` 为止。
 
 ## 范围（Layer 1 不做的事）
 

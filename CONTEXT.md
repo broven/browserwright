@@ -566,6 +566,20 @@ or the handoff ends.
 focus is still current. A stale viewer must tap again rather than type into a
 field another viewer selected.
 
+### vault fill
+A takeover-page action that searches secretary's catalog (`approved-secret
+list --json`: names, descriptions, field names) and inserts one item field into
+the remote field focused by the viewer's current #155 binding. The value is
+fetched with one `approved-secret exec` per user tap/fill (never retried
+automatically) and inserted through the same never-logged FIFO path as phone
+typing. Only while the handoff is pending.
+
+**Trap:** the daemon's memory necessarily sees the plaintext to call
+`Input.insertText`; the guarantee is "never in chat, logs or disk", not memory
+isolation. Grants are keyed by (caller, client, repo, item, field), not by
+domain — the domain in the reason is text only — so an approved item can be
+filled on any site within its approval window.
+
 ### dialog guard
 The executor-side protection that keeps a human's JavaScript dialog open while
 a handoff is pending. Playwright auto-dismisses a dialog whenever it believes
