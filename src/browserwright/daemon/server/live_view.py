@@ -173,6 +173,10 @@ class FocusBinding:
     focus_gen: int
 
 
+class _FocusNotConfirmed(Exception):
+    """The click happened but the tapped field didn't verifiably get focus."""
+
+
 @dataclass(frozen=True)
 class QueuedInput:
     channel_gen: int
@@ -846,7 +850,7 @@ class HandoffLiveView:
         self._tab_poll_wake.set()
         if len(action.args) > 2 and action.args[2] and self._action_binding_is_current(action):
             if not await self._tap_focused_an_editable(action, x, y):
-                raise RuntimeError("tap did not focus the field")
+                raise _FocusNotConfirmed()
         if self._current_binding is action.binding:
             self._focus_failed = False
 
@@ -975,8 +979,20 @@ class HandoffLiveView:
                     if action.kind == "tap":
                         if self._current_binding is action.binding:
                             self._current_binding = None
-                            self._focus_failed = True
+                            # A click that failed outright must not be revived
+                            # by Keyboard. A click that happened but whose focus
+                            # couldn't be confirmed leaves Keyboard available:
+                            # it's the explicit "type into whatever the page
+                            # focused" fallback (E3), and the page says so.
+                            self._focus_failed = not isinstance(error, _FocusNotConfirmed)
                         self._focus_moved(action)
+                        if isinstance(error, _FocusNotConfirmed):
+                            self._notify_input(action.binding.owner, {
+                                "type": "error", "code": "focus_unconfirmed",
+                                "bindingId": action.binding.id, "requestId": action.request_id,
+                                "message": "Couldn't confirm that field has focus. Tap it again,"
+                                           " or use Keyboard to type into whatever the page has focused.",
+                            })
                     elif action.kind in ("insert", "key"):
                         self._mark_undelivered()
                         # Revoke: after a failed Tab/Enter/insert, remote focus

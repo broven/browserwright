@@ -225,3 +225,17 @@ async def test_another_viewers_success_does_not_clear_lost_text():
             await second.send(json.dumps({"type": "handback"}))
             await receive(second, lambda msg: msg.get("code") == "undelivered_input")
             assert handoff.state == "pending"
+
+
+async def test_keyboard_stays_available_when_focus_was_only_unconfirmed():
+    async with takeover() as (_server, _registry, _handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        page.cancel_focus = True   # the click happens; focus doesn't move
+        await editable_tap(ws, context, 91, x=200)
+        note = await receive(ws, lambda msg: msg.get("code") == "focus_unconfirmed")
+        assert "Keyboard" in note["message"]
+        # Explicit fallback: the user chooses to type into whatever has focus.
+        await ws.send(json.dumps({"type": "bind", "requestId": 92,
+            "targetId": context["targetId"], "focusGen": context["focusGen"]}))
+        reply = await receive(ws, lambda msg: msg.get("requestId") == 92)
+        assert reply.get("type") == "binding"
