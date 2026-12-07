@@ -152,8 +152,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_restart = sub.add_parser(
         "restart",
-        help=("restart the daemon after an upgrade: the LaunchAgent if one is "
-              "installed, else the CLI-owned `serve`"))
+        help=("restart the daemon after an upgrade: the installed service "
+              "(LaunchAgent plist / systemd unit) if there is one, else the "
+              "CLI-owned `serve`"))
     p_restart.add_argument("--timeout", type=float, default=5.0,
                            help="seconds to wait for the replacement daemon to "
                                 "come up and report its version")
@@ -365,10 +366,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help=("bind the Playwright facade on this host (default 127.0.0.1 / "
               "loopback). Set a Tailscale/LAN IP or 0.0.0.0 to reach the "
               "installed daemon's facade from another machine. With --force "
-              "and no flag, the installed plist's value is kept; pass "
+              "and no flag, the installed service's value (LaunchAgent plist / "
+              "systemd unit) is kept; pass "
               "--facade-host '' to go back to loopback only."))
     p_inst.add_argument("--force", action="store_true",
-                        help="replace an existing LaunchAgent with the same name")
+                        help="replace an existing service unit (LaunchAgent "
+                             "plist / systemd unit) with the same name")
 
     sub.add_parser(
         "uninstall",

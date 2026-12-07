@@ -49,18 +49,23 @@ jobs:
       - name: Enable linger for the runner user
         run: sudo loginctl enable-linger "$USER"
 
-      - name: Wait for the user runtime dir
+      - name: Wait for the user manager and runtime dir
         run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           for _ in $(seq 1 30); do
-            [ -d "/run/user/$(id -u)" ] && exit 0
+            state="$(systemctl --user is-system-running 2>/dev/null || true)"
+            if [ "$state" = "running" ] || [ "$state" = "degraded" ]; then
+              [ -d "$XDG_RUNTIME_DIR" ] && exit 0
+            fi
             sleep 1
           done
-          echo "user runtime dir /run/user/$(id -u) never appeared" >&2
+          echo "user systemd never came up (state=$state, dir=$XDG_RUNTIME_DIR)" >&2
           exit 1
 
       - name: Run the systemd integration test
         run: |
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           mise run test:systemd
 
   # Real-Chrome E2E (tests/daemon/e2e) — REMOVED from CI, kept for local use.

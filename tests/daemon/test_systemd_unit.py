@@ -68,8 +68,13 @@ def test_build_unit_has_serve_args_path_and_restart_policy(monkeypatch):
     assert "Environment=PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin" in text
     assert "WorkingDirectory=%h" in text
     assert "Restart=always" in text
+    # launchd parity: revive on exit 0 and on a signal, but not on exit 1
+    # (`serve`'s "already running" self-deferral) — see KeepAlive/#39/#57.
+    assert "RestartPreventExitStatus=1" in text
+    # ADR-0013: do not SIGKILL setsid'd executors on stop/restart.
+    assert "KillMode=process" in text
     assert "RestartSec=" in text
-    assert "After=default.target" in text
+    assert "After=graphical-session.target" in text
     assert "WantedBy=default.target" in text
     stdout = systemd_unit._stdout_path()
     stderr = systemd_unit._stderr_path()
@@ -357,18 +362,98 @@ def test_restart_without_a_unit_falls_back_to_the_cli_owned_path(
 # ---- real syntax check -----------------------------------------------------
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux" or shutil.which("systemd-analyze") is None,
-    reason="systemd-analyze is Linux-only")
+def _verify_unit(text: str, tmp_path):
+    """Write ``text`` and run systemd-analyze; skip when no manager/env.
+
+    Prefer plain ``verify <file>``: it parses the unit without needing to talk
+    to a user manager, and validates the same quoting/section syntax. If even
+    that cannot initialise in this environment, skip rather than fail.
+    """
+    if sys.platform != "linux" or shutil.which("systemd-analyze") is None:
+        pytest.skip("systemd-analyze is Linux-only")
+    unit = tmp_path / systemd_unit.UNIT_NAME
+    unit.write_text(text)
+    proc = subprocess.run(
+        ["systemd-analyze", "verify", str(unit)],
+        capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        err = (proc.stderr + proc.stdout).lower()
+        init_failure = any(
+            phrase in err for phrase in (
+                "failed to connect to bus", "failed to determine",
+                "cannot", "unable to", "not booted", "no medium found",
+                "failed to open /dev/"))
+        if init_failure:
+            pytest.skip(f"systemd-analyze cannot initialise here: {err.strip()}")
+        pytest.fail(f"systemd-analyze rejected the generated unit:\n"
+                    f"{proc.stderr}\n{text}")
+
+
 def test_generated_unit_passes_systemd_analyze(monkeypatch, tmp_path):
     """The unit we emit is valid as far as systemd's own parser is concerned."""
     monkeypatch.setattr(systemd_unit, "resolve_daemon_bin", lambda: "/bin/true")
-    text = systemd_unit.build_unit(extension_port=29999, facade_port=29990)
-    unit = tmp_path / systemd_unit.UNIT_NAME
-    unit.write_text(text)
+    _verify_unit(systemd_unit.build_unit(
+        extension_port=29999, facade_port=29990), tmp_path)
 
-    proc = subprocess.run(
-        ["systemd-analyze", "verify", "--user", str(unit)],
-        capture_output=True, text=True, timeout=30)
-    assert proc.returncode == 0, (
-        f"systemd-analyze rejected the generated unit:\n{proc.stderr}\n{text}")
+
+def test_single_quote_in_a_path_is_quoted(monkeypatch, tmp_path):
+    """A `'` in a path must not produce "Unbalanced quoting".
+
+    Use ``/bin/true`` as ExecStart (so systemd-analyze can check the syntax —
+    it refuses a non-executable binary separately from a quoting error) and
+    carry the quirky path in an Environment value.
+    """
+    monkeypatch.setattr(systemd_unit, "resolve_daemon_bin", lambda: "/bin/true")
+    assert systemd_unit._quote("/opt/it's here") == '"/opt/it\'s here"'
+    text = systemd_unit.build_unit(
+        extension_port=None, extra_env={"SOME_PATH": "/opt/it's here/x"})
+    assert 'Environment="SOME_PATH=/opt/it\'s here/x"' in text
+    _verify_unit(text, tmp_path)
+
+
+def test_percent_and_dollar_in_a_path_are_escaped(monkeypatch, tmp_path):
+    """systemd treats `%`/`$` specially even inside quotes; both must double."""
+    monkeypatch.setattr(systemd_unit, "resolve_daemon_bin", lambda: "/bin/true")
+    text = systemd_unit.build_unit(
+        extension_port=None, extra_env={"SOME_PATH": "/opt/100%/cash$bin"})
+    assert "Environment=SOME_PATH=/opt/100%%/cash$$bin" in text
+    _verify_unit(text, tmp_path)
+
+
+# ---- health / doctor wiring ------------------------------------------------
+
+
+def test_systemd_unit_path_respects_xdg_config_home(monkeypatch, tmp_path):
+    from browserwright import health
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    assert health._systemd_unit_path() == \
+        tmp_path / "systemd" / "user" / health._SYSTEMD_UNIT
+    assert health._systemd_unit_installed() is False
+
+
+def test_systemd_state_parses_mainpid_and_activestate(monkeypatch):
+    from browserwright import health
+
+    class _Proc:
+        returncode = 0
+        stdout = "MainPID=4321\nActiveState=active\n"
+        stderr = ""
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Proc())
+    assert health._systemd_state() == {"state": "active", "pid": 4321}
+
+
+def test_daemon_fix_reports_the_systemd_owner(monkeypatch):
+    from browserwright import health
+
+    monkeypatch.setattr(health, "_launchagent_installed", lambda: False)
+    monkeypatch.setattr(health, "_systemd_unit_installed", lambda: True)
+    monkeypatch.setattr(health, "_systemd_state",
+                        lambda: {"state": "active", "pid": 4321})
+    fix = health._daemon_fix({"probe_state": "not_running"})
+    assert "systemd" in fix
+    assert health._SYSTEMD_UNIT in fix
+    assert "state=active" in fix and "pid=4321" in fix
+    assert "on demand" in fix
+    assert "browserwright-daemon serve" not in fix

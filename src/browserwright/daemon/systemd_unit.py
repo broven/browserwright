@@ -23,14 +23,16 @@ import sys
 import time
 from pathlib import Path
 
-from .launchagent import (
+from .launchagent import _restart_cli_owned
+from .service_common import (
+    ENV_PATH as _ENV_PATH,
     LOG_DIR,
-    _ENV_PATH,
-    _daemon_log_tail,
-    _live_daemon_version,
-    _restart_cli_owned,
+    daemon_log_tail as _daemon_log_tail,
+    live_daemon_version as _live_daemon_version,
     resolve_daemon_bin,
     restart_endpoint,
+    restart_failure_message as _shared_restart_failure_message,
+    session_states_text as _session_states_text,
     version_from_program,
 )
 
@@ -90,7 +92,7 @@ def _quote(value: str) -> str:
     are quoted, which keeps the common absolute-path case readable.
     """
     escaped = value.replace("%", "%%").replace("$", "$$")
-    if escaped == "" or any(ch in escaped for ch in ' \t"\\'):
+    if escaped == "" or any(ch in escaped for ch in ' \t"\'\\'):
         escaped = '"' + escaped.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return escaped
 
@@ -147,7 +149,12 @@ def build_unit(*, extension_port: int | None,
     lines = [
         "[Unit]",
         "Description=browserwright daemon",
-        "After=default.target",
+        # Ordering only (no Wants/Requires): on a desktop the daemon should
+        # start after the graphical session imports DISPLAY/WAYLAND into the
+        # user manager's environment, so launching Chrome finds them. On a
+        # headless host the target is simply inactive and the ordering is a
+        # no-op. WantedBy stays default.target so it starts without a session.
+        "After=graphical-session.target",
         "",
         "[Service]",
         "ExecStart=" + " ".join(_quote(a) for a in args),
@@ -159,16 +166,23 @@ def build_unit(*, extension_port: int | None,
         "WorkingDirectory=%h",
         f"StandardOutput=append:{_stdout_path()}",
         f"StandardError=append:{_stderr_path()}",
-        # Mirrors the LaunchAgent KeepAlive intent (SuccessfulExit + Crashed):
-        # revive after a clean exit AND after a crash, so a graceful `stop` or
-        # the issue #15 watchdog self-exit is not filed as "job finished,
-        # never revive" (issue #39). `Restart=always` additionally revives a
-        # plain non-zero exit, which launchd does NOT — so `serve`'s
-        # "already running (pid N)" self-deferral converges on systemd by
-        # itself. A crash-loop is prevented at the `serve` layer (stale-port
-        # reclaim, issue #15 2.2), not here; `restart` still bounces explicitly
-        # so the operator gets new code, not just a new pid.
+        # ADR-0013: a daemon replacement keeps resident executors alive — the
+        # restart path hands them to the replacement daemon. Executors are
+        # setsid'd children in their own process group, so systemd's default
+        # `KillMode=control-group` would SIGKILL all of them on stop/restart.
+        # `KillMode=process` signals only the main process, matching launchd
+        # (which signals the job's process, not its children).
+        "KillMode=process",
+        # Mirror launchd's KeepAlive exactly: revive after a clean exit
+        # (`SuccessfulExit=true`) and after a signal death (`Crashed=true`), but
+        # NOT after a plain exit 1. `Restart=always` covers the first two;
+        # `RestartPreventExitStatus=1` carves out exit 1, which is exactly
+        # `serve`'s "already running (pid N)" self-deferral (listener.py) — the
+        # one non-signal non-zero exit launchd deliberately does not revive
+        # (issue #39/#57). Crash-loops are still prevented at the `serve` layer
+        # (stale-port reclaim, issue #15 2.2).
         "Restart=always",
+        "RestartPreventExitStatus=1",
         "RestartSec=5s",
         "",
         "[Install]",
@@ -191,7 +205,7 @@ def systemctl(*args: str) -> tuple[int, str, str]:
         proc = subprocess.run(["systemctl", "--user", *args],
                               capture_output=True, text=True, timeout=20)
         return proc.returncode, proc.stdout, proc.stderr
-    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+    except (OSError, subprocess.SubprocessError) as e:
         return -1, "", str(e)
 
 
@@ -353,10 +367,13 @@ def restart(cfg, *, force: bool = False, timeout: float = 5.0) -> dict:
     unit's own binary reports. With no unit installed Linux falls back to the
     same CLI-owned path the launchd module uses (ADR-0012 rule 7).
 
-    Unlike launchd, ``systemctl --user restart`` itself stops the incumbent
-    (there is no ``serve`` self-deferral race to pre-empt), so this does not
-    call :func:`_stop_incumbent`; it still hands the incumbent's executors to
-    the replacement first, exactly like the launchd path.
+    Unlike launchd, ``systemctl --user restart`` stops the incumbent
+    synchronously before starting the replacement, so there is no live
+    incumbent for a new ``serve`` to defer to on the normal path. (If one is
+    ever seen, ``RestartPreventExitStatus=1`` means its exit-1 self-deferral is
+    not relaunched every 5 s — see :func:`build_unit`.) That is why this does
+    not call :func:`_stop_incumbent`; it still hands the incumbent's executors
+    to the replacement first, exactly like the launchd path (ADR-0013).
     """
     require_linux("restart")
     path = unit_path()
@@ -437,48 +454,21 @@ def restart(cfg, *, force: bool = False, timeout: float = 5.0) -> dict:
         expected=want, timeout=timeout), 3)
 
 
-def _session_states_text(cfg) -> str:
-    """Per-session recovery states for the restart refusal (see launchagent)."""
-    from . import restart_guard
-    snap = restart_guard._fetch_snapshot(cfg, timeout=2.0)  # noqa: SLF001
-    rows = (snap or {}).get("sessions") or []
-    lines = []
-    for row in rows:
-        rec = row.get("recovery") or {}
-        if rec:
-            lines.append(f"  - session {row.get('session_id')}: {rec.get('state')}"
-                         + (f" ({rec.get('reason')})" if rec.get("reason") else ""))
-    return ("Session states:\n" + "\n".join(lines) + "\n") if lines else ""
-
-
 def _restart_failure_message(*, before: dict, after: dict,
                              live_version: str | None,
                              expected: str, timeout: float) -> str:
-    """Name the specific way the systemd restart failed, not just "it failed"."""
-    pid_after = after.get("pid")
-    if not after.get("loaded"):
-        return ("restart failed: the systemd user unit is not loaded after "
-                "`systemctl --user restart`. Re-run `browserwright-daemon "
-                "install --force`.")
-    if pid_after is None:
-        tail = _daemon_log_tail()
-        hint = f"\nLast daemon log lines:\n{tail}" if tail else ""
-        return (f"restart failed: the unit is loaded but has no running process "
-                f"(state={after.get('state')!r}). The daemon exited on startup;"
-                f"{hint}")
-    if pid_after == before.get("pid"):
-        tail = _daemon_log_tail()
-        hint = f"\nLast daemon log lines:\n{tail}" if tail else ""
-        return (f"restart failed: pid {pid_after} is unchanged after "
-                f"{timeout:g}s — nothing was replaced.{hint}")
-    if live_version is None:
-        return (f"restart failed: a new process started (pid {pid_after}) but "
-                f"nothing answered `/__status__` within {timeout:g}s.")
-    return (f"restart failed: a new process started (pid {pid_after}) but the "
-            f"daemon answering `/__status__` reports {live_version}, not "
-            f"{expected}. Either it is still loading old code, or the relay "
-            f"port is held by a daemon that is not ours (issue #44 B) — this "
-            f"command will not signal that one.")
+    """Name the specific way the SYSTEMD restart failed; shared text in common."""
+    return _shared_restart_failure_message(
+        before=before, after=after, live_version=live_version,
+        expected=expected, timeout=timeout,
+        not_loaded=("restart failed: the systemd user unit is not loaded after "
+                    "`systemctl --user restart`. Re-run "
+                    "`browserwright-daemon install --force`."),
+        no_pid_template=("restart failed: the unit is loaded but has no "
+                         "running process (state={state!r}). The daemon exited "
+                         "on startup;{hint}"),
+        log_tail=_daemon_log_tail,
+    )
 
 
 # Re-exported for callers that want the daemon binary without importing the

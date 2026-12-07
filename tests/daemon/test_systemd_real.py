@@ -159,6 +159,13 @@ def test_install_restart_uninstall_roundtrip(isolated):
     assert unit.exists()
     assert "ExecStart=" in unit.read_text()
 
+    # ADR-0013: stop/restart must signal only the main process, not the whole
+    # control group (which would SIGKILL setsid'd resident executors).
+    rc, out, err = systemd_unit.systemctl(
+        "show", "-p", "KillMode", systemd_unit.UNIT_NAME)
+    assert rc == 0, err
+    assert "KillMode=process" in out
+
     state = _wait(
         lambda: (lambda s: s if s.get("pid") else None)(
             systemd_unit.job_state()),

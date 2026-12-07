@@ -112,13 +112,18 @@ $ browserwright-daemon doctor
 
    **Linux（systemd user unit）**：同样的三个动词管理
    `${XDG_CONFIG_HOME:-~/.config}/systemd/user/browserwright-daemon.service`，
-   走 `systemctl --user daemon-reload` + `enable --now`。unit 的 `Restart=always`
-   对应 LaunchAgent 的 KeepAlive 意图：正常退出（含 `stop`、watchdog 自退）和崩溃都会复活；
-   无交互登录也要常驻时，需先 `loginctl enable-linger "$USER"`。
-   被 systemd 监管时 `stop` 只是临时停止（`Restart=always` 会马上拉起），
-   永久停掉用 `browserwright-daemon uninstall`；`restart` 记录旧 MainPID，
-   `systemctl --user restart` 后轮询到新 MainPID 且 `/__status__` 报告新版本才算成功，
-   报告里 `owner: "systemd"`。未安装 unit 时退回 CLI-owned 模式。
+   走 `systemctl --user daemon-reload` + `enable --now`。unit 的
+   `Restart=always` + `RestartPreventExitStatus=1` 精确对应 LaunchAgent 的
+   KeepAlive（`SuccessfulExit=true` + `Crashed=true`）：正常退出 0 和崩溃（信号）
+   都会复活，但 **exit 1 不复活**（`serve` 的 "already running (pid N)" 自退，
+   issue #39/#57）。`KillMode=process` 只给主进程发停止信号，保住 setsid 的
+   resident executors（ADR-0013）。无交互登录也要常驻时，需先
+   `loginctl enable-linger "$USER"`。
+   显式的 `systemctl --user stop` 是用户意图停止，systemd 不会拉起；
+   要永久去掉 service 用 `browserwright-daemon uninstall`；`restart` 记录旧
+   MainPID，`systemctl --user restart` 后轮询到新 MainPID 且 `/__status__`
+   报告新版本才算成功，报告里 `owner: "systemd"`。未安装 unit 时退回
+   CLI-owned 模式。
 
 2. 把扩展装到 Chrome（二选一）：
    - **商店版（推荐）**：Chrome Web Store 搜索 browserwright 安装：
