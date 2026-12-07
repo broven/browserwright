@@ -170,6 +170,78 @@ the port and fix, and never silently falls back to another port.
   allowed while pending so the agent can observe progress; Browserwright only
   promises that secrets never enter chat, logs, or disk.
 
+### 4c. Interactive takeover page (#153, slice 3)
+
+Everything below rides the same `PageChannel` and the same pending gate; the
+page and the daemon never branch on backend (ADR-0003).
+
+- **Tap → click.** The page knows the frame's screencast `metadata`
+  (`deviceWidth/deviceHeight`, `offsetTop`, scroll offsets) and the image's
+  natural size. A tap at client point P on the displayed (possibly
+  CSS-zoomed/panned) image maps to remote CSS pixels through the image's
+  *rendered content rect* (letterboxing from `object-fit: contain` is removed
+  via `takeover_geom.js`) and sends `{"type":"tap","x","y","targetId"}`. The
+  daemon dispatches `Input.dispatchMouseEvent` `mouseMoved` →
+  `mousePressed` → `mouseReleased` (left, `clickCount:1`) on the shown tab via
+  its channel, in a background task so a click that opens `alert()` cannot
+  block the WebSocket reader. Taps whose `targetId` is no longer the shown tab
+  are ignored. Server-side coordinates are validated finite and clamped to the
+  viewport.
+- **Zoom/pan is page-local.** CSS transform on a `touch-action: none`
+  container; two-finger pinch scales around the midpoint, one-finger drag pans
+  when zoomed, a double-tap toggles 1×/2.5×. Mapping always uses the
+  transformed `getBoundingClientRect()`, so taps stay accurate at any
+  zoom/pan. The page sets `maximum-scale=1, user-scalable=no` so gestures reach
+  our handler. **Never** `Emulation.*` or a remote window resize.
+- **Session tab set.** The daemon polls `Upstream.list_tabs(session)` every
+  **0.75 s** while a viewer is connected (plus immediate pokes after taps,
+  navigations, and `Target.targetDestroyed`; on raw CDP, channel events for
+  target destruction also drive a direct fallback switch). It sends
+  `{"type":"tabs","tabs":[{targetId,url,title,shown}]}` on change. A new tab
+  (preferring one whose `openerId` is the shown tab) is auto-followed:
+  `switch_to(targetId)` restarts the screencast on it. If the shown tab dies,
+  the live view switches to its opener, else the previously shown tab, else the
+  first live tab; with none left it stops the stream and tells viewers
+  (`{"type":"tab","gone":true}`) so the no-frames hint shows instead of
+  spinning on a dead channel. Other sessions' tabs never appear (attach =
+  owned set incl. popups, ADR-0017; extension = the group).
+- **Switch.** `{"type":"switch","targetId"}` verifies the target against the
+  session's live tab set before switching (rejects anything else with an
+  error). `{"type":"navigate","url"}` normalizes and validates the URL
+  (`normalize_navigation_url`): only `http(s)`, bare domains become
+  `https://…`; `javascript:`, `file:`, `chrome:`, `data:`, `about:`, `blob:`,
+  `ftp:`, protocol-relative, whitespace/control-character URLs are rejected.
+  Navigation itself runs off the reader loop (`Page.navigate`) so a
+  `beforeunload` dialog cannot deadlock the socket.
+- **Domain display.** The `tab` messages drive a prominent registrable-host bar
+  (`host[:port]`, full URL smaller beneath) updated on navigation and switch;
+  the notify-modal repeats the domain, since dialogs are the classic
+  anti-phishing surface.
+- **JS dialogs.** The shown channel listens for
+  `Page.javascriptDialogOpening/Closed` and forwards
+  `{"type":"dialog","dialogType","message","defaultPrompt","targetId"}` /
+  `{"type":"dialog-closed","targetId"}`. The page's answer becomes
+  `{"type":"dialog-answer","accept":bool,"promptText"?}` →
+  `Page.handleJavaScriptDialog`. Every non-shown session tab carries a
+  lightweight `Page.enable` watcher channel; a dialog raised there switches the
+  live view to that tab first, then shows the modal. Answers bypass the
+  live-view lock (they must never queue behind a click that is blocked inside
+  the dialog).
+- **Playwright auto-dismiss hazard (executor).** Playwright's client
+  auto-dismisses a dialog when it sees no `dialog` listener, and its
+  subscription update can race a guarded read that pumps events. While the
+  handoff guard is armed the executor keeps a no-op `dialog` listener on its
+  context and every page (plus a `page` listener for future tabs) and flushes
+  the subscription after arming; listeners are removed when the guard lifts.
+  `handoff()` arms the guard mid-call, and the executor re-syncs before/after
+  every call, so the user's dialog survives agent reads. Removing listeners
+  while a dialog is open would itself dismiss it — arm until the handoff ends.
+- **Channel dispatch order.** Async `PageChannel` subscribers are drained by a
+  per-channel FIFO task with a retained reference (concurrency 1), preserving
+  event order and preventing task GC mid-flight.
+- **Logging.** Only message types and counts at DEBUG; tap coordinates, URLs,
+  dialog text, prompt answers, and frames never reach the log.
+
 ## Consequences
 
 - Agents never wedge the executor waiting for a human and never lose `state`
