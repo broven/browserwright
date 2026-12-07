@@ -69,27 +69,64 @@ EDITABLES_WORLD_NAME = "browserwright-editables"
 #: then would land in the *previous* field. Evaluated in the isolated world;
 #: reads no values. ``%X%``/``%Y%`` are the tap's CSS coordinates.
 FOCUS_CHECK_JS = r"""/*bw-focus-check*/(() => {
-  const hit = document.elementFromPoint(%X%, %Y%);
-  const top = document.activeElement;
-  if (!hit || !top || top === document.body || top === document.documentElement) return false;
-  const label = hit.closest ? hit.closest("label") : null;
-  const near = top === hit || top.contains(hit) || hit.contains(top)
-    || (label && label.control === top);
-  if (!near) return false;
-  let el = top;
+  // Compare the *editable element under the tap* with the *deepest focused
+  // element* (identity, not ancestry): a hidden/overlaying parent or a shared
+  // shadow host must never make "focus stayed on A" look like "B is focused".
+  const isEditable = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable) return true;
+    if (el.getAttribute && el.getAttribute("role") === "textbox") return true;
+    const tag = el.tagName.toLowerCase();
+    return tag === "textarea" || tag === "input" || tag === "select";
+  };
+  const editableOf = (el) => {
+    for (let n = el; n; n = n.parentElement || (n.getRootNode && n.getRootNode().host)) {
+      if (isEditable(n)) {
+        // The outermost contenteditable root is the field, not an inner span.
+        if (n.isContentEditable) {
+          let root = n;
+          while (root.parentElement && root.parentElement.isContentEditable) root = root.parentElement;
+          return root;
+        }
+        return n;
+      }
+      if (n.tagName && n.tagName.toLowerCase() === "label" && n.control) return n.control;
+    }
+    return null;
+  };
+  // Deepest element at the point: into open shadow roots and same-origin frames.
+  let doc = document, x = %X%, y = %Y%, hit = null, crossOrigin = null;
   for (let i = 0; i < 8; i++) {
-    if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
-    if (el.tagName === "IFRAME") {
-      try { const inner = el.contentDocument && el.contentDocument.activeElement;
-            if (inner && inner !== el.contentDocument.body) { el = inner; continue; } } catch (e) {}
-      return true;  // cross-origin frame: positionally right; can't see inside (E3)
+    let el = doc.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    hit = el;
+    if (el && el.tagName === "IFRAME") {
+      let inner = null;
+      try { inner = el.contentDocument; } catch (e) {}
+      if (!inner) { crossOrigin = el; break; }
+      const r = el.getBoundingClientRect();
+      x -= r.left + el.clientLeft; y -= r.top + el.clientTop; doc = inner; continue;
     }
     break;
   }
-  if (el.isContentEditable) return true;
-  if (el.getAttribute && el.getAttribute("role") === "textbox") return true;
-  const tag = (el.tagName || "").toLowerCase();
-  return tag === "textarea" || tag === "input" || tag === "select";
+  // Deepest focused element: into open shadow roots and same-origin frames.
+  let active = document.activeElement;
+  for (let i = 0; i < 8 && active; i++) {
+    if (active.shadowRoot && active.shadowRoot.activeElement) { active = active.shadowRoot.activeElement; continue; }
+    if (active.tagName === "IFRAME") {
+      let inner = null;
+      try { inner = active.contentDocument && active.contentDocument.activeElement; } catch (e) {}
+      if (inner) { active = inner; continue; }
+    }
+    break;
+  }
+  if (crossOrigin) return active === crossOrigin;  // can't see inside (E3)
+  const target = editableOf(hit);
+  return !!target && target === active;
 })()"""
 
 #: The only keys the takeover page may forward (keyboard whitelist, #155).

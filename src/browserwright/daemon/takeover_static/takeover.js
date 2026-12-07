@@ -1288,9 +1288,12 @@
               inputFailureNotice = true;
               invalidateProxy(false);
             }
-            if (msg.code === "focus_failed") {
-              // The Keyboard claim was refused: drop the local proxy session
-              // (and anything it buffered) so nothing is typed blind.
+            if (msg.code === "focus_failed" && proxyBinding &&
+                msg.requestId !== null && msg.requestId !== undefined &&
+                proxyBinding.requestId === msg.requestId) {
+              // This Keyboard claim was refused: drop its local proxy session
+              // (and anything it buffered) so nothing is typed blind. A reply
+              // to an older request never cancels a newer binding.
               invalidateProxy(false);
             }
             if (noteEl) noteEl.textContent = msg.message || "Action rejected";
