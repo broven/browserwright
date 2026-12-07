@@ -642,3 +642,91 @@ async def test_failed_membership_check_on_first_attach_keeps_the_watcher_and_its
                    for m in workspace.viewer.messages)
     finally:
         await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_phone_reselecting_a_shown_tab_that_left_revokes_it():
+    workspace = await Workspace().start()
+    try:
+        workspace.live._tab_poll_task.cancel()
+        a = workspace.channels["a"]
+        workspace.tabs = [t for t in workspace.tabs if t["targetId"] != "a"]
+        with pytest.raises(ValueError):
+            await workspace.live.switch_to_session_tab("a")
+        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        await workspace.drain()
+        assert _clicks(a) == []
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_first_attach_withdraws_a_front_tab_the_tab_list_says_left():
+    workspace = Workspace()
+    calls = {"n": 0}
+    list_real = workspace.list_tabs
+
+    async def list_tabs(session):
+        calls["n"] += 1
+        if calls["n"] >= 2:  # after the commit check, A is gone
+            workspace.tabs = [t for t in workspace.tabs if t["targetId"] != "a"]
+        return await list_real(session)
+
+    workspace.manager._list_tabs = list_tabs
+    await workspace.start()
+    try:
+        live = workspace.live
+        assert "a" not in live._known_tab_ids
+        assert live.dispatch_tap(10, 10, "a") is False
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_revoked_tab_does_not_block_the_stream_on_the_healed_tab():
+    workspace = await Workspace().start()
+    try:
+        live = workspace.live
+        live._tab_poll_task.cancel()
+        assert live._streaming
+        workspace.tabs = [t for t in workspace.tabs if t["targetId"] != "a"]
+        async with live._lock:
+            await live._attach_target_locked("a")  # re-select: A left -> revoke
+        await live.refresh_tabs()
+        assert live.target_id == "b"
+        assert "Page.startScreencast" in [m for m, _ in workspace.channels["b"].sent]
+        assert live._streaming
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_query_after_the_shown_tab_dies_keeps_other_watchers_and_dialogs():
+    workspace = await Workspace().start()
+    try:
+        live = workspace.live
+        live._tab_poll_task.cancel()
+        a = workspace.channels["a"]
+        opening(a, "still open in A")  # while A is shown
+        await workspace.drain()
+        record = live._open_dialogs["a"]
+        await live.switch_to_session_tab("b")  # the user looks at B; A's prompt stays open
+        failing = {"on": True}
+        list_real = workspace.list_tabs
+
+        async def list_tabs(session):
+            if failing["on"]:
+                raise asyncio.TimeoutError()
+            return await list_real(session)
+
+        live._list_tabs = list_tabs
+        workspace.tabs = [t for t in workspace.tabs if t["targetId"] != "b"]
+        await live._handle_shown_target_gone(live._channel_gen)
+        assert not a.closed, "a failed query closed a member's watcher"
+        failing["on"] = False
+        await live.refresh_tabs()
+        await live.answer_dialog(target_id="a", dialog_id=record["dialogId"], accept=True,
+                                 prompt_text="ok")
+        assert ("Page.handleJavaScriptDialog", {"accept": True, "promptText": "ok"}) in a.sent
+    finally:
+        await workspace.close()

@@ -50,8 +50,11 @@ def _env(runtime: str, home: str) -> dict:
     # An inherited explicit endpoint would point every CLI call elsewhere and
     # disable the auto-start this test depends on (see module docstring).
     env.pop("BW_DAEMON_URL", None)
+    # Never the user's ~/.config (real Bark endpoint); see conftest.
+    env.pop("BARK_ENDPOINT", None)
     env.update({
         "XDG_RUNTIME_DIR": runtime,
+        "XDG_CONFIG_HOME": os.path.join(runtime, "config"),
         "TMPDIR": runtime,
         "BS_HOME": home,
         "BD_CONFIG": "",

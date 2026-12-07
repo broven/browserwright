@@ -411,6 +411,10 @@ class HandoffLiveView:
                 raw_tabs = await self._fetch_tabs_locked()
                 match = next((t for t in raw_tabs if t["targetId"] == target_id), None)
                 if match is None:
+                    self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+                    if target_id == self._target_id and self._channel is not None:
+                        # The phone re-selected the shown tab, which has left.
+                        self._revoke_shown_locked()
                     raise ValueError("target does not belong to this session")
                 self._tabs = [
                     {
@@ -635,12 +639,10 @@ class HandoffLiveView:
                     "openerId": "",
                 }]
             if not any(t["targetId"] == target_id for t in raw_tabs):
-                raw_tabs.insert(0, {
-                    "targetId": target_id,
-                    "url": self._tab_url,
-                    "title": self._tab_title,
-                    "openerId": "",
-                })
+                # The query says the front tab already left: withdraw it
+                # rather than re-adding it to the member list.
+                if self._channel is not None and self._target_id == target_id:
+                    self._revoke_shown_locked()
             self._tabs = [
                 {
                     "targetId": t["targetId"],
@@ -723,7 +725,10 @@ class HandoffLiveView:
                         self.handoff_id,
                         type(e).__name__,
                     )
-                    raw_tabs = []
+                    # Unknown is not "empty": closing watchers now would lose
+                    # their dialogs. Leave everything to the next poll.
+                    self._tab_poll_wake.set()
+                    return
                 raw_tabs = [t for t in raw_tabs if t["targetId"] != dead_tid]
                 self._tabs = list(raw_tabs)
                 self._known_tab_ids = {t["targetId"] for t in raw_tabs}
@@ -1098,11 +1103,7 @@ class HandoffLiveView:
                 if target_id not in self._known_tab_ids:
                     if not switching and self._channel is ch:
                         # Re-selecting the shown tab and it has left: revoke.
-                        self._channel = None
-                        self._channel_gen += 1
-                        self._last_frame = None
-                        self._announce_stream_gap()
-                        self._tab_poll_wake.set()
+                        self._revoke_shown_locked()
                     return False
             if (still_wanted is not None and not still_wanted()) or self._stopped:
                 return False
@@ -1145,6 +1146,20 @@ class HandoffLiveView:
 
     def _set_streaming(self, active: bool) -> None:
         self._streaming = active
+
+    def _revoke_shown_locked(self) -> None:
+        """Withdraw input from the shown tab without awaiting anything.
+
+        Used when the shown tab is found to have left the session. The stream
+        flag is cleared so the poll's heal really restarts a stream on the
+        next tab (a stale ``_streaming=True`` made every restart a no-op).
+        """
+        self._channel = None
+        self._channel_gen += 1
+        self._last_frame = None
+        self._set_streaming(False)
+        self._announce_stream_gap()
+        self._tab_poll_wake.set()
 
     def _announce_stream_gap(self) -> None:
         """Tell viewers the picture stopped without a new tab taking over.
