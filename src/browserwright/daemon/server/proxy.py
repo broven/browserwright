@@ -114,6 +114,9 @@ class _SendOnlyUpstream:
         # callers must fail closed when this answer is unavailable.
         return None
 
+    def note_owned_target(self, target_id: str) -> None:
+        return None
+
     async def wait_session_announce(self, session_id: str,
                                     timeout: float = 2.0) -> bool:
         return True

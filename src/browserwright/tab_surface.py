@@ -1,15 +1,16 @@
 """Agent-facing tab management: ``tabs()`` and ``switch_tab()``.
 
 A session's browser can hold several tabs at once (extension backend: the
-session's tab group; cdp backend: the session's browser instance). The
+session's tab group; cdp --create: the session's browser instance; cdp
+--attach: the session's owned tabs and transitive popups, ADR-0017). The
 injected ``page`` is bound to exactly ONE of them — the session's *current*
 tab (ledger ``runtime.current_target_id``). These two primitives give the
 agent the rest of the surface:
 
-  - ``tabs()`` — enumerate the session's tabs. On extension this is already
-    group-scoped by the daemon (``scoped_target_infos``: "two sessions sharing
-    one Chrome stay mutually invisible at enumeration"); on cdp the session's
-    browser instance is the workspace, so its pages are the list.
+  - ``tabs()`` — enumerate the session's tabs. The daemon scopes
+    ``Target.getTargets`` per session (extension: tab group; cdp --create:
+    the browser instance; cdp --attach: owned tabs + popups), so two sessions
+    sharing one Chrome stay mutually invisible at enumeration.
   - ``switch_tab(url_or_page)`` — make another tab the session's current tab.
     The resident executor's target-changed hook rebinds the live ``page`` to
     it (same call and across calls), so the agent can keep several pages open
@@ -50,9 +51,9 @@ def _agent_target_infos(sess: Any) -> list[dict]:
     """The session's page targets, internal URLs (chrome://, about:) filtered.
 
     Reuses ``session_runtime.session_tabs`` (the single unified enumeration)
-    so the surface and the ledger can never disagree on ids. Extension:
-    already scoped to the session's tab group by the daemon; cdp: the
-    session's browser instance."""
+    so the surface and the ledger can never disagree on ids. The daemon scopes
+    the list per session (extension: tab group; cdp --create: browser
+    instance; cdp --attach: owned tabs + transitive popups)."""
     from .session_runtime import session_tabs
 
     return session_tabs(sess, include_internal=False)
@@ -62,8 +63,9 @@ def tabs() -> list[dict]:
     """List the session's open tabs: ``[{targetId, url, title, current}]``.
 
     Only the session's own tabs are listed (extension: the session's tab
-    group; cdp: the session's browser instance). ``current`` marks the tab
-    the injected ``page`` is bound to."""
+    group; cdp --create: the session's browser instance; cdp --attach: tabs
+    this session opened and their popups). ``current`` marks the tab the
+    injected ``page`` is bound to."""
     sess = current_session()
     current = getattr(sess, "current_target_id", None)
     return [

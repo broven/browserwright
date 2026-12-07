@@ -58,6 +58,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qs, urlparse
 
@@ -636,8 +637,14 @@ class PlaywrightFacade:
                 await conn.close(code=1011, reason="upstream error")
             return
 
+        on_target_created = (
+            ctx.upstream.note_owned_target if ctx is not None else None
+        )
         try:
-            await self._bridge(conn, ws_url, proxy=self._cdp_proxy(ctx))
+            await self._bridge(
+                conn, ws_url, proxy=self._cdp_proxy(ctx),
+                on_target_created=on_target_created,
+            )
         except websockets.exceptions.ConnectionClosed:
             pass
         except Exception as e:  # noqa: BLE001
@@ -663,14 +670,22 @@ class PlaywrightFacade:
         (#136). The daemon-wide Config never carries one."""
         return getattr(ctx.upstream, "session_proxy", None) if ctx is not None else None
 
-    async def _bridge(self, client: ServerConnection, upstream_url: str,
-                      proxy: str | None = None) -> None:
+    async def _bridge(
+        self,
+        client: ServerConnection,
+        upstream_url: str,
+        proxy: str | None = None,
+        on_target_created: Callable[[str], None] | None = None,
+    ) -> None:
         """Open a raw ws to the upstream Chrome and shuttle frames both ways.
 
         Transparent: no id/sessionId rewriting (unlike the agent Router) — a
         Playwright client owns the whole browser-level CDP namespace on its own
         dedicated upstream connection, so Target.*/Browser.* responses and
-        events flow back unmodified.
+        events flow back unmodified. When ``on_target_created`` is provided,
+        a read-only sniffer watches only ``Target.createTarget`` requests and
+        their matching responses so the session's adapter can attribute tabs
+        created through ``context.new_page()`` (ADR-0017).
 
         The upstream leg's keepalive is `ws_liveness`, not websockets' own:
         on a slow remote link a pong stuck behind one big reply used to close
@@ -688,8 +703,15 @@ class PlaywrightFacade:
             proxy=proxy_toward(upstream_url, proxy),
             **liveness_kwargs(),
         )
-        c2u = asyncio.create_task(self._pump(client, upstream, "c->u"))
-        u2c = asyncio.create_task(self._pump(upstream, client, "u->c"))
+        sniff_c2u: Callable[[Any], None] | None = None
+        sniff_u2c: Callable[[Any], None] | None = None
+        if on_target_created is not None:
+            sniff_c2u, sniff_u2c = _make_target_create_sniffer(
+                on_target_created)
+        c2u = asyncio.create_task(
+            self._pump(client, upstream, "c->u", on_frame=sniff_c2u))
+        u2c = asyncio.create_task(
+            self._pump(upstream, client, "u->c", on_frame=sniff_u2c))
         alive = asyncio.create_task(
             keep_alive(upstream, label="facade bridge upstream"))
         try:
@@ -718,16 +740,113 @@ class PlaywrightFacade:
                 _close_summary(client))
 
     @staticmethod
-    async def _pump(src, dst, label: str) -> None:
+    async def _pump(
+        src,
+        dst,
+        label: str,
+        on_frame: Callable[[Any], None] | None = None,
+    ) -> None:
         """Forward every frame from src to dst until either side closes."""
         try:
             async for raw in src:
+                if on_frame is not None:
+                    on_frame(raw)
                 await dst.send(raw)
         except websockets.exceptions.ConnectionClosed:
             return
         except Exception as e:  # noqa: BLE001
             logger.debug("facade pump %s ended: %r", label, e)
             return
+
+
+_CREATE_SNIFF_TTL_S = 60.0
+_CREATE_SNIFF_MAX_PENDING = 128
+
+
+def _make_target_create_sniffer(
+    on_target_created: Callable[[str], None],
+    *,
+    max_pending: int = _CREATE_SNIFF_MAX_PENDING,
+    ttl_s: float = _CREATE_SNIFF_TTL_S,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[Callable[[Any], None], Callable[[Any], None]]:
+    """Return read-only `(sniff_c2u, sniff_u2c)` callbacks for `/cdp` raw
+    passthrough.
+
+    Watches `Target.createTarget` requests and their matching responses'
+    `result.targetId` without rewriting any frame. Cheap on the hot path:
+    client→upstream frames without the substring `Target.createTarget` and
+    upstream→client frames when no create is pending (or lacking `"id"`) are
+    never JSON-parsed. Pending ids are bounded by `max_pending` and expire
+    after `ttl_s` so unanswered requests cannot grow memory or keep parsing
+    enabled for the life of the connection.
+    """
+    pending: dict[int | str, float] = {}
+
+    def _prune(now: float) -> None:
+        cutoff = now - ttl_s
+        while pending:
+            oldest_id = next(iter(pending))
+            if pending[oldest_id] < cutoff or len(pending) > max_pending:
+                del pending[oldest_id]
+            else:
+                break
+
+    def sniff_c2u(raw: Any) -> None:
+        if isinstance(raw, str):
+            if "Target.createTarget" not in raw:
+                return
+        elif isinstance(raw, (bytes, bytearray)):
+            if b"Target.createTarget" not in raw:
+                return
+        else:
+            return
+        try:
+            msg = json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if (isinstance(msg, dict)
+                and msg.get("method") == "Target.createTarget"):
+            req_id = msg.get("id")
+            if isinstance(req_id, (int, str)) and not isinstance(req_id, bool):
+                now = clock()
+                pending.pop(req_id, None)
+                pending[req_id] = now
+                _prune(now)
+
+    def sniff_u2c(raw: Any) -> None:
+        if not pending:
+            return
+        _prune(clock())
+        if not pending:
+            return
+        if isinstance(raw, str):
+            if '"id"' not in raw:
+                return
+        elif isinstance(raw, (bytes, bytearray)):
+            if b'"id"' not in raw:
+                return
+        else:
+            return
+        try:
+            msg = json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(msg, dict):
+            return
+        cid = msg.get("id")
+        if not isinstance(cid, (int, str)) or isinstance(cid, bool):
+            return
+        if cid not in pending:
+            return
+        pending.pop(cid, None)
+        result = msg.get("result")
+        if isinstance(result, dict):
+            tid = result.get("targetId")
+            if isinstance(tid, str) and tid:
+                on_target_created(tid)
+
+    return sniff_c2u, sniff_u2c
 
 
 def _close_summary(conn: Any) -> str:

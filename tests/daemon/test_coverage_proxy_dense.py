@@ -260,12 +260,14 @@ async def test_extension_detached_event_invalidates_router_binding():
     assert "ext-tab-7" not in state.attachers
 
 
-def attach_cdp(router: Router, cap: Capture, command):
+def attach_cdp(router: Router, cap: Capture, command, *,
+               owns_browser: bool = False):
     async def on_close(_reason: str) -> None:
         return None
 
     upstream = CdpUpstream(
-        router.forward_from_upstream, on_close, state=router.state)
+        router.forward_from_upstream, on_close, state=router.state,
+        owns_browser=owns_browser)
     upstream.send_command = command
     upstream.send_cdp = cap.upstream_send
     router.upstream = None
@@ -439,11 +441,28 @@ async def test_get_targets_delegates_to_adapter_regardless_of_backend_name():
         assert params == raw_params
         return {"result": {"targetInfos": native_infos}}
 
-    attach_cdp(router, cap, raw_command)
+    # Create-owned cdp sessions own the whole browser and preserve Chrome's
+    # native Target.getTargets envelope verbatim (every target type and field).
+    attach_cdp(router, cap, raw_command, owns_browser=True)
     await router.route_from_client(client, json.dumps({
         "id": 14, "method": "Target.getTargets", "params": raw_params,
     }))
     assert cap.per_client[client.client_id][-1]["result"]["targetInfos"] == native_infos
+
+    # Attach-owned cdp sessions share the browser and expose only owned targets
+    # (ADR-0017).
+    attach_up = attach_cdp(router, cap, raw_command, owns_browser=False)
+    await router.route_from_client(client, json.dumps({
+        "id": 140, "method": "Target.getTargets", "params": raw_params,
+    }))
+    assert cap.per_client[client.client_id][-1]["result"]["targetInfos"] == []
+    attach_up.note_owned_target("raw-page")
+    await router.route_from_client(client, json.dumps({
+        "id": 141, "method": "Target.getTargets", "params": raw_params,
+    }))
+    assert cap.per_client[client.client_id][-1]["result"]["targetInfos"] == [
+        native_infos[2],
+    ]
 
     native_error = {
         "error": {

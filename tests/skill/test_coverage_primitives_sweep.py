@@ -148,7 +148,9 @@ def test_resolve_current_target_reuse_recover_adopt_open(fake_session, monkeypat
         "targetId": "recovered", "accuracy": "exact"}
     assert sess.current_target_id is None
 
-    # 3. No recovery, an existing real tab is adopted (bound).
+    # 3. No recovery, an existing real tab already owned by this session
+    #    (daemon scopes Target.getTargets to the session's own tabs on every
+    #    backend — ADR-0017 for cdp --attach) is bound.
     monkeypatch.setattr(rt, "ensure_session_target", lambda s: None)
     monkeypatch.setattr(
         rt, "session_tabs",
@@ -160,7 +162,8 @@ def test_resolve_current_target_reuse_recover_adopt_open(fake_session, monkeypat
                    "title": "Real", "accuracy": "unknown"}
     assert sess.current_target_id == "real"
 
-    # 4. Empty session → open a fresh working tab (NOT adopt).
+    # 4. Empty session-scoped tab list (e.g. fresh cdp --attach session even
+    #    when the browser has other tabs) → open a fresh working tab (NOT adopt).
     sess.current_target_id = None
     monkeypatch.setattr(rt, "session_tabs", lambda s, **k: [])
     fake.responses["BrowserwrightDaemon.openBackgroundTab"] = {
