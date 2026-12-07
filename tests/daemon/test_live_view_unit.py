@@ -600,6 +600,102 @@ async def test_live_view_fanout_switch_to_last_viewer_and_nav_events():
 
 
 @pytest.mark.asyncio
+async def test_visibility_probe_hidden_gap_recovers_on_frame_and_deduplicates(monkeypatch):
+    from browserwright.daemon.server import live_view
+
+    monkeypatch.setattr(live_view, "VISIBILITY_POLL_INTERVAL_S", 0.03, raising=False)
+    monkeypatch.setattr(live_view, "EDITABLES_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(live_view, "EDITABLES_MIN_RESCAN_S", 0.01)
+
+    class VisibilityChannel(_FakePageChannel):
+        visibility = "unknown"
+        probes: list[str]
+
+        def __init__(self):
+            super().__init__("t-1")
+            self.probes = []
+
+        async def send(self, method, params=None, *, timeout=10.0):
+            await super().send(method, params, timeout=timeout)
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main"}}}
+            if method == "Page.createIsolatedWorld":
+                return {"executionContextId": 17}
+            if method == "Runtime.evaluate":
+                if params.get("expression") == "document.visibilityState":
+                    assert params["contextId"] == 17
+                    assert params["returnByValue"] is True
+                    self.probes.append(self.visibility)
+                    if self.visibility == "timeout":
+                        raise asyncio.TimeoutError
+                    return {"result": {"value": self.visibility}}
+                return {"result": {"value": []}}
+            return {}
+
+    async def until(predicate):
+        async with asyncio.timeout(1):
+            while not predicate():
+                await asyncio.sleep(0.005)
+
+    ch = VisibilityChannel()
+
+    async def open_channel(_sid, _tid):
+        return ch
+
+    async def front(_sid):
+        return {"targetId": "t-1", "url": "https://app.example/", "title": "App"}
+
+    mgr = live_view.LiveViewManager(open_channel=open_channel, resolve_front_tab=front)
+    conn = _FakeViewerConn()
+
+    def gaps():
+        return [json.loads(m) for m in conn.messages
+                if isinstance(m, str) and json.loads(m)["type"] == "stream"]
+
+    try:
+        viewer = await mgr.add_viewer("h-visible", "s1", conn)
+        await until(lambda: len(ch.probes) >= 2)
+        assert gaps() == [], "unknown visibility must not hide an ordinary static page"
+        ch.visibility = "timeout"
+        await until(lambda: "timeout" in ch.probes)
+        assert gaps() == [], "a failed probe is unknown, not hidden"
+        ch.emit("Page.screencastFrame", {
+            "data": base64.b64encode(b"BEFORE-GAP").decode(), "sessionId": 100,
+            "metadata": {"deviceWidth": 800, "deviceHeight": 600},
+        })
+        await asyncio.wait_for(conn.binary_received.wait(), 1)
+        ch.visibility = "hidden"
+        await until(lambda: len(gaps()) == 1)
+        assert gaps() == [{"type": "stream", "active": False, "reason": "hidden"}]
+        await until(lambda: ch.probes.count("hidden") >= 3)
+        assert len(gaps()) == 1
+        assert [m for m, _ in ch.sent].count("Page.bringToFront") == 2  # start + hidden transition
+        late = _FakeViewerConn()
+        late_viewer = await mgr.add_viewer("h-visible", "s1", late)
+        await until(lambda: any(isinstance(m, str) and json.loads(m).get("reason") == "hidden"
+                                for m in late.messages))
+        assert b"BEFORE-GAP" not in late.messages, "a joining viewer must not replay the frozen picture"
+        ch.visibility = "visible"
+        await until(lambda: "visible" in ch.probes)
+        ch.emit("Page.screencastFrame", {
+            "data": base64.b64encode(b"RESUMED").decode(), "sessionId": 101,
+            "metadata": {"deviceWidth": 800, "deviceHeight": 600},
+        })
+        await until(lambda: b"RESUMED" in conn.messages and b"RESUMED" in late.messages)
+        ch.visibility = "hidden"
+        await until(lambda: len(gaps()) == 2)
+        assert gaps()[1]["reason"] == "hidden"
+        await until(lambda: [m for m, _ in ch.sent].count("Page.bringToFront") == 3)
+        await mgr.remove_viewer("h-visible", late_viewer)
+        await mgr.remove_viewer("h-visible", viewer)
+        probes = len(ch.probes)
+        await asyncio.sleep(0.1)
+        assert len(ch.probes) == probes, "no visibility probing without a viewer"
+    finally:
+        await mgr.stop("h-visible")
+
+
+@pytest.mark.asyncio
 async def test_takeover_page_has_live_stage_hint_and_no_payload_logs(caplog):
     from browserwright.daemon.config import Config
     from browserwright.daemon.server.handoff import HandoffRegistry

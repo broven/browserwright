@@ -61,6 +61,7 @@ SCREENCAST_MAX_HEIGHT = 1280
 SCREENCAST_EVERY_NTH_FRAME = 1
 TAB_POLL_INTERVAL_S = 0.75
 EDITABLES_POLL_INTERVAL_S = 0.75
+VISIBILITY_POLL_INTERVAL_S = 3.0
 EDITABLES_EVAL_TIMEOUT_S = 3.0
 EDITABLES_WORLD_NAME = "browserwright-editables"
 
@@ -490,6 +491,7 @@ class HandoffLiveView:
         self._started = False
         self._streaming = False
         self._gap_announced = False
+        self._visibility_hidden = False
         # Editable rects for phone keyboard input (#155). The isolated-world
         # execution context is tied to one channel generation and re-created
         # after navigation; the last payload is replayed to joining viewers.
@@ -700,7 +702,11 @@ class HandoffLiveView:
                         viewer.enqueue_control(json.dumps(active_dialog))
                     if self._last_editables_json is not None:
                         viewer.enqueue_control(self._last_editables_json)
-                    if self._last_frame is not None:
+                    if self._visibility_hidden and self._gap_announced:
+                        viewer.enqueue_control(json.dumps({
+                            "type": "stream", "active": False, "reason": "hidden",
+                        }))
+                    elif self._last_frame is not None:
                         viewer.enqueue_frame(*self._last_frame)
             except BaseException:
                 self._viewers.discard(viewer)
@@ -1234,6 +1240,45 @@ class HandoffLiveView:
             self._last_editables_json = payload
             self._broadcast_control(payload)
 
+    async def refresh_visibility(self) -> None:
+        """A hidden shown document is a known gap; ordinary silence is not."""
+        ch = self._channel
+        gen, doc_gen = self._channel_gen, self._editables_doc_gen
+        if self._stopped or not self._viewers or ch is None:
+            return
+        try:
+            ctx_id = await self._ensure_editables_context(gen, doc_gen, ch)
+            if ctx_id is None:
+                return
+            res = await ch.send(
+                "Runtime.evaluate",
+                {"expression": "document.visibilityState", "contextId": ctx_id,
+                 "returnByValue": True},
+                timeout=EDITABLES_EVAL_TIMEOUT_S,
+            )
+            result = res.get("result") if isinstance(res, dict) else None
+            visibility = result.get("value") if isinstance(result, dict) else None
+            if visibility == "hidden" and self._list_tabs is not None:
+                # A tab may have left its group during evaluation. Never bring
+                # someone else's tab forward from an old membership snapshot.
+                members = await asyncio.wait_for(
+                    self._fetch_tabs_locked(), timeout=EDITABLES_EVAL_TIMEOUT_S,
+                )
+                if not any(t["targetId"] == ch.target_id for t in members):
+                    return
+        except Exception:  # a failed/timed-out probe means unknown
+            return
+        if (self._stopped or not self._viewers or ch is not self._channel
+                or gen != self._channel_gen or doc_gen != self._editables_doc_gen):
+            return
+        if visibility == "visible":
+            self._visibility_hidden = False
+        elif visibility == "hidden" and not self._visibility_hidden:
+            self._visibility_hidden = True
+            self._announce_stream_gap(reason="hidden")
+            with contextlib.suppress(Exception):
+                await ch.send("Page.bringToFront", {}, timeout=EDITABLES_EVAL_TIMEOUT_S)
+
     @staticmethod
     def _sanitize_editable(item: dict[str, Any]) -> dict[str, Any] | None:
         try:
@@ -1316,6 +1361,7 @@ class HandoffLiveView:
         # Scroll metadata may arrive every compositor frame. Coalesce wakes so
         # full DOM/style rescans run at most once per 250 ms, not at frame rate.
         next_scan = 0.0
+        next_visibility = 0.0
         loop = asyncio.get_running_loop()
         try:
             while not self._stopped:
@@ -1336,6 +1382,9 @@ class HandoffLiveView:
                         self.handoff_id,
                         type(e).__name__,
                     )
+                if loop.time() >= next_visibility:
+                    next_visibility = loop.time() + VISIBILITY_POLL_INTERVAL_S
+                    await self.refresh_visibility()
                 if self._editables_wake.is_set():
                     continue
                 with contextlib.suppress(asyncio.TimeoutError):
@@ -1779,6 +1828,7 @@ class HandoffLiveView:
         return ch
 
     def _reset_editables_for_target(self) -> None:
+        self._visibility_hidden = False
         self._editables_doc_gen += 1
         self._editables_ctx = None
         self._last_editables_json = None
@@ -2016,7 +2066,7 @@ class HandoffLiveView:
         self._announce_stream_gap()
         self._tab_poll_wake.set()
 
-    def _announce_stream_gap(self) -> None:
+    def _announce_stream_gap(self, *, reason: str | None = None) -> None:
         """Tell viewers the picture stopped without a new tab taking over.
 
         The page starts its no-frames countdown on this: a static page sends
@@ -2024,13 +2074,16 @@ class HandoffLiveView:
         need it (their `tab` message starts the countdown).
         """
         if not self._stopped and not self._gap_announced:
-            # One notice per gap; cleared when a stream starts again.
+            # One notice per gap; cleared on restart or the next live frame.
             self._gap_announced = True
             # A frame still queued for a slow viewer predates the gap; sending
             # it after this notice would read as "the stream came back".
             for viewer in list(self._viewers):
                 viewer.drop_pending_frame()
-            self._broadcast_control(json.dumps({"type": "stream", "active": False}))
+            payload: dict[str, Any] = {"type": "stream", "active": False}
+            if reason is not None:
+                payload["reason"] = reason
+            self._broadcast_control(json.dumps(payload))
 
     async def _restart_screencast_best_effort_locked(self) -> None:
         """Start the stream on the shown channel if viewers are waiting.
@@ -2288,6 +2341,7 @@ class HandoffLiveView:
                     "focusGen": focus_gen,
                 })
                 self._last_frame = (header_json, jpeg_bytes)
+                self._gap_announced = False  # the next frame clears the page's gap hint
 
                 # Hand frame to every viewer's single-slot send queue FIRST.
                 viewers = list(self._viewers)

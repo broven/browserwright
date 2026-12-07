@@ -144,10 +144,18 @@ the port and fix, and never silently falls back to another port.
     `Target.targetInfoChanged`), the server sends text JSON
     `{"type":"tab","targetId":"…","url":"…","title":"…"}`; the page updates its
     prominent domain banner from it.
-  - If a connected pending takeover page receives no frame for 5 s, it shows an
-    explicit hint (*"No picture from the browser. If this is your own Chrome,
-    unlock the Mac / bring Chrome to the front."*, revision E4) instead of a
-    blank area and hides it once frames resume.
+  - While viewers are connected, a visibility probe checks only
+    `document.visibilityState` in the shown tab's existing isolated world every
+    ~3 s through its page channel, on every backend. A hidden transition sends
+    one `{"type":"stream","active":false,"reason":"hidden"}` gap notice and
+    tries `Page.bringToFront` once, after fresh session-membership validation.
+    The page immediately shows *"No picture from the browser. If this is your
+    own Chrome, unlock the Mac / bring Chrome to the front."* (E4). Failed or
+    timed-out probes are unknown and do nothing; old-channel/document results
+    are discarded. A joining viewer receives the hidden gap, not a cached
+    pre-gap picture. The next frame clears the hint and gap.
+  - Waiting for a first frame or a daemon-announced stream gap shows the same
+    hint after 5 s; ordinary silence from a static visible page does not.
   - `GET /api/handoffs` reports `active_screencasts`, `active_screencast_ids`,
     and `watching_handoff_ids` alongside pending `handoffs` for diagnostics.
   - Frame payloads and WebSocket message bodies are never logged; DEBUG logging
@@ -326,6 +334,13 @@ harness's CDP attachment to the extension service worker to minimize/restore
 and focus its windows. This does not establish Mac lock/sleep behavior, which
 cannot be reproduced on Linux. The repeatable probe and measurement artifact
 are `tests/daemon/e2e/test_takeover_extension.py` and `_artifacts/extension-e4.json`.
+Subsequent visibility measurements reported `visible` while minimized, covered,
+and even when Chrome confirmed the session tab was inactive. Thus Linux proves
+neither a natural hidden transition nor Mac lock/sleep recovery. The hidden →
+visible transition is covered by a fake-channel unit test; the phone's immediate
+hint is also checked with an explicitly synthetic incoming hidden notice when
+this platform never reports hidden. Mac lock/sleep remains on the real-device
+checklist.
 
 All backends: a JavaScript dialog already open **before the handoff starts**
 is not replayed or adopted. Chromium's `Page.enable` does not re-emit it, and

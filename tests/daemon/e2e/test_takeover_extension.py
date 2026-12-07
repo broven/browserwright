@@ -40,6 +40,12 @@ def _new_session(runtime, url, name):
     return sid
 
 
+def _visibility(worker, tab_id):
+    return worker.eval(
+        f"chrome.debugger.sendCommand({{tabId:{tab_id}}}, 'Runtime.evaluate', "
+        "{expression:'document.visibilityState', returnByValue:true}).then(r => r.result.value)")
+
+
 def _measure(phone, seconds=7):
     before = phone.frame_count()
     started = time.monotonic()
@@ -69,38 +75,32 @@ def test_01_e4_minimized_and_unfocused_frames(
         tab_id = int(phone.current_tab()["targetId"].removeprefix("ext-tab-"))
         window_id = worker.eval(f"chrome.tabs.get({tab_id}).then(t => t.windowId)")
         worker.eval(f"chrome.windows.update({window_id}, {{state:'minimized'}})")
+        # Chrome's update promise can resolve before X11's WM applies the state.
+        _wait_until(lambda: worker.eval(
+            f"chrome.windows.get({window_id}).then(w => w.state)") == "minimized")
         record["minimized_state"] = worker.eval(f"chrome.windows.get({window_id})")
         assert record["minimized_state"]["state"] == "minimized", record
+        record["minimized_visibility"] = _visibility(worker, tab_id)
         record["minimized"] = _measure(phone)
+        record["minimized_end_state"] = worker.eval(f"chrome.windows.get({window_id})")
         # If frames stop, the UI must explain it instead of showing black.
         if record["minimized"]["frames"] == 0:
             hint = phone.page.locator("#no-frames-hint")
             assert hint.is_visible(), record
             assert "unlock the Mac / bring Chrome to the front" in hint.inner_text()
-        assert worker.eval(f"chrome.windows.get({window_id}).then(w => w.state)") == "minimized"
-        # Even when minimization keeps streaming here, exercise the no-picture
-        # fallback separately by stopping this harness tab's screencast. This is
-        # a forced gap, not evidence about natural minimized/locked behavior.
-        worker.eval(f"chrome.debugger.sendCommand({{tabId:{tab_id}}}, 'Page.stopScreencast')")
-        phone.page.wait_for_timeout(500)  # let the already queued JPEG drain
-        record["forced_gap_while_minimized"] = _measure(phone)
-        assert record["forced_gap_while_minimized"]["frames"] == 0, record
-        hint = phone.page.locator("#no-frames-hint")
-        assert hint.is_visible(), record
-        assert "unlock the Mac / bring Chrome to the front" in hint.inner_text()
+        # A real hidden transition may trigger the accepted bringToFront recovery.
         worker.eval(f"chrome.windows.update({window_id}, {{state:'normal', focused:true}})")
-        worker.eval(f"chrome.debugger.sendCommand({{tabId:{tab_id}}}, 'Page.startScreencast', "
-                    "{format:'jpeg', quality:60, maxWidth:1280, maxHeight:1280, everyNthFrame:1})")
         phone.wait_for_frames(phone.frame_count() + 3)
-        assert not hint.is_visible()
         other_window = worker.eval(
             f"chrome.windows.create({{url:{interactive_site.base_url + '/sibling'!r}, "
             "focused:true}).then(w => w.id)")
-        phone.page.wait_for_timeout(500)
+        _wait_until(lambda: worker.eval(f"chrome.windows.get({other_window}).then(w => w.focused)")
+                    and not worker.eval(f"chrome.windows.get({window_id}).then(w => w.focused)"))
         record["unfocused_state"] = worker.eval(f"chrome.windows.get({window_id})")
         record["covering_window"] = worker.eval(f"chrome.windows.get({other_window})")
         assert not record["unfocused_state"]["focused"], record
         assert record["covering_window"]["focused"], record
+        record["unfocused_visibility"] = _visibility(worker, tab_id)
         record["unfocused"] = _measure(phone)
         worker.eval(f"chrome.windows.update({window_id}, {{focused:true}})")
         phone.wait_for_frames(phone.frame_count() + 3)
@@ -115,6 +115,89 @@ def test_01_e4_minimized_and_unfocused_frames(
             worker.eval(f"chrome.windows.update({window_id}, {{state:'normal', focused:true}})")
         if other_window is not None:
             worker.eval(f"chrome.windows.remove({other_window})")
+        worker.close()
+        if phone is not None:
+            phone.close()
+        _cli(["session", "end", sid], runtime)
+
+
+def test_background_visibility_measurement_and_hidden_notice_ui(
+    extension_workspace, e2e_chrome, patched_ext_dir, interactive_site, takeover_phone,
+    e2e_artifacts_dir,
+):
+    runtime = extension_workspace
+    sid = _new_session(runtime, interactive_site.base_url + "/stage", "extension-hidden")
+    worker = _Worker(e2e_chrome, _extension_id_from_path(patched_ext_dir))
+    user_tab = None
+    phone = None
+    try:
+        h = _start_handoff(sid, runtime, "Hidden tab visibility recovery")
+        phone = takeover_phone("about:blank")
+        phone.page.add_init_script("""(() => {
+            const Original = WebSocket;
+            window.WebSocket = class extends Original {
+                constructor(...args) { super(...args); window.__testSocket = this; }
+            };
+        })()""")
+        phone.open(h["url"])
+        phone.wait_for_frames(3)
+        phone.page.evaluate("""() => {
+            window.__hiddenNotices = [];
+            // Registered after the production onmessage handler: observe its
+            // immediate UI result in this same event, before another JPEG.
+            window.__testSocket.addEventListener('message', event => {
+                if (typeof event.data !== 'string') return;
+                const msg = JSON.parse(event.data);
+                if (msg.type === 'stream' && msg.reason === 'hidden')
+                    __hiddenNotices.push({active:msg.active,
+                        hintVisible:!document.getElementById('no-frames-hint').hidden});
+            });
+        }""")
+        tab_id = int(phone.current_tab()["targetId"].removeprefix("ext-tab-"))
+        window_id = worker.eval(f"chrome.tabs.get({tab_id}).then(t => t.windowId)")
+        # Probe a background tab too: Xvfb's captured document may report
+        # visible even when Chrome confirms that the session tab is inactive.
+        user_tab = worker.eval(
+            f"chrome.tabs.create({{windowId:{window_id}, active:true, "
+            f"url:{interactive_site.base_url + '/sibling'!r}}}).then(t => t.id)")
+        phone.page.wait_for_timeout(500)
+        measured = _visibility(worker, tab_id)
+        phone.page.wait_for_timeout(3500)
+        notices = phone.page.evaluate("() => __hiddenNotices")
+        state = worker.eval(f"chrome.tabs.get({tab_id}).then(t => ({{active:t.active}}))")
+        (e2e_artifacts_dir / "extension-visibility-probe.json").write_text(json.dumps({
+            "background_tab_visibility": measured, "session_tab_state": state,
+            "hidden_notices": notices,
+        }, indent=2) + "\n")
+        if measured == "hidden" or notices:
+            assert notices and notices[0] == {"active": False, "hintVisible": True}
+            _wait_until(lambda: _visibility(worker, tab_id) == "visible")
+        else:
+            assert measured == "visible" and not state["active"], (measured, state)
+            # This platform never reported hidden. The daemon side is proved by
+            # the fake-channel unit test; replay its hidden wire notice here to
+            # prove the real phone handler's immediate hint (explicitly synthetic,
+            # not a claim about natural Mac lock/sleep or Xvfb visibility).
+            visible_now = phone.page.evaluate("""() => {
+                __testSocket.dispatchEvent(new MessageEvent('message', {data:
+                    JSON.stringify({type:'stream', active:false, reason:'hidden'})}));
+                return !document.getElementById('no-frames-hint').hidden;
+            }""")
+            assert visible_now is True
+        assert "unlock the Mac / bring Chrome to the front" in phone.page.locator(
+            "#no-frames-hint").inner_text()
+        phone.wait_for_frames(phone.frame_count() + 3)
+        assert not phone.page.locator("#no-frames-hint").is_visible()
+        (e2e_artifacts_dir / "extension-visibility.json").write_text(json.dumps({
+            "background_tab_visibility": measured, "hidden_notices": notices,
+            "ui_notice_source": "real" if notices else "synthetic",
+            "recovered_visibility": _visibility(worker, tab_id),
+        }, indent=2) + "\n")
+        phone.hand_back()
+        phone.wait_for_ws_closed()
+    finally:
+        if user_tab is not None:
+            worker.eval(f"chrome.tabs.remove({user_tab})")
         worker.close()
         if phone is not None:
             phone.close()
@@ -223,11 +306,12 @@ def test_extension_other_group_never_shown_switched_or_receives_input(
                 }};
                 return true;
             }})()""")
-            # Positive control: the observer must see real input on the outsider
-            # when its own (non-handed-off) session legitimately clicks there.
-            control = _cli(["-s", other, "-e", "page.locator('#text-field').click()"], runtime)
-            assert control.returncode == 0, control.stderr
-            assert "Input.dispatchMouseEvent" in worker.eval("globalThis.__bw156Calls")
+            # Positive control for the observer itself: one harmless mouse move
+            # on this harness outsider, before the isolation assertions. Avoid
+            # coupling instrumentation to the executor's humanized click path.
+            worker.eval(f"chrome.debugger.sendCommand({{tabId:{outsider_tab}}}, "
+                        "'Input.dispatchMouseEvent', {type:'mouseMoved', x:200, y:60})")
+            assert worker.eval("globalThis.__bw156Calls") == ["Input.dispatchMouseEvent"]
             worker.eval("globalThis.__bw156Calls = []")
             rejected = _send(h, {"type": "switch", "targetId": outsider_target})
             assert rejected["code"] == "invalid_target", rejected

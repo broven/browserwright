@@ -248,6 +248,10 @@
   // first frame) starts the no-frames countdown; the next frame clears it.
   function applyStreamUpdate(msg) {
     if (msg.active) return;
+    if (msg.reason === "hidden") {
+      showNoFramesHintNow();
+      return;
+    }
     // One countdown per gap: repeated notices while the stream stays down
     // (a restart failing on every poll) must not keep pushing the hint out.
     const hintShown = noFramesHintEl && !noFramesHintEl.hidden;
