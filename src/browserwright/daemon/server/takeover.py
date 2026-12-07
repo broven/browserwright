@@ -66,24 +66,76 @@ _STATIC_ASSETS: dict[str, str] = {
     "takeover.js": "application/javascript; charset=utf-8",
 }
 
-_BARE_HOST_PORT_RE = re.compile(
-    r"^(localhost|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+|(?:\d{1,3}\.){3}\d{1,3}):\d{1,5}(?:$|[/?#])",
-    re.IGNORECASE,
-)
-_BARE_DOMAIN_RE = re.compile(
-    r"^(localhost|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-f:]+\])(?:$|[/?#])",
-    re.IGNORECASE,
-)
+_SCHEME_AT_START_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*):")
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+_IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+
+
+def _idna_host(host: str) -> str:
+    """ASCII (punycode) form of a host, accepting IDN labels."""
+    try:
+        return host.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise ValueError("Invalid domain") from exc
+
+
+def _valid_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    if host.startswith("[") and host.endswith("]"):
+        return bool(re.fullmatch(r"\[[0-9a-fA-F:.]+\]", host)) and ":" in host
+    if _IPV4_RE.match(host):
+        return all(0 <= int(part) <= 255 for part in host.split("."))
+    labels = host.split(".")
+    if len(labels) < 2:
+        return False
+    return all(_HOST_LABEL_RE.match(label) for label in labels)
+
+
+def _split_bare_authority(text: str) -> tuple[str, str, str]:
+    """Split ``host[:port][/path…]`` into (host, port, rest); IDN-encodes host."""
+    match = re.match(r"^([^/?#]*)(.*)$", text, re.DOTALL)
+    if match is None:
+        raise ValueError("Invalid domain or URL")
+    authority, rest = match.group(1), match.group(2)
+    if not authority:
+        raise ValueError("URL must include a hostname")
+    port = ""
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end < 0:
+            raise ValueError("Malformed IPv6 host")
+        host = authority[: end + 1]
+        tail = authority[end + 1:]
+        if tail:
+            if not tail.startswith(":"):
+                raise ValueError("Malformed host")
+            port = tail[1:]
+    elif authority.count(":") > 1:
+        raise ValueError("IPv6 hosts must be bracketed")
+    elif ":" in authority:
+        host, port = authority.rsplit(":", 1)
+    else:
+        host = authority
+    if port:
+        if not port.isdigit() or not (1 <= int(port) <= 65535):
+            raise ValueError("URL has an invalid port")
+    host_ascii = _idna_host(host)
+    if not _valid_host(host_ascii):
+        raise ValueError("Invalid domain or URL")
+    return host_ascii, port, rest
 
 
 def normalize_navigation_url(raw: str) -> str:
     """Validate and normalize an address-bar URL for ``Page.navigate``.
 
     Accepts ``http://`` / ``https://`` URLs and bare domains
-    (``example.com`` -> ``https://example.com``). Rejects all non-HTTP(S)
-    schemes (``javascript:``, ``file:``, ``chrome:``, ``data:``, ``about:``,
-    ``blob:``, ``ftp:``, etc.), protocol-relative URLs, empty inputs, and
-    URLs with embedded whitespace or control characters.
+    (``example.com`` -> ``https://example.com``, IDNs included via punycode).
+    Rejects all non-HTTP(S) schemes (``javascript:``, ``file:``, ``chrome:``,
+    ``data:``, ``about:``, ``blob:``, ``ftp:``, etc.), protocol-relative URLs,
+    empty inputs, and URLs with embedded whitespace or control characters.
+    The scheme is only recognised at the start of the string, so a path or
+    query that contains ``://`` never turns a bare domain into a rejection.
     """
     if not isinstance(raw, str):
         raise ValueError("URL must be a string")
@@ -95,23 +147,26 @@ def normalize_navigation_url(raw: str) -> str:
     if text.startswith("//"):
         raise ValueError("Only http:// and https:// URLs are allowed")
 
-    if "://" in text:
-        scheme_raw, rest = text.split("://", 1)
-        scheme = scheme_raw.lower()
-        if scheme not in ("http", "https"):
-            raise ValueError("Only http:// and https:// URLs are allowed")
-        candidate = f"{scheme}://{rest}"
-    else:
-        # Distinguish bare host[:port] from non-http schemes like javascript:, data:, file:, chrome:.
-        head = re.split(r"[/?#]", text, maxsplit=1)[0]
-        if ":" in head and not head.startswith("["):
-            if not _BARE_HOST_PORT_RE.match(text):
-                raise ValueError("Only http:// and https:// URLs are allowed")
-            candidate = f"https://{text}"
+    scheme_match = _SCHEME_AT_START_RE.match(text)
+    if scheme_match is not None:
+        scheme = scheme_match.group(1).lower()
+        remainder = text[len(scheme_match.group(1)) + 1:]
+        if scheme in ("http", "https") and remainder.startswith("//"):
+            candidate = f"{scheme}://{remainder[2:]}"
+        elif remainder[:1].isdigit() and _looks_like_bare_host(
+            text[: len(scheme_match.group(1))]
+        ):
+            # ``localhost:3000`` / ``example.com:8443`` look like a scheme to
+            # the URL grammar; they are a bare host:port here.
+            host_ascii, port, rest = _split_bare_authority(text)
+            port_suffix = f":{port}" if port else ""
+            candidate = f"https://{host_ascii}{port_suffix}{rest}"
         else:
-            if not _BARE_DOMAIN_RE.match(text):
-                raise ValueError("Invalid domain or URL")
-            candidate = f"https://{text}"
+            raise ValueError("Only http:// and https:// URLs are allowed")
+    else:
+        host_ascii, port, rest = _split_bare_authority(text)
+        port_suffix = f":{port}" if port else ""
+        candidate = f"https://{host_ascii}{port_suffix}{rest}"
 
     try:
         parts = urlsplit(candidate)
@@ -129,6 +184,16 @@ def normalize_navigation_url(raw: str) -> str:
     if port is not None and not (1 <= port <= 65535):
         raise ValueError("URL port out of range")
     return candidate
+
+
+def _looks_like_bare_host(candidate: str) -> bool:
+    """Whether the text before a ``:`` can be a bare host (not a scheme name)."""
+    lowered = candidate.lower()
+    if lowered in ("localhost",):
+        return True
+    if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", candidate):
+        return True
+    return "." in candidate and ":" not in candidate
 
 WsMessageHandler = Callable[[Handoff, dict[str, Any], ServerConnection], Awaitable[None]]
 
@@ -228,7 +293,20 @@ class TakeoverServer:
         self.register_ws_handler("switch", self._on_ws_switch)
         self.register_ws_handler("navigate", self._on_ws_navigate)
         self.register_ws_handler("dialog-answer", self._on_ws_dialog_answer)
+        self._registry.on_created(self._on_handoff_created)
         self._registry.on_state_change(self._on_handoff_state_change)
+
+    async def _on_handoff_created(self, h: Handoff) -> None:
+        if self._live_views is None or not h.is_pending:
+            return
+        try:
+            await self._live_views.start(h.id, h.session_id)
+        except Exception as exc:  # noqa: BLE001 - never leak message payloads
+            logger.warning(
+                "takeover: watcher startup failed (%s)", type(exc).__name__,
+            )
+        if not h.is_pending:
+            await self._live_views.stop(h.id)
 
     @staticmethod
     def _build_list_tabs_fn(daemon: Any):
@@ -434,6 +512,9 @@ class TakeoverServer:
                 ],
                 "active_screencasts": len(active_ids),
                 "active_screencast_ids": active_ids,
+                "watching_handoff_ids": (
+                    self._live_views.watching_handoff_ids() if self._live_views is not None else []
+                ),
             }
             return self._respond_json(conn, http.HTTPStatus.OK, payload)
 
@@ -815,7 +896,14 @@ class TakeoverServer:
     async def _on_ws_handback(
         self, h: Handoff, _msg: dict[str, Any], _conn: ServerConnection
     ) -> None:
-        await self._registry.hand_back(h.id)
+        # Hand back must report the tab the user was actually looking at, not
+        # the ledger's stale anchor (F5): after following a popup, the shown
+        # tab is the popup. Fall back to the front tab when no live view is up.
+        final: dict[str, str] | None = None
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is not None and lv.target_id:
+            final = {"url": lv.tab_url, "title": lv.tab_title}
+        await self._registry.hand_back(h.id, final=final)
 
     async def _on_ws_decline(
         self, h: Handoff, _msg: dict[str, Any], _conn: ServerConnection
@@ -924,11 +1012,27 @@ class TakeoverServer:
         self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
     ) -> None:
         accept = msg.get("accept")
+        target_id = msg.get("targetId")
+        dialog_id = msg.get("dialogId")
         if not isinstance(accept, bool):
             await conn.send(json.dumps({
                 "type": "error",
                 "code": "invalid_dialog_answer",
                 "message": "dialog-answer requires boolean accept",
+            }))
+            return
+        if not isinstance(target_id, str) or not target_id:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_dialog_answer",
+                "message": "dialog-answer requires the dialog's targetId",
+            }))
+            return
+        if not isinstance(dialog_id, str) or not dialog_id:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_dialog_answer",
+                "message": "dialog-answer requires the dialog's dialogId",
             }))
             return
         prompt_text = msg.get("promptText")
@@ -948,7 +1052,18 @@ class TakeoverServer:
             }))
             return
         try:
-            await lv.answer_dialog(accept=accept, prompt_text=prompt_text)
+            await lv.answer_dialog(
+                target_id=target_id,
+                dialog_id=dialog_id,
+                accept=accept,
+                prompt_text=prompt_text,
+            )
+        except ValueError as exc:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "stale_dialog",
+                "message": str(exc),
+            }))
         except Exception as exc:  # noqa: BLE001
             logger.debug(
                 "takeover ws(%s): dialog-answer failed (%s)", h.id, type(exc).__name__,

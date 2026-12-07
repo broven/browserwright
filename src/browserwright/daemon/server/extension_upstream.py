@@ -1690,12 +1690,19 @@ class ExtensionUpstream:
         Maps ``target_id`` (``ext-tab-<tabId>``) to its Chrome ``tabId``;
         commands go through ``relay.send_cdp(tab_id, ...)`` and events are
         subscribed via ``relay.add_event_listener`` filtered to ``tab_id``.
+        With a ``session_id`` the target must still be a live member of that
+        session's tab group (the live view can hold a stale target id).
         """
         tab_id = _tab_id_from_target_id(target_id)
         if tab_id is None:
             tab_id = self.resolve_tab_id(target_id)
         if tab_id is None:
             raise ValueError(f"unknown targetId {target_id!r}")
+        if session_id:
+            if not await self.target_belongs_to_session(session_id, target_id):
+                raise RuntimeError(
+                    f"target {target_id!r} does not belong to session {session_id!r}"
+                )
         return _ExtensionPageChannel(self._relay, target_id, tab_id)
 
 

@@ -73,6 +73,15 @@
   /**
    * Map a client viewport tap (clientX, clientY) on the displayed (possibly
    * CSS-zoomed/panned) frame image to remote CSS pixels.
+   *
+   * The JPEG's first row IS viewport y=0: Chromium's DevTools maps a canvas
+   * click as `offsetY / screenZoom - screenOffsetTop`, where the image is drawn
+   * at `screenOffsetTop * screenZoom` (see devtools-frontend
+   * panels/screencast/InputModel.emitMouseEvent + ScreencastView). For a click
+   * on the frame itself that reduces to image-relative coordinates divided
+   * by the width-derived screenZoom — `metadata.offsetTop` is a *display*
+   * offset in DevTools, not a remote
+   * coordinate offset, and must not be added to the remote y.
    * Returns {x, y} or null if outside the rendered frame.
    */
   function mapClientPointToRemote(
@@ -95,13 +104,16 @@
     const meta = metadata || {};
     const deviceWidth = Number(meta.deviceWidth) || Number(naturalWidth) || 0;
     const deviceHeight = Number(meta.deviceHeight) || Number(naturalHeight) || 0;
-    const offsetTop = Math.max(0, Number(meta.offsetTop) || 0);
     if (deviceWidth <= 0 || deviceHeight <= 0) {
       return null;
     }
-    const effHeight = Math.max(1, deviceHeight - offsetTop);
-    const x = clamp(nx * deviceWidth, 0, deviceWidth);
-    const y = clamp(offsetTop + ny * effHeight, offsetTop, deviceHeight);
+    // DevTools screenZoom is rendered image width / deviceWidth. Use the
+    // same DIP scale for both axes: the JPEG may omit browser top controls,
+    // so its content height need not equal metadata.deviceHeight.
+    const dipPerClientPixel = deviceWidth / rect.width;
+    const contentHeight = rect.height * dipPerClientPixel;
+    const x = clamp((clientX - rect.left) * dipPerClientPixel, 0, deviceWidth);
+    const y = clamp((clientY - rect.top) * dipPerClientPixel, 0, contentHeight);
     return { x: round2(x), y: round2(y) };
   }
 

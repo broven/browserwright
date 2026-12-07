@@ -1,11 +1,11 @@
 """Per-handoff live screencast fan-out & interactive control over the takeover WebSocket (ADR-0018).
 
-One ``HandoffLiveView`` exists per pending handoff that has >= 1 connected
-viewer:
-  - On first viewer connect: resolves the session's front tab, opens a
-    backend-agnostic ``PageChannel`` via ``Upstream.open_page_channel``, calls
-    ``Page.enable``, ``Page.bringToFront`` (so background tabs produce frames),
-    and ``Page.startScreencast``.
+A ``HandoffLiveView`` belongs to each pending handoff, with zero or more viewers:
+  - At handoff start: resolves the session's front tab and opens Page-enabled
+    watcher channels through ``Upstream.open_page_channel`` for its session tab
+    set. Watchers and the tab poll survive viewer disconnects until handoff end.
+  - With viewers: reuses the shown tab's watcher channel, brings that tab to the
+    front and starts its screencast. Losing the last viewer stops only frames.
   - Never calls any ``Emulation.*`` method on the remote page.
   - Wire format per frame: one text JSON message
     ``{"type":"frame","seq":n,"metadata":{...},"targetId":"..."}`` immediately
@@ -14,7 +14,7 @@ viewer:
     initial attach, ``switch_to(target_id)``, main-frame ``Page.frameNavigated``
     / ``Page.navigatedWithinDocument``, and ``Target.targetInfoChanged``.
   - Session tab set (#153): backend-agnostic polling of ``Upstream.list_tabs``
-    while viewers are connected (plus fast pokes after taps/navigations/target
+    while a handoff is pending (plus fast pokes after taps/navigations/target
     events) sends ``{"type":"tabs","tabs":[{targetId,url,title,shown}]}`` on
     change and auto-follows newly opened popups.
   - Interactive actions (#153): ``tap`` (``Input.dispatchMouseEvent``),
@@ -26,8 +26,8 @@ viewer:
     ``Page.screencastFrameAck`` **after** handing the frame to every viewer's
     single-slot send queue (slow viewers drop older unsent frames rather than
     buffering).
-  - Teardown: stops the screencast and closes all ``PageChannel``s when the
-    last viewer leaves or the handoff leaves ``pending``.
+  - Teardown: stops the screencast when the last viewer leaves, and closes all
+    ``PageChannel``s when the handoff leaves ``pending``.
   - Logging: never logs frame payloads, URLs, dialog text, or ws message
     bodies; only counts/types at DEBUG on the takeover logger.
 """
@@ -188,15 +188,28 @@ class HandoffLiveView:
         # when the user switches the live view away, so switching back must
         # re-show its modal (CDP never re-emits javascriptDialogOpening).
         self._open_dialogs: dict[str, dict[str, Any]] = {}
+        self._dialog_seq = 0
+        self._started = False
+        self._streaming = False
         self._stopped = False
 
     @property
     def is_active(self) -> bool:
-        return not self._stopped and bool(self._viewers) and self._channel is not None
+        return not self._stopped and bool(self._viewers) and self._streaming
 
     @property
     def target_id(self) -> str:
         return self._target_id
+
+    @property
+    def tab_url(self) -> str:
+        """URL of the tab the live view is currently showing ('' when none)."""
+        return self._tab_url
+
+    @property
+    def tab_title(self) -> str:
+        """Title of the tab the live view is currently showing ('' when none)."""
+        return self._tab_title
 
     @property
     def viewer_count(self) -> int:
@@ -254,6 +267,18 @@ class HandoffLiveView:
             self._last_tabs_json = payload
             self._broadcast_control(payload)
 
+    def _dialog_payload(self, target_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Build the wire record for a dialog; ``dialogId`` binds answers to it."""
+        self._dialog_seq += 1
+        return {
+            "type": "dialog",
+            "dialogId": f"d{self._dialog_seq}",
+            "dialogType": str(params.get("type") or "alert"),
+            "message": str(params.get("message") or ""),
+            "defaultPrompt": str(params.get("defaultPrompt") or ""),
+            "targetId": target_id,
+        }
+
     def _broadcast_dialog(self, dialog: dict[str, Any]) -> None:
         target_id = str(dialog.get("targetId") or "")
         if target_id:
@@ -276,34 +301,48 @@ class HandoffLiveView:
                 "targetId": target_id,
             }))
 
+    async def start(self) -> None:
+        """Arm Page-enabled channels from handoff start, before any viewer.
+
+        Chrome only emits dialog-opening events once. These channels (and the
+        tab poll) therefore belong to the pending handoff, not to its viewers.
+        """
+        async with self._lock:
+            if self._stopped or self._started:
+                return
+            await self._start_initial_locked()
+            self._started = True
+
     async def add_viewer(self, conn: Any) -> LiveViewViewer:
         viewer = LiveViewViewer(conn, handoff_id=self.handoff_id)
         async with self._lock:
             if self._stopped:
                 raise RuntimeError(f"live view for handoff {self.handoff_id} is stopped")
-            first_viewer = not self._viewers
             self._viewers.add(viewer)
             viewer.start()
-            if first_viewer or self._channel is None:
-                try:
+            already_started = self._started
+            try:
+                if not self._started:
                     await self._start_initial_locked()
-                except BaseException:
-                    self._viewers.discard(viewer)
-                    await viewer.stop()
-                    raise
-            else:
-                # Immediately send current tab, tabs list, active dialog, and
-                # last cached frame so a second viewer joining a static page
-                # sees complete state right away.
-                if self._target_id or self._tab_url or self._tab_title:
-                    viewer.enqueue_tab(self._tab_payload_json())
-                if self._last_tabs_json is not None:
-                    viewer.enqueue_control(self._last_tabs_json)
-                active_dialog = self._open_dialogs.get(self._target_id)
-                if active_dialog is not None:
-                    viewer.enqueue_control(json.dumps(active_dialog))
-                if self._last_frame is not None:
-                    viewer.enqueue_frame(*self._last_frame)
+                    self._started = True
+                elif self._channel is not None and not self._streaming:
+                    await self._start_screencast_locked(self._channel)
+                # Replay the full current state, including a dialog raised
+                # before this viewer connected, using the original channel.
+                if already_started:
+                    if self._target_id or self._tab_url or self._tab_title:
+                        viewer.enqueue_tab(self._tab_payload_json())
+                    if self._last_tabs_json is not None:
+                        viewer.enqueue_control(self._last_tabs_json)
+                    active_dialog = self._open_dialogs.get(self._target_id)
+                    if active_dialog is not None:
+                        viewer.enqueue_control(json.dumps(active_dialog))
+                    if self._last_frame is not None:
+                        viewer.enqueue_frame(*self._last_frame)
+            except BaseException:
+                self._viewers.discard(viewer)
+                await viewer.stop()
+                raise
         logger.debug(
             "live_view(%s): viewer joined count=%d",
             self.handoff_id,
@@ -312,13 +351,14 @@ class HandoffLiveView:
         return viewer
 
     async def remove_viewer(self, viewer: LiveViewViewer) -> bool:
-        """Remove ``viewer``. Returns ``True`` when this was the last viewer."""
+        """Detach a viewer; the pending handoff keeps every Page-enabled watcher."""
         async with self._lock:
             self._viewers.discard(viewer)
             await viewer.stop()
             empty = not self._viewers
-            if empty:
-                await self._stop_locked()
+            if empty and self._channel is not None:
+                await self._stop_screencast_locked(self._channel)
+                self._last_frame = None
             logger.debug(
                 "live_view(%s): viewer left remaining=%d",
                 self.handoff_id,
@@ -391,7 +431,7 @@ class HandoffLiveView:
         if self._list_tabs is None:
             return
         async with self._lock:
-            if self._stopped or not self._viewers:
+            if self._stopped:
                 return
             await self._refresh_tabs_locked()
 
@@ -481,24 +521,41 @@ class HandoffLiveView:
         self._schedule_tab_pokes()
 
     async def answer_dialog(
-        self, *, accept: bool, prompt_text: str | None = None,
+        self,
+        *,
+        target_id: str,
+        dialog_id: str,
+        accept: bool,
+        prompt_text: str | None = None,
     ) -> None:
-        """Send ``Page.handleJavaScriptDialog`` on the active channel without
-        waiting on ``self._lock`` (so it can never deadlock behind a blocked tap)."""
-        ch = self._channel
-        if self._stopped or ch is None:
-            raise RuntimeError("no active tab for dialog answer")
+        """Answer the dialog ``dialog_id`` that the user saw on ``target_id``.
+
+        Binds the answer to that exact dialog/target (F4) and sends it through
+        the channel that owns it, so a dialog stays answerable after the user
+        switched tabs (F3). Never waits on ``self._lock`` (an answer must not
+        queue behind a click blocked inside the dialog).
+        """
+        record = self._open_dialogs.get(target_id)
+        if record is None or record.get("dialogId") != dialog_id:
+            raise ValueError("dialog is no longer open")
+        if self._stopped:
+            raise RuntimeError("live view is stopped")
+        if target_id == self._target_id and self._channel is not None:
+            ch: PageChannel | None = self._channel
+        else:
+            entry = self._bg_channels.get(target_id)
+            ch = entry[0] if entry is not None else None
+        if ch is None:
+            raise RuntimeError("dialog channel is gone")
         params: dict[str, Any] = {"accept": bool(accept)}
         if prompt_text is not None:
             params["promptText"] = prompt_text
-        logger.debug(
-            "live_view(%s): answering dialog accept=%s",
-            self.handoff_id,
-            bool(accept),
-        )
+        logger.debug("live_view(%s): dialog-answer", self.handoff_id)
         await ch.send("Page.handleJavaScriptDialog", params, timeout=10.0)
-        # Do not rely solely on javascriptDialogClosed in case a backend misses it.
-        self._open_dialogs.pop(self._target_id, None)
+        # A close event may already have removed this record, or the page may
+        # immediately have opened the next dialog. Never clear the newer one.
+        if self._open_dialogs.get(target_id) is record:
+            self._broadcast_dialog_closed(target_id)
 
     def _schedule_tab_pokes(self) -> None:
         if self._list_tabs is None or self._stopped:
@@ -618,11 +675,12 @@ class HandoffLiveView:
             dead_tid = self._target_id
             dead_entry = next((t for t in self._tabs if t["targetId"] == dead_tid), None)
             dead_opener = dead_entry.get("openerId", "") if dead_entry else ""
-            await self._close_channel_locked()
+            # The dialog died with its tab; forget it BEFORE closing so the
+            # dead channel is never demoted into a watcher.
             if dead_tid in self._open_dialogs:
-                # The dialog died with its tab; clear the phone's modal too.
                 self._broadcast_dialog_closed(dead_tid)
-            if self._list_tabs is not None and self._viewers:
+            await self._close_channel_locked()
+            if self._list_tabs is not None:
                 try:
                     raw_tabs = await self._fetch_tabs_locked()
                 except Exception as e:  # noqa: BLE001
@@ -732,9 +790,9 @@ class HandoffLiveView:
                 )
                 switched = True
             else:
-                await self._close_channel_locked()
                 if self._target_id in self._open_dialogs:
                     self._broadcast_dialog_closed(self._target_id)
+                await self._close_channel_locked()
                 self._target_id = ""
                 self._tab_url = ""
                 self._tab_title = ""
@@ -765,7 +823,7 @@ class HandoffLiveView:
 
         # Self-heal after a failed attach (e.g. a popup Chrome refuses to
         # expose): never leave viewers with no channel while a tab is live.
-        if self._channel is None and self._viewers and not self._stopped:
+        if self._channel is None and not self._stopped:
             shown = next(
                 (t for t in raw_tabs if t["targetId"] == self._target_id), None
             ) or (raw_tabs[0] if raw_tabs else None)
@@ -792,7 +850,7 @@ class HandoffLiveView:
                         self._tab_poll_wake.wait(),
                         timeout=self._tab_poll_interval_s,
                     )
-                if self._stopped or not self._viewers:
+                if self._stopped:
                     return
                 try:
                     await self.refresh_tabs()
@@ -813,15 +871,23 @@ class HandoffLiveView:
         if self._list_tabs is None or self._stopped:
             return
         wanted = {t["targetId"] for t in self._tabs if t["targetId"] != self._target_id}
+        live_ids = {t["targetId"] for t in self._tabs}
 
-        # Close channels for tabs that became shown or were closed.
+        # Close channels for tabs that became shown or were closed. A watcher
+        # that owns a still-open dialog is kept until the dialog closes (it is
+        # the session that must answer it, F3), unless its tab is gone.
         for tid in list(self._bg_channels):
-            if tid not in wanted:
-                ch, unsub = self._bg_channels.pop(tid)
-                with contextlib.suppress(Exception):
-                    unsub()
-                with contextlib.suppress(Exception):
-                    await ch.close()
+            if tid in wanted:
+                continue
+            if tid in self._open_dialogs:
+                continue
+            ch, unsub = self._bg_channels.pop(tid)
+            if tid not in live_ids and tid in self._open_dialogs:
+                self._broadcast_dialog_closed(tid)
+            with contextlib.suppress(Exception):
+                unsub()
+            with contextlib.suppress(Exception):
+                await ch.close()
 
         # Open lightweight watchers for newly discovered non-shown session tabs.
         for tid in sorted(wanted):
@@ -835,12 +901,22 @@ class HandoffLiveView:
                 with contextlib.suppress(Exception):
                     await ch.close()
                 continue
-            unsub = ch.subscribe(
-                lambda ev, _tid=tid: self._on_bg_channel_event(_tid, ev)
-            )
-            with contextlib.suppress(Exception):
-                await ch.send("Page.enable", {})
-            self._bg_channels[tid] = (ch, unsub)
+            # Own the opened channel before subscription or any await, so
+            # every exception/cancellation path has a reclaimable resource.
+            self._bg_channels[tid] = (ch, lambda: None)
+            try:
+                unsub = ch.subscribe(
+                    lambda ev, _tid=tid: self._on_bg_channel_event(_tid, ev)
+                )
+                self._bg_channels[tid] = (ch, unsub)
+                with contextlib.suppress(Exception):
+                    await ch.send("Page.enable", {})
+            except BaseException:
+                _channel, unsubscribe = self._bg_channels.pop(tid)
+                unsubscribe()
+                with contextlib.suppress(Exception):
+                    await ch.close()
+                raise
 
     async def _close_bg_channels_locked(self) -> None:
         for _tid, (ch, unsub) in list(self._bg_channels.items()):
@@ -857,13 +933,40 @@ class HandoffLiveView:
         params = event.get("params") or {}
         if method == "Page.javascriptDialogOpening" and isinstance(params, dict):
             self._spawn_bg(self._handle_bg_dialog_opening(target_id, dict(params)))
+        elif method == "Page.javascriptDialogClosed":
+            self._broadcast_dialog_closed(target_id)
 
     async def _handle_bg_dialog_opening(
         self, target_id: str, params: dict[str, Any],
     ) -> None:
         async with self._lock:
-            if self._stopped or not self._viewers:
+            if self._stopped:
                 return
+            # Re-validate membership under the lock before attaching (F6): a
+            # stale watcher whose tab left the session's set must never be
+            # brought on screen. Any doubt also means "do not attach".
+            if self._list_tabs is not None:
+                try:
+                    raw_tabs = await self._fetch_tabs_locked()
+                except Exception:  # noqa: BLE001 - doubt -> do not attach
+                    return
+                if not any(t["targetId"] == target_id for t in raw_tabs):
+                    logger.debug(
+                        "live_view(%s): ignoring dialog for non-member target=%s",
+                        self.handoff_id,
+                        target_id,
+                    )
+                    return
+                self._tabs = [
+                    {
+                        "targetId": t["targetId"],
+                        "url": t["url"],
+                        "title": t["title"],
+                        "openerId": t.get("openerId", ""),
+                    }
+                    for t in raw_tabs
+                ]
+                self._known_tab_ids = {t["targetId"] for t in raw_tabs}
             if self._target_id != target_id:
                 tab_info = next(
                     (t for t in self._tabs if t["targetId"] == target_id), None
@@ -874,17 +977,10 @@ class HandoffLiveView:
                     target_id,
                     url=url,
                     title=title,
-                    reuse_bg_channel=True,
                 )
                 await self._sync_bg_channels_locked()
                 self._broadcast_tabs_if_changed(force=True)
-            self._broadcast_dialog({
-                "type": "dialog",
-                "dialogType": str(params.get("type") or "alert"),
-                "message": str(params.get("message") or ""),
-                "defaultPrompt": str(params.get("defaultPrompt") or ""),
-                "targetId": target_id,
-            })
+            self._broadcast_dialog(self._dialog_payload(target_id, params))
 
     async def _close_channel_locked(self) -> None:
         unsub = self._unsubscribe
@@ -897,9 +993,29 @@ class HandoffLiveView:
         self._channel_gen += 1
         self._last_frame = None
         self._main_frame_id = None
-        if ch is not None:
-            with contextlib.suppress(Exception):
-                await ch.close()
+        if ch is None:
+            return
+        if not self._stopped and self._list_tabs is not None and any(
+            t["targetId"] == self._target_id for t in self._tabs
+        ):
+            # A pending handoff keeps Page enabled on all session tabs even
+            # without viewers. Switch only the screencast, not the CDP owner.
+            await self._demote_channel_to_watcher_locked(self._target_id, ch)
+            return
+        self._streaming = False
+        with contextlib.suppress(Exception):
+            await ch.close()
+
+    async def _demote_channel_to_watcher_locked(
+        self, target_id: str, ch: PageChannel,
+    ) -> None:
+        """Turn the streaming channel into a dialog watcher without closing its
+        underlying CDP session (the pending dialog belongs to that session)."""
+        await self._stop_screencast_locked(ch)
+        unsub = ch.subscribe(
+            lambda ev, _tid=target_id: self._on_bg_channel_event(_tid, ev)
+        )
+        self._bg_channels[target_id] = (ch, unsub)
 
     async def _attach_target_locked(
         self,
@@ -907,17 +1023,31 @@ class HandoffLiveView:
         *,
         url: str = "",
         title: str = "",
-        reuse_bg_channel: bool = False,
     ) -> None:
+        if target_id == self._target_id and self._channel is not None:
+            # Re-selecting the shown tab must not demote it and then open a
+            # second channel for the same underlying extension tab/dialog.
+            if url:
+                self._tab_url = url
+            if title:
+                self._tab_title = title
+            self._broadcast_tab()
+            if self._viewers and not self._streaming:
+                await self._start_screencast_locked(self._channel)
+            return
+        # Reuse a watcher as the shown channel when one exists for this target:
+        # transfer ownership BEFORE starting a new screencast, so no stale
+        # watcher is ever closed under a live stream (F2: on extension both
+        # channels share the tab, and closing one stops the screencast).
         promoted: PageChannel | None = None
-        if reuse_bg_channel and target_id in self._bg_channels:
+        if target_id in self._bg_channels:
             promoted_ch, promoted_unsub = self._bg_channels.pop(target_id)
             with contextlib.suppress(Exception):
                 promoted_unsub()
             promoted = promoted_ch
 
         await self._close_channel_locked()
-        if self._stopped or not self._viewers:
+        if self._stopped:
             if promoted is not None:
                 with contextlib.suppress(Exception):
                     await promoted.close()
@@ -925,7 +1055,7 @@ class HandoffLiveView:
 
         ch = promoted if promoted is not None else await self._open_channel(self.session_id, target_id)
         try:
-            if self._stopped or not self._viewers:
+            if self._stopped:
                 await ch.close()
                 return
             gen = self._channel_gen + 1
@@ -963,25 +1093,8 @@ class HandoffLiveView:
             if promoted is None:
                 with contextlib.suppress(Exception):
                     await ch.send("Page.enable", {})
-            # Bring background tabs to the front so Chrome emits frames (E4).
-            with contextlib.suppress(Exception):
-                await ch.send("Page.bringToFront", {})
-            # Start JPEG screencast; never touch Emulation.* on the remote page.
-            await ch.send(
-                "Page.startScreencast",
-                {
-                    "format": SCREENCAST_FORMAT,
-                    "quality": SCREENCAST_QUALITY,
-                    "maxWidth": SCREENCAST_MAX_WIDTH,
-                    "maxHeight": SCREENCAST_MAX_HEIGHT,
-                    "everyNthFrame": SCREENCAST_EVERY_NTH_FRAME,
-                },
-            )
-            logger.debug(
-                "live_view(%s): screencast started target=%s",
-                self.handoff_id,
-                target_id,
-            )
+            if self._viewers:
+                await self._start_screencast_locked(ch)
         except BaseException:
             # Close immediately on any error/cancellation so no channel leaks.
             if self._channel is ch:
@@ -990,6 +1103,28 @@ class HandoffLiveView:
                 with contextlib.suppress(Exception):
                     await ch.close()
             raise
+
+    async def _start_screencast_locked(self, ch: PageChannel) -> None:
+        with contextlib.suppress(Exception):
+            await ch.send("Page.bringToFront", {})
+        await ch.send(
+            "Page.startScreencast",
+            {
+                "format": SCREENCAST_FORMAT,
+                "quality": SCREENCAST_QUALITY,
+                "maxWidth": SCREENCAST_MAX_WIDTH,
+                "maxHeight": SCREENCAST_MAX_HEIGHT,
+                "everyNthFrame": SCREENCAST_EVERY_NTH_FRAME,
+            },
+        )
+        self._streaming = True
+        logger.debug("live_view(%s): screencast started", self.handoff_id)
+
+    async def _stop_screencast_locked(self, ch: PageChannel) -> None:
+        if self._streaming:
+            self._streaming = False
+            with contextlib.suppress(Exception):
+                await ch.send("Page.stopScreencast", {}, timeout=3.0)
 
     async def _stop_locked(self) -> None:
         self._stopped = True
@@ -1009,9 +1144,11 @@ class HandoffLiveView:
         for v in list(self._viewers):
             await v.stop()
         self._viewers.clear()
+        # Forget dialogs BEFORE closing channels so no channel is "demoted"
+        # into a watcher during teardown (that would leak it).
+        self._open_dialogs.clear()
         await self._close_bg_channels_locked()
         await self._close_channel_locked()
-        self._open_dialogs.clear()
         self._tabs.clear()
         self._known_tab_ids.clear()
         self._last_tabs_json = None
@@ -1059,13 +1196,7 @@ class HandoffLiveView:
                 self.handoff_id,
                 params.get("type"),
             )
-            self._broadcast_dialog({
-                "type": "dialog",
-                "dialogType": str(params.get("type") or "alert"),
-                "message": str(params.get("message") or ""),
-                "defaultPrompt": str(params.get("defaultPrompt") or ""),
-                "targetId": self._target_id,
-            })
+            self._broadcast_dialog(self._dialog_payload(self._target_id, params))
             return
         if method == "Page.javascriptDialogClosed":
             logger.debug("live_view(%s): dialog closed", self.handoff_id)
@@ -1208,9 +1339,14 @@ class LiveViewManager:
 
     def get(self, handoff_id: str) -> HandoffLiveView | None:
         lv = self._views.get(handoff_id)
-        if lv is not None and lv.is_active:
+        if lv is not None and not lv._stopped:
             return lv
         return None
+
+    def watching_handoff_ids(self) -> list[str]:
+        return sorted(
+            hid for hid, lv in self._views.items() if lv._started and not lv._stopped
+        )
 
     def active_handoff_ids(self) -> list[str]:
         return sorted(hid for hid, lv in self._views.items() if lv.is_active)
@@ -1218,9 +1354,7 @@ class LiveViewManager:
     def active_count(self) -> int:
         return sum(1 for lv in self._views.values() if lv.is_active)
 
-    async def add_viewer(
-        self, handoff_id: str, session_id: str, conn: Any,
-    ) -> LiveViewViewer:
+    def _get_or_create(self, handoff_id: str, session_id: str) -> HandoffLiveView:
         lv = self._views.get(handoff_id)
         if lv is None or lv._stopped:
             lv = HandoffLiveView(
@@ -1231,11 +1365,33 @@ class LiveViewManager:
                 list_tabs=self._list_tabs,
             )
             self._views[handoff_id] = lv
+        return lv
+
+    async def start(self, handoff_id: str, session_id: str) -> None:
+        """Start handoff-owned dialog watchers before the first viewer."""
+        lv = self._get_or_create(handoff_id, session_id)
+        try:
+            await lv.start()
+        except BaseException:
+            if self._views.get(handoff_id) is lv:
+                self._views.pop(handoff_id, None)
+                await lv.stop()
+            raise
+
+    async def add_viewer(
+        self, handoff_id: str, session_id: str, conn: Any,
+    ) -> LiveViewViewer:
+        lv = self._get_or_create(handoff_id, session_id)
         try:
             return await lv.add_viewer(conn)
         except BaseException:
-            if lv.viewer_count == 0 and self._views.get(handoff_id) is lv:
+            if not lv._started and lv.viewer_count == 0 and self._views.get(handoff_id) is lv:
                 self._views.pop(handoff_id, None)
+                # A cancelled first-connect may already have opened the shown
+                # channel or background watcher channels; stop the view so none
+                # of them (or their relay listeners) outlive the failed viewer.
+                with contextlib.suppress(Exception):
+                    await lv.stop()
             raise
 
     async def remove_viewer(self, handoff_id: str, viewer: LiveViewViewer) -> None:
@@ -1243,9 +1399,9 @@ class LiveViewManager:
         if lv is None:
             await viewer.stop()
             return
-        empty = await lv.remove_viewer(viewer)
-        if empty and self._views.get(handoff_id) is lv:
-            self._views.pop(handoff_id, None)
+        await lv.remove_viewer(viewer)
+        # Channels belong to the pending handoff. Only the screencast stops
+        # when its last viewer leaves; a later viewer reuses the same watchers.
 
     async def stop(self, handoff_id: str) -> None:
         lv = self._views.pop(handoff_id, None)

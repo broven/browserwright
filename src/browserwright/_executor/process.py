@@ -323,6 +323,11 @@ class _Worker:
         self._dialog_guard_handler: Any = None
         self._dialog_page_handler: Any = None
         self._dialog_guard_pages: list[Any] = []
+        # Shared-attach guard (#153 F1): one context-level dialog listener for
+        # attach-owned cdp sessions, so Playwright's driver never auto-dismisses
+        # another session's or the user's dialog in the shared browser.
+        self._shared_dialog_handler: Any = None
+        self._shared_dialog_ctx: Any = None
 
         self._thread = threading.Thread(
             target=self._run, name="bw-executor-worker", daemon=True)
@@ -614,6 +619,8 @@ class _Worker:
             attempts=_COLD_START_CONNECT_ATTEMPTS,
             backoff_s=_COLD_START_CONNECT_BACKOFF_S)
         self._context = ph.context_for_browser(self._browser)
+        # F1: subscribe at connect time BEFORE binding/pumping page events.
+        self._install_shared_attach_dialog_handler(sess)
         self._page = ph.bind_current_page(self._context, sess)
         self._page_target_id = sess.current_target_id
         self._live_page_holder.page = self._page
@@ -871,6 +878,132 @@ class _Worker:
             except Exception:  # noqa: BLE001
                 pass
 
+    # ---- shared-attach dialog ownership (#153 F1) --------------------------
+
+    def _install_shared_attach_dialog_handler(self, sess: Any) -> None:
+        """Register one context-level dialog listener for attach-owned CDP sessions.
+
+        On ``cdp --attach`` the executor's Playwright driver is connected to a
+        browser shared with other sessions and the user, and it sees every page.
+        Playwright dismisses a dialog the moment no listener exists at page or
+        context level — so an idle executor could answer another session's or
+        the user's dialog away. Registering a handler at connect time makes the
+        driver leave every dialog alone; ``_handle_shared_attach_dialog`` then
+        decides per dialog whether to mirror Playwright's default dismissal.
+        """
+        rec = getattr(sess, "session_record", None) or {}
+        ctx = self._context
+        if rec.get("backend") != "cdp" or rec.get("owner") != "attach":
+            self._shared_dialog_handler = None
+            self._shared_dialog_ctx = None
+            return
+        if ctx is None:
+            return
+        if self._shared_dialog_handler is not None and self._shared_dialog_ctx is ctx:
+            return
+        self._shared_dialog_handler = None
+        self._shared_dialog_ctx = ctx
+
+        def _on_shared_dialog(dialog: Any) -> None:
+            self._handle_shared_attach_dialog(dialog)
+
+        try:
+            ctx.on("dialog", _on_shared_dialog)
+        except Exception as e:  # noqa: BLE001 - never break cold-start over this
+            self._call_warnings.append(
+                f"could not register shared-attach dialog guard: {e}")
+            return
+        self._shared_dialog_handler = _on_shared_dialog
+
+    def _dialog_page_is_owned(self, page: Any) -> bool:
+        """Use the dialog page's exact target id and the daemon's owned set.
+
+        An auxiliary page CDP session asks Target.getTargetInfo (NEVER
+        Page.getFrameTree, which can stall with a dialog open). Both the probe
+        and detach have a short timeout; any failure/doubt leaves it alone.
+        URL matching cannot prove ownership in a shared browser.
+        """
+        import asyncio
+
+        if page is None or self._context is None:
+            return False
+
+        async def probe() -> str | None:
+            ch = None
+            try:
+                ch = await self._context._impl_obj.new_cdp_session(page._impl_obj)
+                result = await ch.send("Target.getTargetInfo", {})
+                return (result.get("targetInfo") or {}).get("targetId")
+            finally:
+                if ch is not None:
+                    try:
+                        await asyncio.wait_for(ch.detach(), timeout=0.5)
+                    except Exception:  # noqa: BLE001 - never block a dialog
+                        pass
+
+        try:
+            from ..repl.handoff_guard import suspend_handoff_guard
+            from ..repl.playwright_handle import _agent_page_targets
+            from ..session import current_session
+
+            with suspend_handoff_guard():
+                target_id = page._sync(asyncio.wait_for(probe(), timeout=1.5))
+                if not target_id:
+                    return False
+                targets = _agent_page_targets(current_session())
+            return any(t.get("targetId") == target_id for t in targets)
+        except Exception:  # noqa: BLE001 - doubt -> leave it alone
+            return False
+
+    def _has_agent_dialog_listener(self, dialog: Any) -> bool:
+        """Whether agent code registered a dialog handler (ours don't count)."""
+        internal_handlers = (
+            self._dialog_guard_handler, self._shared_dialog_handler,
+        )
+        for obj in (self._context, getattr(dialog, "page", None)):
+            if obj is None:
+                continue
+            try:
+                impl = getattr(obj, "_impl_obj", obj)
+                ours = {
+                    obj._wrap_handler(h) if hasattr(obj, "_wrap_handler") else h
+                    for h in internal_handlers if h is not None
+                }
+                if any(handler not in ours for handler in impl.listeners("dialog")):
+                    return True
+            except Exception:  # noqa: BLE001 - unknown -> leave dialog alone
+                return True
+        return False
+
+    def _handle_shared_attach_dialog(self, dialog: Any) -> None:
+        """Per-dialog ownership decision for attach-owned shared browsers.
+
+        Not ours → do nothing (leave the dialog for its owner).
+        Ours + handoff pending → do nothing (the takeover page answers).
+        Ours + an agent handler → do nothing (Playwright calls theirs).
+        Ours otherwise → mirror Playwright's default (accept beforeunload,
+        dismiss anything else) so an agent's own page never wedges.
+        """
+        try:
+            page = getattr(dialog, "page", None)
+            ours = self._dialog_page_is_owned(page)
+            if not ours:
+                return
+            from ..repl.handoff_guard import current_handoff_id
+
+            if current_handoff_id() is not None:
+                return
+            if self._has_agent_dialog_listener(dialog):
+                return
+            dtype = str(getattr(dialog, "type", "") or "")
+            if dtype == "beforeunload":
+                dialog.accept()
+            else:
+                dialog.dismiss()
+        except Exception as e:  # noqa: BLE001 - never break the executor
+            self._call_warnings.append(
+                f"shared-attach dialog handling failed: {e}")
+
     def _flush_playwright_events(self, context: Any | None) -> None:
         """Pump Playwright's sync dispatcher so listener subscription changes
         reach the driver and any pending dialog events are delivered now rather
@@ -1013,6 +1146,10 @@ class _Worker:
         self._dialog_guard_handler = None
         self._dialog_page_handler = None
         self._dialog_guard_pages = []
+        # The context (and its F1 listener) died with the connection; it is
+        # re-registered on the next cold start.
+        self._shared_dialog_handler = None
+        self._shared_dialog_ctx = None
         # The session's control-plane socket to the old daemon is dead too;
         # drop it so the rebind dials the replacement instead of a corpse.
         try:

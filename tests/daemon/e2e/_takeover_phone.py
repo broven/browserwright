@@ -42,6 +42,7 @@ class TakeoverPhone:
         self._playwright = playwright
         self._owns_browser = owns_browser
         self._closed = False
+        self._cdp_session: Any = None
 
     @classmethod
     def launch(
@@ -319,10 +320,9 @@ class TakeoverPhone:
                 const rect = geom.fittedImageRect(rawRect, img.naturalWidth, img.naturalHeight);
                 const dw = Number(meta.deviceWidth) || img.naturalWidth || 0;
                 const dh = Number(meta.deviceHeight) || img.naturalHeight || 0;
-                const ot = Number(meta.offsetTop) || 0;
                 if (!rect || dw <= 0 || dh <= 0) return null;
                 const cx = rect.left + (rx / dw) * rect.width;
-                const cy = rect.top + ((ry - ot) / Math.max(1, dh - ot)) * rect.height;
+                const cy = rect.top + (ry / dw) * rect.width;
                 const s = stage.getBoundingClientRect();
                 return {
                     x: cx,
@@ -357,10 +357,9 @@ class TakeoverPhone:
                 const rect = geom.fittedImageRect(rawRect, img.naturalWidth, img.naturalHeight);
                 const dw = Number(meta.deviceWidth) || img.naturalWidth || 0;
                 const dh = Number(meta.deviceHeight) || img.naturalHeight || 0;
-                const ot = Number(meta.offsetTop) || 0;
                 if (!rect || dw <= 0 || dh <= 0) return null;
                 const cx = rect.left + (rx / dw) * rect.width;
-                const cy = rect.top + ((ry - ot) / Math.max(1, dh - ot)) * rect.height;
+                const cy = rect.top + (ry / dw) * rect.width;
                 const s = stage.getBoundingClientRect();
                 return {
                     x: cx,
@@ -386,6 +385,68 @@ class TakeoverPhone:
         cy = s["top"] + fy * s["height"]
         self.page.touchscreen.tap(cx, cy)
         return (cx, cy)
+
+    # ---- real touch gestures via CDP Input.dispatchTouchEvent ------------
+
+    def _touch_cdp(self):
+        cdp = getattr(self, "_cdp_session", None)
+        if cdp is None:
+            cdp = self.context.new_cdp_session(self.page)
+            self._cdp_session = cdp
+        return cdp
+
+    def pinch(self, scale: float = 2.0, *, steps: int = 6) -> dict[str, float]:
+        """Synthesize a real two-finger pinch on the live stage."""
+        s = self.stage_rect()
+        cx = s["left"] + s["width"] / 2.0
+        cy = s["top"] + s["height"] / 2.0
+        start = max(20.0, min(s["width"], s["height"]) * 0.15)
+        end = start * max(1.0, float(scale))
+        cdp = self._touch_cdp()
+        cdp.send("Input.dispatchTouchEvent", {
+            "type": "touchStart",
+            "touchPoints": [
+                {"x": cx - start, "y": cy, "id": 1},
+                {"x": cx + start, "y": cy, "id": 2},
+            ],
+        })
+        for i in range(1, steps + 1):
+            d = start + (end - start) * i / steps
+            cdp.send("Input.dispatchTouchEvent", {
+                "type": "touchMove",
+                "touchPoints": [
+                    {"x": cx - d, "y": cy, "id": 1},
+                    {"x": cx + d, "y": cy, "id": 2},
+                ],
+            })
+        cdp.send("Input.dispatchTouchEvent", {
+            "type": "touchEnd", "touchPoints": [],
+        })
+        return self.zoom_state()
+
+    def drag(self, dx: float, dy: float, *, steps: int = 6) -> dict[str, float]:
+        """Synthesize a one-finger drag on the live stage."""
+        s = self.stage_rect()
+        cx = s["left"] + s["width"] / 2.0
+        cy = s["top"] + s["height"] / 2.0
+        cdp = self._touch_cdp()
+        cdp.send("Input.dispatchTouchEvent", {
+            "type": "touchStart",
+            "touchPoints": [{"x": cx, "y": cy, "id": 1}],
+        })
+        for i in range(1, steps + 1):
+            cdp.send("Input.dispatchTouchEvent", {
+                "type": "touchMove",
+                "touchPoints": [{
+                    "x": cx + dx * i / steps,
+                    "y": cy + dy * i / steps,
+                    "id": 1,
+                }],
+            })
+        cdp.send("Input.dispatchTouchEvent", {
+            "type": "touchEnd", "touchPoints": [],
+        })
+        return self.zoom_state()
 
     def tap_remote(self, css_x: float, css_y: float) -> tuple[float, float]:
         """Tap the phone screen at the current rendered position of remote (css_x, css_y)."""
@@ -439,6 +500,10 @@ class TakeoverPhone:
         if self._closed:
             return
         self._closed = True
+        if self._cdp_session is not None:
+            with contextlib.suppress(Exception):
+                self._cdp_session.detach()
+            self._cdp_session = None
         with contextlib.suppress(Exception):
             self.page.close()
         with contextlib.suppress(Exception):

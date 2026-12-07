@@ -1582,6 +1582,7 @@ class _CdpPageChannel:
         self._closed = False
         self._async_queue: asyncio.Queue[Awaitable[Any] | None] = asyncio.Queue()
         self._async_task: asyncio.Task[None] | None = None
+        self._close_task: asyncio.Task[None] | None = None
 
     @property
     def target_id(self) -> str:
@@ -1665,7 +1666,7 @@ class _CdpPageChannel:
         self._subscribers.clear()
         task = self._async_task
         self._async_task = None
-        if task is not None and not task.done():
+        if task is not None and task is not asyncio.current_task() and not task.done():
             task.cancel()
         while not self._async_queue.empty():
             try:
@@ -1680,6 +1681,22 @@ class _CdpPageChannel:
         if self._closed:
             return
         self._mark_closed()
+        # A subscriber may await close() from inside the FIFO drain task. Run
+        # the wire cleanup in its own task, shielded from the caller, so the
+        # drain task's own cancellation cannot cut stopScreencast/detach short
+        # (the local registry entry must never be dropped before detach is
+        # sent). Keep a reference so the task cannot be GC'd mid-flight.
+        close_task = asyncio.create_task(self._close_wire())
+        self._close_task = close_task
+        try:
+            await asyncio.shield(close_task)
+        except asyncio.CancelledError:
+            # The caller was cancelled (e.g. close() ran inside the drain task
+            # that is being torn down); the cleanup task continues on its own.
+            if asyncio.current_task() is not None and asyncio.current_task().cancelling():
+                raise
+
+    async def _close_wire(self) -> None:
         try:
             with contextlib.suppress(Exception):
                 await self._upstream.send_command(

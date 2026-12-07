@@ -255,22 +255,34 @@ class HandoffRegistry:
         self._fire_hooks(self._on_created_hooks, h)
         return h, True, gen
 
-    async def hand_back(self, handoff_id: str) -> Handoff | None:
-        """Read the session's front tab URL + title, then mark ``handed_back``."""
+    async def hand_back(
+        self, handoff_id: str, *, final: dict[str, str] | None = None,
+    ) -> Handoff | None:
+        """Read the session's front tab URL + title, then mark ``handed_back``.
+
+        ``final`` lets the caller supply the tab the user was actually looking
+        at (the takeover live view's shown target, e.g. a popup the page
+        opened). When omitted, the registry reads the session's front tab.
+        """
         h = self._by_id.get(handoff_id)
         if h is None:
             return None
         async with h._handback_lock:
             if not h.is_pending:
                 return h
-            final: dict[str, str] = {"url": "", "title": ""}
-            if self._read_front_tab is not None:
+            resolved: dict[str, str] = {"url": "", "title": ""}
+            if final is not None:
+                resolved = {
+                    "url": str(final.get("url") or ""),
+                    "title": str(final.get("title") or ""),
+                }
+            elif self._read_front_tab is not None:
                 try:
                     info = await asyncio.wait_for(
                         self._read_front_tab(h.session_id), timeout=5.0
                     )
                     if isinstance(info, dict):
-                        final = {
+                        resolved = {
                             "url": str(info.get("url") or ""),
                             "title": str(info.get("title") or ""),
                         }
@@ -281,7 +293,7 @@ class HandoffRegistry:
                     )
             if not h.is_pending:
                 return h
-            self._finish(h, STATE_HANDED_BACK, final=final)
+            self._finish(h, STATE_HANDED_BACK, final=resolved)
             return h
 
     def decline(self, handoff_id: str) -> Handoff | None:

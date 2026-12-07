@@ -16,11 +16,10 @@ from typing import Any
 import pytest
 import websockets
 
+from browserwright.daemon.server import takeover as takeover_module
+
 _GEOM_JS = (
-    Path(__file__).resolve().parents[2]
-    / "src"
-    / "browserwright"
-    / "daemon"
+    Path(takeover_module.__file__).resolve().parent.parent
     / "takeover_static"
     / "takeover_geom.js"
 )
@@ -78,21 +77,69 @@ def test_geom_map_client_point_unzoomed_and_zoomed():
     assert pt_zoomed == {"x": 640, "y": 360}
 
 
-def test_geom_map_client_point_offset_top_letterbox_and_out_of_bounds():
-    # Non-zero offsetTop (40px top bar on 720px viewport -> content spans y=[40, 720])
-    pt = _run_geom(
-        "(g, i) => g.mapClientPointToRemote(i.x, i.y, i.rect, i.meta, i.nw, i.nh)",
+def test_geom_map_client_point_offset_top_is_not_a_remote_offset():
+    # The JPEG's first row is viewport y=0. `offsetTop` is DevTools' *display*
+    # offset (where the image is drawn in its canvas), so it must not shift the
+    # remote y: the same image fraction maps to the same remote point for any
+    # offsetTop (reference: devtools-frontend InputModel.emitMouseEvent).
+    expr = "(g, i) => g.mapClientPointToRemote(i.x, i.y, i.rect, i.meta, i.nw, i.nh)"
+    base = {
+        "rect": {"left": 0, "top": 0, "width": 400, "height": 360},
+        "nw": 800,
+        "nh": 720,
+    }
+    for offset_top, y_px in ((0, 180), (40, 180), (137, 180)):
+        pt = _run_geom(
+            expr,
+            {
+                **base,
+                "x": 100,
+                "y": y_px,
+                "meta": {
+                    "deviceWidth": 800,
+                    "deviceHeight": 720,
+                    "offsetTop": offset_top,
+                },
+            },
+        )
+        assert pt == {"x": 200, "y": 360}
+
+    # Top row -> y=0; bottom row -> y=deviceHeight (independent of offsetTop).
+    top = _run_geom(
+        expr,
         {
-            "x": 100,
-            "y": 100,
-            "rect": {"left": 0, "top": 0, "width": 400, "height": 200},
+            **base,
+            "x": 200,
+            "y": 0,
             "meta": {"deviceWidth": 800, "deviceHeight": 720, "offsetTop": 40},
-            "nw": 800,
-            "nh": 400,
         },
     )
-    assert pt == {"x": 200, "y": 380}
+    assert top == {"x": 400, "y": 0}
+    bottom = _run_geom(
+        expr,
+        {
+            **base,
+            "x": 200,
+            "y": 360,
+            "meta": {"deviceWidth": 800, "deviceHeight": 720, "offsetTop": 40},
+        },
+    )
+    assert bottom == {"x": 400, "y": 720}
 
+    # DevTools uses the WIDTH-derived screenZoom on both axes. If a 40-DIP
+    # browser toolbar is omitted, JPEG content is only 680px tall although
+    # deviceHeight is 720. At 0.5 display zoom its middle is remote y=340,
+    # computed independently as (190 - image.top=20) / 0.5.
+    cropped = _run_geom(expr, {
+        "x": 110, "y": 190,
+        "rect": {"left": 10, "top": 20, "width": 400, "height": 340},
+        "nw": 800, "nh": 680,
+        "meta": {"deviceWidth": 800, "deviceHeight": 720, "offsetTop": 40},
+    })
+    assert cropped == {"x": 200, "y": 340}
+
+
+def test_geom_map_client_point_letterbox_and_out_of_bounds():
     # Letterboxed container (object-fit: contain): box is 400x400, natural is 1280x640 (2:1)
     # Content sits at top=100, height=200. Tapping y=50 (letterbox bar) returns null.
     outside_letterbox = _run_geom(
@@ -323,6 +370,17 @@ def test_geom_pinch_and_double_tap_zoom():
         ("  example.com/login?next=1  ", "https://example.com/login?next=1"),
         ("sub.domain.co.uk:8443/app", "https://sub.domain.co.uk:8443/app"),
         ("localhost:3000/test", "https://localhost:3000/test"),
+        (
+            "example.com/return?next=https://example.org",
+            "https://example.com/return?next=https://example.org",
+        ),
+        (
+            "https://example.com/return?next=https://example.org",
+            "https://example.com/return?next=https://example.org",
+        ),
+        ("bücher.example", "https://xn--bcher-kva.example"),
+        ("bücher.example/path?q=1", "https://xn--bcher-kva.example/path?q=1"),
+        ("BÜCHER.Example", "https://xn--bcher-kva.example"),
     ],
 )
 def test_normalize_navigation_url_valid(raw: str, expected: str):
@@ -531,11 +589,15 @@ async def test_takeover_ws_tap_navigate_switch_popup_dialog_and_gate(caplog):
                 assert dlg["dialogType"] == "prompt"
                 assert dlg["message"] == "SECRET-PROMPT-MSG"
                 assert dlg["defaultPrompt"] == "default-val"
+                assert dlg["targetId"] == "t-1"
+                assert isinstance(dlg["dialogId"], str) and dlg["dialogId"]
 
                 await ws.send(json.dumps({
                     "type": "dialog-answer",
                     "accept": True,
                     "promptText": "SUPER-SECRET-ANSWER-999",
+                    "targetId": dlg["targetId"],
+                    "dialogId": dlg["dialogId"],
                 }))
                 await asyncio.sleep(0.08)
                 dlg_calls = [p for m, p in ch1_cur.sent if m == "Page.handleJavaScriptDialog"]
@@ -552,12 +614,11 @@ async def test_takeover_ws_tap_navigate_switch_popup_dialog_and_gate(caplog):
                     "message": "From background popup",
                     "defaultPrompt": "",
                 })
-                # Expect tab/tabs switch + dialog message
-                got_types: list[str] = []
+                # Expect a switch (tab/tabs) and the dialog message
                 got_dlg: dict[str, Any] | None = None
-                for _ in range(3):
+                deadline = asyncio.get_running_loop().time() + 3.0
+                while got_dlg is None and asyncio.get_running_loop().time() < deadline:
                     m = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
-                    got_types.append(m["type"])
                     if m["type"] == "dialog":
                         got_dlg = m
                 assert lv.target_id == "t-popup"
@@ -652,11 +713,15 @@ async def test_switch_away_and_back_reuses_the_tabs_open_dialog():
             assert shown_again["targetId"] == "t-a"
             assert shown_again["message"] == "Enter code"
 
-            # Answering reaches the tab that owns the dialog (switching opened a
-            # fresh channel for t-a, so use the current one).
+            # Answering reaches the tab that owns the dialog (switching away
+            # demoted its channel, switching back promoted the same session).
             ch_a_now = channels["t-a"][-1]
             await ws.send(json.dumps({
-                "type": "dialog-answer", "accept": True, "promptText": "ABC",
+                "type": "dialog-answer",
+                "accept": True,
+                "promptText": "ABC",
+                "targetId": shown_again["targetId"],
+                "dialogId": shown_again["dialogId"],
             }))
             await asyncio.sleep(0.1)
             calls = [p for mth, p in ch_a_now.sent if mth == "Page.handleJavaScriptDialog"]
@@ -672,3 +737,177 @@ async def test_switch_away_and_back_reuses_the_tabs_open_dialog():
     finally:
         await srv.stop()
         registry.close()
+
+
+# ---- 7. Watcher/session cleanup (S1) and async close (S2) ------------------
+
+
+@pytest.mark.asyncio
+async def test_first_viewer_cancel_mid_init_reclaims_all_channels():
+    """S1: a cancelled first connect must not leak the shown channel or a
+    watcher whose Page.enable was still in flight (relay listeners included)."""
+    from browserwright.daemon.server.live_view import LiveViewManager
+
+    channels: dict[str, list[_FakePageChannel]] = {}
+    block_enable = asyncio.Event()
+
+    class _BlockingChannel(_FakePageChannel):
+        async def send(self, method, params=None, *, timeout=10.0):
+            self.sent.append((method, dict(params or {})))
+            if method == "Page.enable" and self.target_id == "t-watch":
+                await block_enable.wait()
+            return {}
+
+    async def open_channel(_sid: str, tid: str):
+        ch = _BlockingChannel(tid)
+        channels.setdefault(tid, []).append(ch)
+        return ch
+
+    async def resolve_front_tab(_sid: str):
+        return {"targetId": "t-front", "url": "https://front.example/", "title": "Front"}
+
+    async def list_tabs(_sid: str):
+        return [
+            {"targetId": "t-front", "url": "https://front.example/", "title": "Front"},
+            {"targetId": "t-watch", "url": "https://watch.example/", "title": "Watch"},
+        ]
+
+    mgr = LiveViewManager(
+        open_channel=open_channel,
+        resolve_front_tab=resolve_front_tab,
+        list_tabs=list_tabs,
+    )
+    conn = _FakeViewerConn()
+    task = asyncio.create_task(mgr.add_viewer("h-cancel", "s-1", conn))
+    deadline = asyncio.get_running_loop().time() + 3.0
+    while "t-watch" not in channels and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+    assert "t-watch" in channels, "watcher channel was never opened"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    block_enable.set()
+    await mgr.stop_all()
+
+    front = channels["t-front"][-1]
+    watcher = channels["t-watch"][-1]
+    assert front.closed, "shown channel leaked after a cancelled first connect"
+    assert watcher.closed, "watcher channel leaked after a cancelled first connect"
+    assert mgr.active_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_cdp_page_channel_close_from_async_subscriber_sends_both_commands():
+    """S2: awaiting close() from inside an async subscriber must not cut the
+    wire cleanup short (stopScreencast AND detachFromTarget)."""
+    from browserwright.daemon.server.upstream import _CdpPageChannel
+
+    sent: list[str] = []
+
+    class _Upstream:
+        def __init__(self) -> None:
+            self._page_channels: dict[str, Any] = {}
+
+        async def send_command(self, method, params=None, session_id=None, timeout=10.0):
+            sent.append(method)
+            await asyncio.sleep(0.01)
+            return {"result": {}}
+
+    upstream = _Upstream()
+    ch = _CdpPageChannel(upstream, "t-close", "daemon-sid-close")  # type: ignore[arg-type]
+    upstream._page_channels["daemon-sid-close"] = ch
+    closed = asyncio.Event()
+
+    async def subscriber(_ev: dict[str, Any]) -> None:
+        await ch.close()
+        closed.set()
+
+    ch.subscribe(subscriber)
+    ch._dispatch({"method": "Page.event"})
+    await asyncio.wait_for(closed.wait(), timeout=3.0)
+    await asyncio.sleep(0.1)
+
+    assert "Page.stopScreencast" in sent
+    assert "Target.detachFromTarget" in sent
+    assert "daemon-sid-close" not in upstream._page_channels
+
+
+# ---- 8. Background dialog for a non-member target is ignored (F6) ----------
+
+
+@pytest.mark.asyncio
+async def test_bg_dialog_for_non_member_target_never_attaches():
+    from browserwright.daemon.server.live_view import LiveViewManager
+
+    channels: dict[str, list[_FakePageChannel]] = {}
+    session_tabs: list[dict[str, Any]] = [
+        {"targetId": "t-1", "url": "https://one.example/", "title": "One"},
+        {"targetId": "t-2", "url": "https://two.example/", "title": "Two"},
+    ]
+
+    async def open_channel(_sid: str, tid: str):
+        ch = _FakePageChannel(tid)
+        channels.setdefault(tid, []).append(ch)
+        return ch
+
+    async def resolve_front_tab(_sid: str):
+        return dict(session_tabs[0])
+
+    async def list_tabs(_sid: str):
+        return [dict(t) for t in session_tabs]
+
+    mgr = LiveViewManager(
+        open_channel=open_channel,
+        resolve_front_tab=resolve_front_tab,
+        list_tabs=list_tabs,
+    )
+    conn = _FakeViewerConn()
+    await mgr.add_viewer("h-member", "s-1", conn)
+    lv = mgr.get("h-member")
+    assert lv is not None
+    watcher_two = channels["t-2"][-1]
+
+    # t-2 leaves the session's tab set; its stale watcher raises a dialog.
+    session_tabs.remove(next(t for t in session_tabs if t["targetId"] == "t-2"))
+    watcher_two.emit("Page.javascriptDialogOpening", {
+        "type": "alert", "message": "stale", "defaultPrompt": "",
+    })
+    await asyncio.sleep(0.3)
+
+    assert lv.target_id == "t-1"
+    dialog_msgs = [
+        json.loads(m) for m in conn.messages
+        if isinstance(m, str) and json.loads(m).get("type") == "dialog"
+    ]
+    assert dialog_msgs == []
+    await mgr.stop("h-member")
+
+
+@pytest.mark.asyncio
+async def test_reselect_shown_tab_never_opens_a_second_channel():
+    from browserwright.daemon.server.live_view import LiveViewManager
+
+    channels = []
+
+    async def open_channel(_sid, tid):
+        ch = _FakePageChannel(tid)
+        channels.append(ch)
+        return ch
+
+    async def resolve(_sid):
+        return {"targetId": "t-1", "url": "https://one.example/", "title": "One"}
+
+    async def list_tabs(sid):
+        return [await resolve(sid)]
+
+    mgr = LiveViewManager(open_channel=open_channel, resolve_front_tab=resolve, list_tabs=list_tabs)
+    await mgr.add_viewer("h-same", "s-1", _FakeViewerConn())
+    lv = mgr.get("h-same")
+    assert lv is not None
+    try:
+        await lv.switch_to("t-1")
+        assert len(channels) == 1
+        assert not channels[0].closed
+        assert lv.is_active
+    finally:
+        await mgr.stop("h-same")

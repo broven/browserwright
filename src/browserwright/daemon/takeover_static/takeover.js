@@ -90,7 +90,7 @@
     return applyZoomState({ scale: scale, tx: tx || 0, ty: ty || 0 });
   }
 
-  // Test-only inspection & zoom helper hook for E2E assertions (holds no secrets).
+  // E2E inspection and zoom helper hook (in-memory only; never persisted).
   Object.defineProperty(window, "__bwTakeover", {
     configurable: false,
     enumerable: true,
@@ -283,6 +283,7 @@
       message: msg.message || "",
       defaultPrompt: msg.defaultPrompt || "",
       targetId: msg.targetId || currentTab.targetId || "",
+      dialogId: msg.dialogId || "",
     };
     if (!dialogBackdrop) return;
     const dtype = activeDialog.dialogType;
@@ -468,7 +469,12 @@
 
   function sendDialogAnswer(accept) {
     if (!activeDialog) return;
-    const payload = { type: "dialog-answer", accept: Boolean(accept) };
+    const payload = {
+      type: "dialog-answer",
+      accept: Boolean(accept),
+      targetId: activeDialog.targetId,
+      dialogId: activeDialog.dialogId,
+    };
     if (activeDialog.dialogType === "prompt" && dialogInputEl) {
       payload.promptText = dialogInputEl.value;
     }
@@ -713,7 +719,9 @@
         } else if (msg.type === "dialog") {
           showDialogModal(msg);
         } else if (msg.type === "dialog-closed") {
-          hideDialogModal();
+          if (!activeDialog || !msg.targetId || activeDialog.targetId === msg.targetId) {
+            hideDialogModal();
+          }
         } else if (msg.type === "error" && noteEl) {
           noteEl.textContent = msg.message || "Action rejected";
         }

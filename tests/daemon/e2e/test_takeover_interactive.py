@@ -38,14 +38,27 @@ class _InteractiveSite:
         self._thread: threading.Thread | None = None
         self.base_url = ""
         self.host_port = ""
+        self.signals: dict[str, dict] = {}
 
     def start(self) -> None:
+        site = self
+
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, _fmt: str, *_args) -> None:  # pragma: no cover
                 return
 
             def do_GET(self) -> None:
                 path = urllib.parse.urlsplit(self.path).path
+                if path == "/signal":
+                    key = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("key", [""])[0]
+                    encoded = json.dumps(site.signals.get(key, {})).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                    return
                 if path == "/popup":
                     body = (
                         "<!doctype html><title>OAuth Popup</title>"
@@ -109,7 +122,17 @@ class _InteractiveSite:
                         "<div id='dialog-result'>none</div>"
                         "<div id='empty-zone'>empty</div>"
                         "<div id='tick'>0</div>"
-                        "<script>let n=0;setInterval(()=>{document.getElementById('tick').textContent=String(++n);},150);</script>"
+                        "<script>let n=0,lastSignal='';"
+                        "setInterval(()=>{document.getElementById('tick').textContent=String(++n)},150);"
+                        "if(['/waiting-dialog','/agent-a','/agent-b','/user-confirm'].includes(location.pathname))"
+                        "setInterval(async()=>{"
+                        "const d=await (await fetch('/signal?key='+encodeURIComponent(location.pathname),{cache:'no-store'})).json();"
+                        "if(!d.id||d.id===lastSignal)return;lastSignal=d.id;let r;"
+                        "if(d.kind==='prompt')r=prompt(d.message||'signal prompt','default-code');"
+                        "else if(d.kind==='confirm')r=confirm(d.message||'signal confirm');"
+                        "else {alert(d.message||'signal alert');r='ok';}"
+                        "document.getElementById('dialog-result').textContent=d.kind+':'+String(r);"
+                        "},1000);</script>"
                         "</body>"
                     )
                 encoded = body.encode("utf-8")
