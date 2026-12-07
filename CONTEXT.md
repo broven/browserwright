@@ -517,7 +517,9 @@ completes an auth wall, 2FA, or captcha and explicitly returns control
 (returns immediately with `{id, url, expires_at}`) and waited on outside the
 executor with `browserwright handoff wait <id>`. At most one pending handoff
 exists per session; starting another while pending returns the existing one
-unchanged (`created=false`).
+unchanged (`created=false`). Creating a handoff also fires one Bark push
+(endpoint from `BARK_ENDPOINT` or `~/.config/notifyuser/endpoint`, never
+logged); a re-start while pending does not re-push.
 
 **Trap:** the handoff `id` (`secrets.token_urlsafe(16)`) **identifies** a
 handoff; it is **not a credential** (ADR-0011). State lives in daemon memory

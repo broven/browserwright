@@ -72,10 +72,17 @@ class Daemon:
         # kill-all on graceful shutdown, orphan-sweep on startup.
         from .executor_registry import ExecutorRegistry
         from .handoff import HandoffRegistry
+        from .notify import BarkNotifier, handoff_created_hook
         from .session_state import RecoveryStateMachine, ledger_persist
         self.executors = ExecutorRegistry()
         # ADR-0018: in-memory handoff registry owned by the daemon.
         self.handoffs = HandoffRegistry(read_front_tab=self.read_session_front_tab)
+        # Issue #154: exactly one Bark push per *created* handoff. The hook is
+        # async, so the registry schedules it as a background task and
+        # `handoff.start` returns immediately whatever the push latency.
+        self.notifier = BarkNotifier()
+        self.handoffs.on_created(
+            handoff_created_hook(self.notifier, self._handoff_url))
         self.takeover_base_url: str | None = None
         self.takeover_bind_error: str | None = None
         self.takeover_configured_port: int = cfg.resolved_takeover_port()
@@ -107,6 +114,13 @@ class Daemon:
         #: own relay went quiet (ADR-0013 rule 3).
         self.shutting_down = False
         self._register(shared_context)
+
+    def _handoff_url(self, handoff) -> str | None:
+        """The takeover URL for a handoff, or ``None`` if the listener is down."""
+        base_url = self.takeover_base_url
+        if not base_url:
+            return None
+        return f"{base_url.rstrip('/')}/h/{handoff.id}"
 
     def _register(self, ctx: UpstreamContext) -> None:
         """Wire one context into the daemon: the router's back-reference (verbs
