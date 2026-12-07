@@ -907,6 +907,11 @@ def test_two_phone_viewers_cannot_type_with_another_viewers_binding(
             assert _read_value(sid, e2e_cdp_daemon, "#pass-field") == ""
             second.type_text("right-owner")
             _wait_remote_value(sid, e2e_cdp_daemon, "#pass-field", "right-owner")
+            # "wrong-owner" never landed: the first Hand back warns once (no
+            # later success, even another viewer's, proves that text arrived).
+            second.hand_back()
+            second.page.wait_for_function("() => document.getElementById('status-note').textContent"
+                ".includes(\"Some input didn't reach the page\")")
             second.hand_back()
             second.wait_for_ws_closed()
             first.wait_for_ws_closed()
