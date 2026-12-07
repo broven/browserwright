@@ -255,6 +255,15 @@ h1 {
   border: 1px solid var(--border);
 }
 
+/* Content-free indication of the field bound to the local proxy. */
+.proxy-focus-ring {
+  position: fixed;
+  border: 2px solid var(--accent);
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 3;
+}
+
 /* #155: hidden-but-focusable proxy input. It must never be display:none or
  * visibility:hidden (iOS would not raise the keyboard), must stay >=16px so
  * iOS does not zoom the page, and must not intercept taps meant for the live

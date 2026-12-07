@@ -83,6 +83,10 @@ class _KeyboardSite:
                     "<button id='submit-btn' type='submit'"
                     " style='margin-left:40px;width:160px;height:44px;font-size:18px;'>"
                     "Sign in</button>"
+                    "<fieldset disabled style='border:0;padding:0;margin:0'>"
+                    "<input id='disabled-field' class='field' autocomplete='disabled-test'>"
+                    "</fieldset>"
+                    "<input id='readonly-field' class='field' readonly autocomplete='readonly-test'>"
                     "</form>"
                     "<button type='button' id='focus-text' style='position:fixed;right:40px;top:80px'"
                     " onclick=\"document.getElementById('text-field').focus();"
@@ -91,6 +95,8 @@ class _KeyboardSite:
                     "<button type='button' id='change-attrs' style='position:fixed;right:40px;top:120px'"
                     " onclick=\"const el=document.getElementById('pass-field');"
                     "el.type='tel';el.inputMode='tel';\">Change field</button>"
+                    "<button type='button' id='popup-btn' style='position:fixed;right:40px;top:160px'"
+                    " onclick=\"window.open('/popup','_blank')\">Open popup</button>"
                     "<div style='height:760px'></div>"
                     "<input id='lower-field' class='field' type='text'"
                     " inputmode='decimal' autocomplete='off' placeholder='Lower field'>"
@@ -102,6 +108,12 @@ class _KeyboardSite:
                     "</script>"
                     "</body>"
                 )
+                if self.path == "/popup":
+                    body = (
+                        "<!doctype html><title>Keyboard Popup</title>"
+                        "<input id='popup-field' autofocus autocomplete='off' "
+                        "style='margin:40px;width:300px;height:50px;font-size:20px'>"
+                    )
                 if self.path.startswith("/suggest?"):
                     site.suggest_queries.extend(
                         urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("q", [])
@@ -325,6 +337,7 @@ def test_proxy_mirrors_remote_attributes(
             state = phone.wait_for_proxy(lambda s: s.get("active") is True)
             assert state.get("type") == "password", state
             assert state.get("autocomplete") == "current-password", state
+            assert state.get("ringVisible") is True, state
             # The proxy sits over the tapped field (same gesture positioning).
             rect = state.get("rect") or {}
             assert 0 < float(rect.get("width", 0)) <= 400
@@ -587,6 +600,121 @@ def test_editables_follow_dom_changes_and_navigation(
             phone.hand_back()
             phone.wait_for_ws_closed()
             assert phone.proxy_state().get("active") is False
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+# ---- Review regressions: tap order, effective disabled state, stale input ---
+
+
+def test_plain_tap_is_sent_before_a_following_editable_tap(
+    e2e_cdp_daemon, kb_site, takeover_phone,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "kb-tap-order")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Keyboard tap order")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_editables_pipeline(phone, sid, e2e_cdp_daemon)
+            phone.capture_input_wire()
+            points = [phone.remote_to_client(30, 65), phone.remote_to_client(130, 65)]
+            # Both gestures run on one browser task: the 260 ms timer cannot
+            # hide a wire reordering behind a slow Python/CDP round trip.
+            phone.page.evaluate("""points => {
+                const stage = document.getElementById('live-stage');
+                for (const [x, y] of points) {
+                    for (const type of ['pointerdown', 'pointerup']) {
+                        stage.dispatchEvent(new PointerEvent(type, {
+                            bubbles: true, cancelable: true, pointerId: 1,
+                            pointerType: 'touch', isPrimary: true, button: 0,
+                            clientX: x, clientY: y,
+                        }));
+                    }
+                }
+            }""", points)
+            phone.page.wait_for_timeout(350)
+            taps = [msg["x"] for msg in phone.input_wire() if msg["type"] == "tap"]
+            assert taps == pytest.approx([30, 130], abs=0.1)
+            _wait_remote_value(sid, e2e_cdp_daemon, "#text-field", "")
+            phone.hand_back()
+            phone.wait_for_ws_closed()
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+def test_effective_disabled_and_readonly_fields_do_not_summon_proxy(
+    e2e_cdp_daemon, kb_site, takeover_phone,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "kb-disabled")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Keyboard disabled fields")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_editables_pipeline(phone, sid, e2e_cdp_daemon)
+            disabled = phone.editable_matching(autocomplete="disabled-test")
+            readonly = phone.editable_matching(autocomplete="readonly-test")
+            assert disabled["disabled"] is True
+            assert readonly["readonly"] is True
+            phone.tap_remote(*_read_box_center(sid, e2e_cdp_daemon, "#disabled-field"))
+            assert phone.proxy_state().get("active") is False
+            phone.tap_remote(*_read_box_center(sid, e2e_cdp_daemon, "#readonly-field"))
+            assert phone.proxy_state().get("active") is False
+            phone.hand_back()
+            phone.wait_for_ws_closed()
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+def test_commit_from_old_tab_is_rejected_after_popup_switch(
+    e2e_cdp_daemon, kb_site, takeover_phone,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "kb-stale")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Keyboard stale popup commit")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_editables_pipeline(phone, sid, e2e_cdp_daemon)
+            phone.capture_input_wire()
+            phone.tap_editable(autocomplete="username")
+            old = phone.current_tab()
+            phone.tap_remote(*_read_box_center(sid, e2e_cdp_daemon, "#popup-btn"))
+            phone.wait_for_tabs(lambda tabs: any("/popup" in t["url"] and t["shown"] for t in tabs))
+            assert phone.current_tab()["targetId"] != old["targetId"]
+            phone.send_input_message({"type": "insert", "text": "late-commit",
+                "targetId": old["targetId"], "focusGen": old.get("focusGen", 0)})
+            phone.page.wait_for_function("""() => document.getElementById('status-note')
+                .textContent.includes('Tab changed, tap the field again')""")
+            deadline = time.monotonic() + 10.0
+            values = []
+            while time.monotonic() < deadline:
+                result = _cli(["-s", sid, "--code-stdin"], e2e_cdp_daemon, stdin=(
+                    "import json\n"
+                    "page.title()  # guarded read pumps Playwright's pending popup events\n"
+                    "for p in context.pages:\n"
+                    "    if p.url.endswith('/popup'):\n"
+                    "        print('POPUP:' + json.dumps(p.input_value('#popup-field')))\n"
+                ))
+                assert result.returncode == 0, result.stderr
+                values = [json.loads(line[6:]) for line in result.stdout.splitlines() if line.startswith("POPUP:")]
+                if values:
+                    break
+                time.sleep(0.2)
+            assert values == [""], result.stdout
+            assert phone.proxy_state().get("active") is False
+            assert phone.proxy_state().get("ringVisible") is False
+            phone.hand_back()
+            try:
+                phone.wait_for_ws_closed()
+            except TimeoutError as error:
+                state = phone.page.evaluate("() => window.__bwTakeover.state")
+                note = phone.page.locator("#status-note").inner_text()
+                raise AssertionError(f"handoff not closed: state={state!r}, note={note!r}") from error
         finally:
             phone.close()
     finally:

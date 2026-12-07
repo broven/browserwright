@@ -187,7 +187,7 @@ page and the daemon never branch on backend (ADR-0003).
   natural size. A tap at client point P on the displayed (possibly
   CSS-zoomed/panned) image maps to remote CSS pixels through the image's
   *rendered content rect* (letterboxing from `object-fit: contain` is removed
-  via `takeover_geom.js`) and sends `{"type":"tap","x","y","targetId"}`. The
+  via `takeover_geom.js`) and sends `{"type":"tap","x","y","targetId","focusGen"}`. The
   daemon dispatches `Input.dispatchMouseEvent` `mouseMoved` →
   `mousePressed` → `mouseReleased` (left, `clickCount:1`) on the shown tab via
   its channel, in a background task so a click that opens `alert()` cannot
@@ -341,7 +341,10 @@ page and the daemon never branch on backend (ADR-0003).
   `input`, `textarea`,
   `[contenteditable]:not([contenteditable="false"])`, `[role=textbox]` — as
   viewport CSS-pixel rects `{x,y,w,h}` with `type`, `autocomplete`,
-  `inputmode`, `enterkeyhint`, `disabled` and `readonly`. Same-origin iframes
+  `inputmode`, `enterkeyhint`, `disabled` and `readonly` (including effective
+  `:disabled` state inherited from a disabled fieldset and ARIA readonly/disabled).
+  Expensive style/layout checks cover the first 500 candidates in DOM order;
+  the keyboard button remains available beyond that cap. Same-origin iframes
   are not collected; cross-origin frames are a known limitation (E3) where the
   keyboard button is the fallback.
 - **Refresh & wire.** While ≥ 1 viewer is connected the daemon refreshes the
@@ -349,10 +352,19 @@ page and the daemon never branch on backend (ADR-0003).
   `Page.frameNavigated` (retiring in-flight old-document results too); a refresh
   is poked on `Page.loadEventFired`, on every
   `Page.screencastFrame` whose scroll/size/scale metadata changed, and by a
-  ~750 ms timer (covers DOM changes). `{"type":"editables","targetId",
+  ~750 ms timer (covers DOM changes). Frame-triggered rescans are coalesced to
+  at most one full scan per 250 ms. `{"type":"editables","targetId","focusGen",
   "rects":[...]}` is broadcast only when the list changed (and replayed from
   the cached payload to a joining viewer). A stale-context `Runtime.evaluate`
   error just drops the context; the next tick recreates it.
+- **Input binding.** `tab` and `editables` messages carry `focusGen`, a
+  monotonically increasing generation of the shown target/document (attach,
+  switch, and main-frame navigation advance it). This is independent of the
+  registry's executor-guard `gen`. The proxy snapshots `{targetId, focusGen}`
+  when focused, and every `tap` / `insert` / `key` echoes it. The daemon rejects
+  stale input and tells the page *"Tab changed, tap the field again"*. Queued
+  and in-flight waits from a retired focus are cancelled so they cannot hold
+  up input in a new tab. There is no per-field or per-keystroke handshake.
 - **Proxy input.** One hidden-but-focusable `<input id="proxy-input">` sits on
   the takeover page: `opacity: 0.01`, `font-size: 16px` (iOS must not zoom),
   `pointer-events: none`, `position: fixed` over the mapped field. A tap is
@@ -362,7 +374,10 @@ page and the daemon never branch on backend (ADR-0003).
   and sends the remote click right there (not through the double-tap delay) so
   the remote field is focused before any keyboard input that follows. The
   `touchend` that trails the gesture is canceled so the synthesized mouse
-  events cannot blur the proxy again. A miss stays a plain click.
+  events cannot blur the proxy again. A miss stays a plain click; any deferred
+  plain tap is flushed before a following editable tap, never sent after it.
+  A content-free focus ring marks the mapped field and follows local zoom/pan;
+  blur or a target/document change clears the binding and ring.
   - Attribute mapping: `password` stays password; email / tel / url
     stay themselves; number becomes `type=text` + `inputmode=numeric` unless
     the field declares its own `inputmode`; everything else is `type=text`.
@@ -380,8 +395,10 @@ page and the daemon never branch on backend (ADR-0003).
   `input`/`beforeinput` with `insertText` / `insertReplacementText` sends the
   inserted data and clears the proxy. Paste
   (`clipboardData.getData('text')`) sends the same way and is
-  `preventDefault`ed. Each commit travels as `{"type":"insert","text"}`.
-- **Keys.** The proxy's `keydown` sends `{"type":"key","key","shift"}` for a
+  `preventDefault`ed. Each commit travels as
+  `{"type":"insert","text","targetId","focusGen"}`.
+- **Keys.** The proxy's `keydown` sends
+  `{"type":"key","key","shift","targetId","focusGen"}` for a
   **whitelist of three keys**. Backspace also accepts `beforeinput
   deleteContentBackward` (some soft keyboards swallow the keydown) and de-dupes
   the pair. The daemon rejects anything outside the whitelist and dispatches
@@ -390,6 +407,13 @@ page and the daemon never branch on backend (ADR-0003).
   modifier, plus a `char` event with `text="\r"` for Enter so forms submit.
   Inserts and keys share one FIFO worker per live view, so typing order is
   preserved and a send blocked by a JS dialog cannot reorder later input.
+- **Hand back / decline drain.** Before either page action ends the handoff,
+  input admission is frozen and accepted input is drained for at most 2 s,
+  before the final URL/title read and before stopping the worker. On timeout
+  the handoff stays pending, the page says *"Still sending input; try again"*,
+  and both actions are re-enabled. Admission remains frozen through a
+  successful final read so another viewer cannot race in new accepted input.
+  Cancel and expiry still stop immediately.
 - **Logging.** The takeover ws handler logs the message **type only**. Typed
   text, key payloads and `Input.insertText` params never reach a log record at
   any level, and nothing is written to disk. The takeover socket, raw-CDP

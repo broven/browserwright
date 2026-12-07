@@ -556,6 +556,10 @@ class TakeoverPhone:
                 const r = el.getBoundingClientRect();
                 return {
                     active: document.activeElement === el,
+                    targetId: el.dataset.targetId || '',
+                    focusGen: Number(el.dataset.focusGen) || 0,
+                    ringVisible: Boolean(document.getElementById('proxy-focus-ring') &&
+                        !document.getElementById('proxy-focus-ring').hidden),
                     type: el.type,
                     autocomplete: el.getAttribute('autocomplete'),
                     inputmode: el.getAttribute('inputmode'),
@@ -630,6 +634,34 @@ class TakeoverPhone:
             }""",
             text,
         )
+
+    def capture_input_wire(self) -> None:
+        """Record only routing/tap metadata and retain a test-only socket ref."""
+        self.page.evaluate("""() => {
+            window.__bwTestWire = [];
+            const send = WebSocket.prototype.send;
+            WebSocket.prototype.send = function(data) {
+                if (typeof data === 'string') {
+                    const msg = JSON.parse(data);
+                    if (['tap', 'insert', 'key'].includes(msg.type)) {
+                        window.__bwTestSocket = this;
+                        window.__bwTestWire.push({type: msg.type, x: msg.x,
+                            targetId: msg.targetId, focusGen: msg.focusGen});
+                    }
+                }
+                return send.call(this, data);
+            };
+        }""")
+
+    def input_wire(self) -> list[dict[str, Any]]:
+        return self.page.evaluate("() => window.__bwTestWire || []")
+
+    def send_input_message(self, payload: dict[str, Any]) -> None:
+        """Replay a delayed input packet through the real takeover socket."""
+        self.page.evaluate("""payload => {
+            if (!window.__bwTestSocket) throw new Error('no captured takeover socket');
+            window.__bwTestSocket.send(JSON.stringify(payload));
+        }""", payload)
 
     def keyboard_button(self) -> None:
         """Tap the always-available keyboard button (summons the proxy input)."""

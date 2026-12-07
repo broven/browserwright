@@ -72,6 +72,16 @@ KEY_WHITELIST: dict[str, tuple[str, int]] = {
     "Tab": ("Tab", 9),
 }
 KEY_MODIFIER_SHIFT = 8  # CDP's Input modifier bitmask
+STALE_INPUT_MESSAGE = "Tab changed, tap the field again"
+INPUT_DRAIN_TIMEOUT_S = 2.0
+EDITABLES_MIN_RESCAN_S = 0.25
+
+
+def stale_input_payload(target_id: str, focus_gen: int) -> dict[str, Any]:
+    return {
+        "type": "error", "code": "stale_input", "message": STALE_INPUT_MESSAGE,
+        "targetId": target_id, "focusGen": focus_gen,
+    }
 
 #: Collector evaluated in a main-frame isolated world through the page
 #: channel. Returns visible editable elements of the top document as
@@ -89,7 +99,11 @@ EDITABLES_JS = r"""
   const candidates = document.querySelectorAll(
     'input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'
   );
+  // Bound style/layout work to the first 500 candidates in DOM order. Fields
+  // beyond the cap still work through the manual keyboard fallback.
+  let examined = 0;
   for (const el of candidates) {
+    if (examined++ >= 500) break;
     if (el.tagName === "INPUT" && NON_EDITABLE_INPUT_TYPES.includes(el.type)) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
@@ -97,7 +111,6 @@ EDITABLES_JS = r"""
     if (rect.top >= window.innerHeight || rect.left >= window.innerWidth) continue;
     const style = window.getComputedStyle(el);
     if (!style || style.display === "none" || style.visibility === "hidden") continue;
-    const isFormField = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
     out.push({
       x: round2(rect.left),
       y: round2(rect.top),
@@ -107,10 +120,8 @@ EDITABLES_JS = r"""
       autocomplete: attr(el, "autocomplete"),
       inputmode: attr(el, "inputmode"),
       enterkeyhint: attr(el, "enterkeyhint"),
-      disabled: isFormField
-        ? Boolean(el.disabled)
-        : el.getAttribute("aria-disabled") === "true",
-      readonly: isFormField ? Boolean(el.readOnly) : false,
+      disabled: el.matches(":disabled") || attr(el, "aria-disabled") === "true",
+      readonly: Boolean(el.readOnly) || attr(el, "aria-readonly") === "true",
     });
   }
   return out;
@@ -234,6 +245,9 @@ class HandoffLiveView:
         self._channel: PageChannel | None = None
         self._channel_gen = 0
         self._target_id = ""
+        self._focus_gen = 0
+        self._accepting_inputs = True
+        self._finish_input_lock = asyncio.Lock()
         self._tab_url = ""
         self._tab_title = ""
         self._main_frame_id: str | None = None
@@ -283,9 +297,10 @@ class HandoffLiveView:
         # text typed after it, without blocking the WebSocket reader on a click
         # that opens a JS dialog.
         self._action_queue: asyncio.Queue[
-            tuple[int, PageChannel, tuple[Any, ...]]
+            tuple[int, int, PageChannel, str, tuple[Any, ...]]
         ] = asyncio.Queue()
         self._action_worker: asyncio.Task[None] | None = None
+        self._active_input_binding: tuple[str, int] | None = None
         self._stopped = False
 
     @property
@@ -305,6 +320,42 @@ class HandoffLiveView:
     def tab_title(self) -> str:
         """Title of the tab the live view is currently showing ('' when none)."""
         return self._tab_title
+
+    @property
+    def focus_generation(self) -> int:
+        return self._focus_gen
+
+    def matches_input_focus(self, target_id: Any, focus_gen: Any) -> bool:
+        return (
+            not self._stopped
+            and self._channel is not None
+            and isinstance(target_id, str)
+            and bool(target_id)
+            and target_id == self._target_id
+            and isinstance(focus_gen, int)
+            and not isinstance(focus_gen, bool)
+            and focus_gen == self._focus_gen
+        )
+
+    @contextlib.asynccontextmanager
+    async def finishing_inputs(self, timeout: float = INPUT_DRAIN_TIMEOUT_S):
+        """Freeze admission and drain accepted input through the final read.
+
+        On timeout the caller leaves the handoff pending and can retry. Holding
+        this context through the registry transition prevents another viewer's
+        newly accepted input from being lost during the final URL/title read.
+        """
+        async with self._finish_input_lock:
+            self._accepting_inputs = False
+            try:
+                try:
+                    await asyncio.wait_for(self._action_queue.join(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    yield False
+                else:
+                    yield True
+            finally:
+                self._accepting_inputs = not self._stopped
 
     @property
     def viewer_count(self) -> int:
@@ -332,6 +383,7 @@ class HandoffLiveView:
         return json.dumps({
             "type": "tab",
             "targetId": self._target_id,
+            "focusGen": self._focus_gen,
             "url": self._tab_url,
             "title": self._tab_title,
         })
@@ -546,7 +598,7 @@ class HandoffLiveView:
                 return
             await self._refresh_tabs_locked()
 
-    def dispatch_tap(self, x: float, y: float, target_id: str) -> bool:
+    def dispatch_tap(self, x: float, y: float, target_id: str, focus_gen: int) -> bool:
         """Queue a left click at remote CSS coordinates ``(x, y)`` on ``target_id``.
 
         Ignores taps whose ``target_id`` is no longer the shown tab. The tap
@@ -560,10 +612,12 @@ class HandoffLiveView:
         ch = self._channel
         if ch is None:
             return False
-        return self._enqueue_action(("tap", float(x), float(y)), ch=ch)
+        return self._enqueue_action(
+            ("tap", float(x), float(y)), target_id=target_id, focus_gen=focus_gen,
+        )
 
-    async def _run_tap(self, gen: int, ch: PageChannel, x: float, y: float) -> None:
-        if self._stopped or gen != self._channel_gen:
+    async def _run_tap(self, gen: int, focus_gen: int, ch: PageChannel, x: float, y: float) -> None:
+        if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
             return
         # Schedule a quick tab-poll poke in case the tap opens a popup (even if
         # mouseReleased stalls behind a modal dialog).
@@ -574,7 +628,7 @@ class HandoffLiveView:
                 {"type": "mouseMoved", "x": x, "y": y},
                 timeout=10.0,
             )
-            if self._stopped or gen != self._channel_gen:
+            if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
                 return
             await ch.send(
                 "Input.dispatchMouseEvent",
@@ -587,7 +641,7 @@ class HandoffLiveView:
                 },
                 timeout=10.0,
             )
-            if self._stopped or gen != self._channel_gen:
+            if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
                 return
             await ch.send(
                 "Input.dispatchMouseEvent",
@@ -611,47 +665,88 @@ class HandoffLiveView:
 
     # ---- phone keyboard input (#155) --------------------------------------
 
-    def enqueue_insert(self, text: str) -> bool:
-        """Queue committed text for ``Input.insertText`` on the shown tab."""
+    def enqueue_insert(self, text: str, *, target_id: str, focus_gen: int) -> bool:
+        """Queue committed text only for the proxy's bound target/document."""
         if not isinstance(text, str) or not text:
             return False
-        return self._enqueue_action(("insert", text))
+        return self._enqueue_action(("insert", text), target_id=target_id, focus_gen=focus_gen)
 
-    def enqueue_key(self, key: str, shift: bool = False) -> bool:
-        """Queue one whitelisted key for ``Input.dispatchKeyEvent``."""
+    def enqueue_key(
+        self, key: str, shift: bool = False, *, target_id: str, focus_gen: int,
+    ) -> bool:
+        """Queue one whitelisted key for the proxy's bound target/document."""
         if key not in KEY_WHITELIST:
-            raise ValueError(f"key not in the takeover whitelist: {key!r}")
-        return self._enqueue_action(("key", key, bool(shift)))
+            raise ValueError("key not in the takeover whitelist")
+        return self._enqueue_action(("key", key, bool(shift)), target_id=target_id, focus_gen=focus_gen)
 
     def _enqueue_action(
-        self, action: tuple[Any, ...], *, ch: PageChannel | None = None,
+        self, action: tuple[Any, ...], *, target_id: str, focus_gen: int,
     ) -> bool:
-        if self._stopped:
+        if not self._accepting_inputs or not self.matches_input_focus(target_id, focus_gen):
             return False
-        channel = ch if ch is not None else self._channel
-        if channel is None:
-            return False
-        self._action_queue.put_nowait((self._channel_gen, channel, action))
-        if self._action_worker is None or self._action_worker.done():
-            self._action_worker = asyncio.create_task(self._action_worker_loop())
+        channel = self._channel
+        assert channel is not None
+        self._action_queue.put_nowait((self._channel_gen, focus_gen, channel, target_id, action))
+        self._ensure_action_worker()
         return True
+
+    def _ensure_action_worker(self) -> None:
+        if self._stopped:
+            return
+        if self._action_worker is not None and not self._action_worker.done():
+            return
+        task = asyncio.create_task(self._action_worker_loop())
+        self._action_worker = task
+
+        def done(finished: asyncio.Task[None]) -> None:
+            if not finished.cancelled():
+                error = finished.exception()
+                if error is not None:
+                    logger.debug("live_view(%s): input worker ended (%s)",
+                                 self.handoff_id, type(error).__name__)
+            if self._action_worker is finished:
+                self._action_worker = None
+                if not self._stopped and not self._action_queue.empty():
+                    self._ensure_action_worker()
+
+        task.add_done_callback(done)
+
+    def _retire_input_worker(self) -> None:
+        """An old target/document must not hold newer input behind a CDP wait."""
+        if self._active_input_binding is not None and not self._stopped:
+            self._broadcast_control(json.dumps(stale_input_payload(*self._active_input_binding)))
+        task = self._action_worker
+        if task is not None and not task.done():
+            task.cancel()
+        while not self._action_queue.empty():
+            try:
+                _gen, focus_gen, _ch, target_id, _action = self._action_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not self._stopped:
+                self._broadcast_control(json.dumps(stale_input_payload(target_id, focus_gen)))
+            self._action_queue.task_done()
 
     async def _action_worker_loop(self) -> None:
         """Run queued taps/inserts/keys strictly in order (concurrency 1)."""
         try:
             while not self._stopped:
-                gen, ch, action = await self._action_queue.get()
-                if self._stopped or gen != self._channel_gen:
-                    continue
+                gen, focus_gen, ch, target_id, action = await self._action_queue.get()
                 try:
+                    if self._stopped:
+                        continue
+                    if gen != self._channel_gen or focus_gen != self._focus_gen:
+                        self._broadcast_control(json.dumps(stale_input_payload(target_id, focus_gen)))
+                        continue
+                    self._active_input_binding = (target_id, focus_gen)
                     if action[0] == "tap":
-                        await self._run_tap(gen, ch, float(action[1]), float(action[2]))
+                        await self._run_tap(gen, focus_gen, ch, float(action[1]), float(action[2]))
                     elif action[0] == "insert":
                         await ch.send(
                             "Input.insertText", {"text": action[1]}, timeout=10.0,
                         )
                     else:
-                        await self._dispatch_key(ch, str(action[1]), bool(action[2]))
+                        await self._dispatch_key(gen, focus_gen, ch, str(action[1]), bool(action[2]))
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001 - e.g. dialog blocks the send
@@ -661,11 +756,14 @@ class HandoffLiveView:
                         action[0],
                         type(e).__name__,
                     )
+                finally:
+                    self._active_input_binding = None
+                    self._action_queue.task_done()
         except asyncio.CancelledError:
             raise
 
     async def _dispatch_key(
-        self, ch: PageChannel, key: str, shift: bool,
+        self, gen: int, focus_gen: int, ch: PageChannel, key: str, shift: bool,
     ) -> None:
         code, vk = KEY_WHITELIST[key]
         base: dict[str, Any] = {
@@ -675,20 +773,21 @@ class HandoffLiveView:
             "nativeVirtualKeyCode": vk,
             "modifiers": KEY_MODIFIER_SHIFT if shift else 0,
         }
-        await ch.send(
-            "Input.dispatchKeyEvent", {"type": "rawKeyDown", **base}, timeout=10.0,
-        )
-        if key == "Enter":
-            # A ``char`` event carries the newline so forms submit like a real
-            # Enter key press (rawKeyDown alone only fires keydown).
+        async def emit(event_type: str, **extra: Any) -> bool:
+            if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
+                return False
             await ch.send(
-                "Input.dispatchKeyEvent",
-                {"type": "char", "text": "\r", "unmodifiedText": "\r", **base},
-                timeout=10.0,
+                "Input.dispatchKeyEvent", {"type": event_type, **base, **extra}, timeout=10.0,
             )
-        await ch.send(
-            "Input.dispatchKeyEvent", {"type": "keyUp", **base}, timeout=10.0,
-        )
+            return True
+
+        if not await emit("rawKeyDown"):
+            return
+        # Recheck the binding between every phase: keydown may navigate, and
+        # its char/keyup must never be transferred to the replacement document.
+        if key == "Enter" and not await emit("char", text="\r", unmodifiedText="\r"):
+            return
+        await emit("keyUp")
 
     async def refresh_editables(self) -> None:
         """Collect and broadcast the shown tab's visible editable rects."""
@@ -697,6 +796,7 @@ class HandoffLiveView:
         ch = self._channel
         gen = self._channel_gen
         doc_gen = self._editables_doc_gen
+        focus_gen = self._focus_gen
         target_id = self._target_id
         if ch is None or not target_id:
             return
@@ -733,6 +833,7 @@ class HandoffLiveView:
         payload = json.dumps({
             "type": "editables",
             "targetId": target_id,
+            "focusGen": focus_gen,
             "rects": rects,
         })
         if payload != self._last_editables_json:
@@ -818,10 +919,19 @@ class HandoffLiveView:
             self._editables_task = asyncio.create_task(self._editables_loop())
 
     async def _editables_loop(self) -> None:
+        # Scroll metadata may arrive every compositor frame. Coalesce wakes so
+        # full DOM/style rescans run at most once per 250 ms, not at frame rate.
+        next_scan = 0.0
+        loop = asyncio.get_running_loop()
         try:
             while not self._stopped:
                 if not self._viewers:
                     return
+                delay = next_scan - loop.time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                self._editables_wake.clear()
+                next_scan = loop.time() + EDITABLES_MIN_RESCAN_S
                 try:
                     await self.refresh_editables()
                 except asyncio.CancelledError:
@@ -832,7 +942,8 @@ class HandoffLiveView:
                         self.handoff_id,
                         type(e).__name__,
                     )
-                self._editables_wake.clear()
+                if self._editables_wake.is_set():
+                    continue
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(
                         self._editables_wake.wait(),
@@ -1289,6 +1400,7 @@ class HandoffLiveView:
         if unsubscribe is not None:
             unsubscribe()
         if self._channel is ch:
+            self._retire_input_worker()
             self._channel = None
             self._channel_gen += 1
             self._set_streaming(False)
@@ -1422,6 +1534,7 @@ class HandoffLiveView:
                 self._channel_gen += 1
                 self._last_frame = None
                 self._reset_editables_for_target()
+                self._retire_input_worker()
                 # Stop its stream first, so `_streaming` never claims a stream
                 # while no channel is shown (a later restart would no-op).
                 if previous_channel is not None:
@@ -1453,6 +1566,7 @@ class HandoffLiveView:
             self._channel = ch
             if switching:
                 self._channel_gen += 1
+                self._focus_gen += 1
                 self._main_frame_id = None
             self._target_id = target_id
             if previous_shown and previous_shown != target_id:
@@ -1582,6 +1696,7 @@ class HandoffLiveView:
         while not self._action_queue.empty():
             with contextlib.suppress(asyncio.QueueEmpty):
                 self._action_queue.get_nowait()
+                self._action_queue.task_done()
         for task in list(self._bg_tasks):
             if not task.done():
                 task.cancel()
@@ -1648,18 +1763,21 @@ class HandoffLiveView:
                 fid = frame.get("id")
                 if isinstance(fid, str) and fid:
                     self._main_frame_id = fid
+                self._focus_gen += 1
+                self._retire_input_worker()
                 new_url = frame.get("url")
                 if isinstance(new_url, str) and new_url != self._tab_url:
                     self._tab_url = new_url
-                    self._broadcast_tab()
                     self._update_cached_tab_meta(self._target_id, url=new_url)
+                self._broadcast_tab()  # a reload also retires the old input binding
                 # The isolated world died with the old document. Retire any
                 # in-flight result too; it must not repopulate this cache.
                 self._editables_doc_gen += 1
                 self._editables_ctx = None
                 if self._last_editables_json is not None:
                     empty = json.dumps({
-                        "type": "editables", "targetId": self._target_id, "rects": [],
+                        "type": "editables", "targetId": self._target_id,
+                        "focusGen": self._focus_gen, "rects": [],
                     })
                     if empty != self._last_editables_json:
                         self._last_editables_json = empty
