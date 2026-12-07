@@ -144,12 +144,25 @@ def _ws_action(takeover_url: str, action: str) -> list[dict]:
     ws_url = f"ws://{parsed.netloc}{parsed.path}/ws"
     origin = f"http://{parsed.netloc}"
 
+    async def _recv_state(ws, *, timeout: float = 5.0) -> dict:
+        # The socket also carries live-view traffic (tab/frame/stream text and
+        # binary JPEG frames, #159); only `state` messages matter here.
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = max(0.05, deadline - time.monotonic())
+            raw = await asyncio.wait_for(ws.recv(), timeout=rem)
+            if not isinstance(raw, str):
+                continue
+            msg = json.loads(raw)
+            if msg.get("type") == "state":
+                return msg
+
     async def _run() -> list[dict]:
         msgs: list[dict] = []
         async with websockets.connect(ws_url, origin=origin, proxy=None) as ws:
-            msgs.append(json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0)))
+            msgs.append(await _recv_state(ws))
             await ws.send(json.dumps({"type": action}))
-            msgs.append(json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0)))
+            msgs.append(await _recv_state(ws))
         return msgs
 
     return asyncio.run(_run())
