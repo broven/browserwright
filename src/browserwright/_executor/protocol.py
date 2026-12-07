@@ -151,15 +151,21 @@ class ExecuteRequest:
     env: dict[str, str] = field(default_factory=dict)
     executor_id: str | None = None
     task: TaskEnvelope | None = None
+    # Daemon-stamped handoff authority state: ``{"id": str | None, "gen": int}``.
+    # Optional so older / unit-test callers omitting it stay compatible.
+    handoff: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "code": self.code,
             "timeout_ms": self.timeout_ms,
             "env": dict(self.env),
             "executor_id": self.executor_id,
             "task": self.task.to_dict() if self.task is not None else None,
         }
+        if self.handoff is not None:
+            out["handoff"] = dict(self.handoff)
+        return out
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ExecuteRequest":
@@ -190,12 +196,25 @@ class ExecuteRequest:
         task = TaskEnvelope.from_dict(raw_task) if raw_task is not None else None
         if task is not None and code:
             raise ValueError("ExecuteRequest must contain code or task, not both")
+        raw_handoff = d.get("handoff")
+        handoff: dict[str, Any] | None = None
+        if raw_handoff is not None:
+            if not isinstance(raw_handoff, dict):
+                raise ValueError("ExecuteRequest.handoff must be an object")
+            hid = raw_handoff.get("id")
+            gen = raw_handoff.get("gen")
+            if hid is not None and not isinstance(hid, str):
+                raise ValueError("ExecuteRequest.handoff.id must be a string or null")
+            if isinstance(gen, bool) or not isinstance(gen, int):
+                raise ValueError("ExecuteRequest.handoff.gen must be an integer")
+            handoff = {"id": hid, "gen": gen}
         return cls(
             code=code,
             timeout_ms=timeout,
             env=request_env,
             executor_id=executor_id,
             task=task,
+            handoff=handoff,
         )
 
 

@@ -47,7 +47,7 @@ from . import _namespace
 # is the executor's resident one.
 _EXECUTOR_NAMES = frozenset(
     {"page", "context", "snapshot", "state", "reset", "run_task",
-     "tabs", "switch_tab"}
+     "tabs", "switch_tab", "handoff"}
 )
 
 

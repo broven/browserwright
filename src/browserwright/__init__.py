@@ -42,6 +42,7 @@ from .errors import (  # noqa: F401
     CDPError,
     DaemonUnavailable,
     ElementNotFound,
+    HandoffActive,
     NeedsUserConfirm,
     NetworkError,
     PageLoadFailed,
@@ -52,6 +53,7 @@ from .primitives.discovery_api import (  # noqa: F401
     load_site_skill,
     run_task,
 )
+from .primitives.handoff import handoff  # noqa: F401
 from .primitives.http import http_get  # noqa: F401
 from .primitives.site import (  # noqa: F401
     bootstrap_site,
@@ -67,6 +69,8 @@ EXPORTS = [
     # session tab management (Playwright cannot express the session's
     # current tab; see tab_surface.py)
     "tabs", "switch_tab",
+    # user handoff (auth wall / 2FA / captcha; returns immediately)
+    "handoff",
     # memory + site
     "bootstrap_site", "remember", "remember_global", "remember_preference",
     "memory_read",
@@ -75,7 +79,7 @@ EXPORTS = [
     "list_site_skills", "load_site_skill", "run_task",
     # errors
     "BrowserwrightError", "PageLoadFailed", "ElementNotFound", "AuthWall",
-    "Captcha", "NetworkError", "DaemonUnavailable", "CDPError",
+    "Captcha", "HandoffActive", "NetworkError", "DaemonUnavailable", "CDPError",
     "NeedsUserConfirm", "UnsupportedContentType", "TabMatchError",
     "OperationTimeout",
 ]

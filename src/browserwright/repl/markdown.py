@@ -96,14 +96,17 @@ def render_page_markdown(page: Any, *, mode: str = "auto") -> RenderedPage:
     ``browserwright markdown <url>`` command. Returns the full text — capping it
     is the caller's job, because the two surfaces want opposite things.
     """
+    from .handoff_guard import suspend_handoff_guard
+
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES!r}, got {mode!r}")
 
     want_article = mode in ("auto", "article")
-    raw = isolated_evaluate(page,
-        _md_normalize.build_script(extract=want_article),
-        {"extract": want_article},
-    )
+    with suspend_handoff_guard():
+        raw = isolated_evaluate(page,
+            _md_normalize.build_script(extract=want_article),
+            {"extract": want_article},
+        )
 
     ctype = _content_type(raw.get("contentType", ""))
     if ctype and ctype not in _HTML_TYPES:

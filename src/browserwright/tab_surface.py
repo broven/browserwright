@@ -66,8 +66,12 @@ def tabs() -> list[dict]:
     group; cdp --create: the session's browser instance; cdp --attach: tabs
     this session opened and their popups). ``current`` marks the tab the
     injected ``page`` is bound to."""
+    from .repl.handoff_guard import suspend_handoff_guard
+
     sess = current_session()
     current = getattr(sess, "current_target_id", None)
+    with suspend_handoff_guard():
+        infos = _agent_target_infos(sess)
     return [
         {
             "targetId": t["targetId"],
@@ -75,7 +79,7 @@ def tabs() -> list[dict]:
             "title": t.get("title", ""),
             "current": t["targetId"] == current,
         }
-        for t in _agent_target_infos(sess)
+        for t in infos
     ]
 
 
@@ -149,6 +153,9 @@ def switch_tab(url_or_page: Any) -> dict:
         page.locator("...").fill("...")
         switch_tab("docs.example.com/api-keys")   # re-read the docs
     """
+    from .repl.handoff_guard import check_guard
+
+    check_guard("switch_tab")
     sess = current_session()
     infos = _agent_target_infos(sess)
     if not infos:

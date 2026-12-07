@@ -93,8 +93,11 @@ def make_snapshot(handle: PlaywrightHandle, warn=None):
         Returns the snapshot as a string (one node per line, indented to show
         tree structure). Empty-page result is the bare root line.
         """
-        page = handle.page
-        snap = page.aria_snapshot(mode="ai")
+        from .handoff_guard import suspend_handoff_guard
+
+        with suspend_handoff_guard():
+            page = handle.page
+            snap = page.aria_snapshot(mode="ai")
         if interactive_only:
             snap = _filter_interactive(snap)
         if max_chars is not None and len(snap) > max_chars:

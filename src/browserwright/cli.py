@@ -43,6 +43,8 @@ Usage:
   browserwright session list [--json]
   browserwright session prune [--idle=SECONDS]
   browserwright whoami --session=ID
+  browserwright handoff wait <id> [--timeout S]  (0 handed back, 75 pending, 4 declined, 3 expired/cancelled, 1 unknown/unreachable)
+  browserwright handoff cancel <id>
   browserwright userscript {push|list|remove|toggle|logs} ...
 
   browserwright markdown <url> [--mode=auto|article|full] [--backend=extension|cdp]
@@ -1341,6 +1343,129 @@ def _cmd_whoami(args: list[str], *, session_id: Optional[str] = None) -> int:
     return 0
 
 
+HANDOFF_HELP = """Usage:
+  browserwright handoff wait <id> [--timeout S]
+  browserwright handoff cancel <id>
+
+Wait for or cancel a pending user handoff directly on the daemon control
+surface (never through the executor; never auto-starts a daemon).
+
+Exit codes for `handoff wait`:
+  0   handed back (prints final URL and title of the session's front tab)
+  75  still pending (re-run the same command)
+  4   declined by user
+  3   expired or cancelled (message says which)
+  1   unknown handoff id or daemon unreachable
+"""
+
+
+def _cmd_handoff(args: list[str]) -> int:
+    """``browserwright handoff {wait|cancel} <id>`` (ADR-0018)."""
+    from .primitives.handoff import (
+        HandoffRpcError,
+        call_handoff_cancel,
+        call_handoff_wait,
+    )
+
+    if not args or args[0] in {"-h", "--help"}:
+        sys.stdout.write(HANDOFF_HELP)
+        return 0 if args else 1
+
+    sub = args[0]
+    rest = args[1:]
+
+    if sub == "wait":
+        if not rest or rest[0] in {"-h", "--help"}:
+            print("usage: browserwright handoff wait <id> [--timeout S]", file=sys.stderr)
+            return 0 if rest else 1
+        hid: Optional[str] = None
+        timeout_s = 100.0
+        i, n = 0, len(rest)
+        while i < n:
+            a = rest[i]
+            if a == "--timeout":
+                if i + 1 >= n:
+                    print("usage error: --timeout requires a value", file=sys.stderr)
+                    return 1
+                raw_t = rest[i + 1]
+                i += 2
+            elif a.startswith("--timeout="):
+                raw_t = a.split("=", 1)[1]
+                i += 1
+            elif a.startswith("-"):
+                print(f"usage error: unknown flag {a!r}", file=sys.stderr)
+                return 1
+            else:
+                if hid is not None:
+                    print(f"usage error: unexpected argument {a!r}", file=sys.stderr)
+                    return 1
+                hid = a
+                i += 1
+                continue
+            try:
+                timeout_s = float(raw_t)
+            except ValueError:
+                print(f"usage error: --timeout must be a number, got {raw_t!r}", file=sys.stderr)
+                return 1
+            if timeout_s <= 0 or timeout_s > 100:
+                print("usage error: --timeout must be > 0 and <= 100 seconds", file=sys.stderr)
+                return 1
+        if not hid:
+            print("usage: browserwright handoff wait <id> [--timeout S]", file=sys.stderr)
+            return 1
+        try:
+            res = call_handoff_wait(hid, timeout_s=timeout_s)
+        except HandoffRpcError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+
+        state = str(res.get("state") or "")
+        if state == "handed_back":
+            final = res.get("final") if isinstance(res.get("final"), dict) else {}
+            url = str(final.get("url") or "")
+            title = str(final.get("title") or "")
+            print(f"handed back: {title} ({url})" if title else f"handed back: {url}")
+            return 0
+        if state == "pending":
+            print(
+                f"handoff {hid}: still pending, run the same command again: "
+                f"browserwright handoff wait {hid}"
+            )
+            return 75
+        if state == "declined":
+            print(f"handoff {hid}: declined by user")
+            return 4
+        if state == "expired":
+            print(f"handoff {hid}: expired")
+            return 3
+        if state == "cancelled":
+            print(f"handoff {hid}: cancelled")
+            return 3
+        print(f"handoff {hid}: unexpected state {state!r}", file=sys.stderr)
+        return 1
+
+    if sub == "cancel":
+        if not rest or rest[0] in {"-h", "--help"}:
+            print("usage: browserwright handoff cancel <id>", file=sys.stderr)
+            return 0 if rest else 1
+        if len(rest) != 1 or rest[0].startswith("-"):
+            print("usage: browserwright handoff cancel <id>", file=sys.stderr)
+            return 1
+        hid = rest[0]
+        try:
+            res = call_handoff_cancel(hid)
+        except HandoffRpcError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        state = str(res.get("state") or "cancelled")
+        print(f"handoff {hid}: {state}")
+        return 0
+
+    print(f"unknown handoff subcommand: {sub!r}", file=sys.stderr)
+    print(HANDOFF_HELP, file=sys.stderr)
+    return 1
+
+
 def _cmd_print_skill(_: list[str]) -> int:
     """D1: emit the agent-facing skill doc assembled from the running code.
 
@@ -1522,6 +1647,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         sys.exit(_cmd_session(rest, session_id=global_session))
     if cmd == "whoami":
         sys.exit(_cmd_whoami(rest, session_id=global_session))
+    if cmd == "handoff":
+        sys.exit(_cmd_handoff(rest))
     if cmd == "recover":
         sys.exit(_cmd_recover(rest, session_id=global_session))
     if cmd == "userscript":

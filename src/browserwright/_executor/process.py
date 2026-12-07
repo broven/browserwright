@@ -892,8 +892,17 @@ class _Worker:
         self._call_screenshots = []
         self._rebinds_this_call = 0
         self._call_recovery_event = None
+        # Apply daemon's authoritative handoff stamp (sticky by gen) before
+        # running user code. Internal cold-start / tab-reconcile plumbing runs
+        # with the guard temporarily suspended so read calls still work on a
+        # cold executor while a handoff is active.
+        from ..repl.handoff_guard import apply_stamp, suspend_handoff_guard
+
+        if isinstance(req.handoff, dict):
+            apply_stamp(req.handoff.get("id"), req.handoff.get("gen", -1))
         try:
-            self._ensure_cold_started()
+            with suspend_handoff_guard():
+                self._ensure_cold_started()
         except BrowserwrightError as e:
             return self._finish(
                 io.StringIO(), error=serialize(e), exit_code=e.exit_code)
@@ -917,7 +926,8 @@ class _Worker:
         # the ledger binding without this executor noticing) — and, issue #86,
         # rebind if the tab the live page points at is gone.
         try:
-            self._reconcile_page_binding()
+            with suspend_handoff_guard():
+                self._reconcile_page_binding()
         except TabRebindFailed as e:
             # The tab is gone AND opening a replacement failed. This is the
             # bound on issue #86's recovery: escalate to the pre-existing
@@ -1215,7 +1225,10 @@ class _Worker:
         **kwargs: Any,
     ) -> Any:
         """Run a task while borrowing this executor's sole browser surface."""
+        from ..repl.handoff_guard import check_guard
         from ..task_runner import BrowserSurface, _run_task_on_surface
+
+        check_guard("run_task")
 
         if name is None and "/" in site:
             site, name = site.split("/", 1)
@@ -1262,12 +1275,16 @@ class _Worker:
         Called by ``build_globals`` BEFORE ``_load_agent_helpers``, so the
         helper modules are seeded from the live surface too.
         """
+        from ..repl.handoff_guard import install_handoff_guard
         from ..repl.human_input import install_human_input
         from ..repl.markdown import make_read_markdown
         from ..repl.screenshot_defaults import install_screenshot_defaults
 
         install_screenshot_defaults(self._context)
         install_human_input(self._context)
+        # Install outermost so HandoffActive fires before human_input or any
+        # Playwright CDP traffic runs.
+        install_handoff_guard()
 
         g.pop("__bw_playwright_handle__", None)
         g["page"] = self._page
