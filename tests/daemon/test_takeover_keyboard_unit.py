@@ -34,6 +34,9 @@ class SlowPage:
         self.fail_texts = set()
         self.focused = "previous-field"
         self.delivery_focus = []
+        # A page that cancels mousedown: the click "succeeds" but focus stays.
+        self.cancel_focus = False
+        self.fail_keys = False
 
     async def send(self, method, params=None, *, timeout=10):
         params = params or {}
@@ -60,15 +63,21 @@ class SlowPage:
                     await self.mouse_gate.wait()
             if params["type"] == self.fail_mouse:
                 raise RuntimeError("fake focus failure")
-            if params["type"] == "mouseReleased":
+            if params["type"] == "mouseReleased" and not self.cancel_focus:
                 self.focused = f"field-at-{params['x']}"
         elif method == "Input.dispatchKeyEvent":
+            if self.fail_keys:
+                raise RuntimeError("fake key failure")
             self.keys.append(params)
+            if params.get("key") == "Tab" and params.get("type") == "keyUp":
+                self.focused = "next-field"
         elif method == "Page.getFrameTree":
             return {"frameTree": {"frame": {"id": "main"}}}
         elif method == "Page.createIsolatedWorld":
             return {"executionContextId": 1}
         elif method == "Runtime.evaluate":
+            if "bw-focus-check" in params.get("expression", ""):
+                return {"result": {"value": self.focused.startswith("field-at-")}}
             return {"result": {"value": []}}
         return {}
 
@@ -211,6 +220,9 @@ async def test_retired_focus_does_not_block_new_tab_input_or_handback():
         await asyncio.wait_for(pages["b"].inserted.wait(), 1)
         assert old_page.delivered == []
         assert pages["b"].delivered == ["fresh"]
+        # "old" was accepted and dropped: input on B doesn't prove it arrived.
+        await ws.send(json.dumps({"type": "handback"}))
+        await receive(ws, lambda msg: msg.get("code") == "undelivered_input", timeout=1)
         await ws.send(json.dumps({"type": "handback"}))
         await receive(ws, lambda msg: msg.get("state") == "handed_back", timeout=1)
 

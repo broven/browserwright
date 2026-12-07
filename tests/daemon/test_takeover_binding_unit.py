@@ -88,19 +88,32 @@ async def test_failed_insert_is_reported_and_handback_requires_explicit_second_p
 
 
 @pytest.mark.parametrize("ending", ["retype", "decline"])
-async def test_retype_clears_failure_and_decline_is_not_blocked(ending):
-    async with takeover() as (_server, _registry, _handoff, ws, pages, _tabs, binding):
+async def test_lost_text_warns_once_even_after_a_retype_and_decline_is_not_blocked(ending):
+    async with takeover() as (_server, _registry, handoff, ws, pages, _tabs, context):
         pages["a"].fail_insert = True
+        binding = await tap_binding(ws, context, 41)
         await ws.send(json.dumps({"type": "insert", "text": "lost", **binding}))
         await receive(ws, lambda msg: msg.get("code") == "input_failed")
         pages["a"].fail_insert = False
-        if ending == "retype":
-            await ws.send(json.dumps({"type": "insert", "text": "corrected", **binding}))
-            await asyncio.wait_for(pages["a"].inserted.wait(), 1)
-            assert pages["a"].delivered == ["corrected"]
-        action, state = ("decline", "declined") if ending == "decline" else ("handback", "handed_back")
-        await ws.send(json.dumps({"type": action}))
-        await receive(ws, lambda msg: msg.get("state") == state)
+        if ending == "decline":
+            await ws.send(json.dumps({"type": "decline"}))
+            await receive(ws, lambda msg: msg.get("state") == "declined")
+            return
+        # The failure revoked the binding: the old token can't type any more.
+        await ws.send(json.dumps({"type": "insert", "text": "stale", **binding}))
+        await asyncio.sleep(0.05)
+        assert pages["a"].delivered == []
+        # A re-type needs a fresh tap; it lands, but no later success proves
+        # the lost text arrived, so the first Hand back still warns.
+        fresh = await tap_binding(ws, context, 42)
+        await ws.send(json.dumps({"type": "insert", "text": "corrected", **fresh}))
+        await asyncio.wait_for(pages["a"].inserted.wait(), 1)
+        assert pages["a"].delivered == ["corrected"]
+        await ws.send(json.dumps({"type": "handback"}))
+        await receive(ws, lambda msg: msg.get("code") == "undelivered_input")
+        assert handoff.state == "pending"
+        await ws.send(json.dumps({"type": "handback"}))
+        await receive(ws, lambda msg: msg.get("state") == "handed_back")
 
 
 async def test_already_queued_success_does_not_erase_a_failed_character():
@@ -116,7 +129,9 @@ async def test_already_queued_success_does_not_erase_a_failed_character():
         page.release.set()
         await receive(ws, lambda msg: msg.get("code") == "input_failed")
         await asyncio.sleep(0.1)
-        assert page.delivered == ["b", "c"]
+        # 'a' failed, so the binding is revoked: "bc" without "a" would be
+        # wrong text in the field, so neither is sent.
+        assert page.delivered == []
         await ws.send(json.dumps({"type": "handback"}))
         await receive(ws, lambda msg: msg.get("code") == "undelivered_input")
         assert handoff.state == "pending"
@@ -149,3 +164,64 @@ async def test_manual_keyboard_binding_cannot_resurrect_a_failed_focus_tap():
         error = await receive(ws, lambda msg: msg.get("requestId") == 89)
         assert error["type"] == "error"
         assert error["message"] == "Focus moved; tap the field again"
+
+
+async def editable_tap(ws, context, request_id, x):
+    await ws.send(json.dumps({"type": "tap", "x": x, "y": 10, "editable": True,
+        "requestId": request_id, "targetId": context["targetId"], "focusGen": context["focusGen"]}))
+    reply = await receive(ws, lambda msg: msg.get("type") == "binding" and msg.get("requestId") == request_id)
+    return {"targetId": reply["targetId"], "focusGen": reply["focusGen"], "bindingId": reply["bindingId"]}
+
+
+async def test_click_that_does_not_move_focus_never_types_into_the_old_field():
+    async with takeover() as (_server, _registry, _handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        page.cancel_focus = True  # B cancels mousedown: focus stays on A
+        binding = await editable_tap(ws, context, 51, x=200)
+        await ws.send(json.dumps({"type": "insert", "text": "demo", **binding}))
+        await asyncio.sleep(0.2)
+        assert page.delivery_focus == [], "text went to the previously focused field"
+        await receive(ws, lambda msg: msg.get("type") == "error")
+
+
+async def test_keyboard_cannot_reclaim_focus_right_after_a_failed_tap():
+    async with takeover() as (_server, _registry, _handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        page.fail_mouse = "mousePressed"
+        await editable_tap(ws, context, 61, x=300)
+        await receive(ws, lambda msg: msg.get("type") == "error")  # the tap failed
+        # The phone presses Keyboard now (it may not have seen the error yet).
+        await ws.send(json.dumps({"type": "bind", "requestId": 62,
+            "targetId": context["targetId"], "focusGen": context["focusGen"]}))
+        reply = await receive(ws, lambda msg: msg.get("requestId") == 62)
+        assert reply.get("type") != "binding", "Keyboard re-authorised a failed focus"
+
+
+async def test_failed_tab_key_revokes_the_binding_before_the_next_text():
+    async with takeover() as (_server, _registry, _handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        binding = await editable_tap(ws, context, 71, x=10)
+        page.fail_keys = True
+        await ws.send(json.dumps({"type": "key", "key": "Tab", **binding}))
+        await ws.send(json.dumps({"type": "insert", "text": "for-next-field", **binding}))
+        await receive(ws, lambda msg: msg.get("code") == "input_failed")
+        await asyncio.sleep(0.1)
+        assert page.delivery_focus == [], "text meant for the next field went to the old one"
+
+
+async def test_another_viewers_success_does_not_clear_lost_text():
+    async with takeover() as (server, _registry, handoff, first, pages, _tabs, context):
+        page = pages["a"]
+        page.fail_insert = True
+        a_binding = await editable_tap(first, context, 81, x=10)
+        await first.send(json.dumps({"type": "insert", "text": "from-A", **a_binding}))
+        await receive(first, lambda msg: msg.get("code") == "input_failed")
+        page.fail_insert = False
+        async with websockets.connect(f"ws://127.0.0.1:{server.port}/h/{handoff.id}/ws", proxy=None) as second:
+            tab = await receive(second, lambda msg: msg.get("type") == "tab")
+            b_binding = await editable_tap(second, tab, 82, x=20)
+            await second.send(json.dumps({"type": "insert", "text": "from-B", **b_binding}))
+            await asyncio.wait_for(page.inserted.wait(), 1)
+            await second.send(json.dumps({"type": "handback"}))
+            await receive(second, lambda msg: msg.get("code") == "undelivered_input")
+            assert handoff.state == "pending"

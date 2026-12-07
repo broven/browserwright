@@ -1020,6 +1020,14 @@ class TakeoverServer:
         lv = await self._bound_input_view(h, msg, conn)
         if lv is None:
             return
+        if lv.keyboard_needs_a_tap:
+            # The last focus tap failed: "type into whatever is focused" would
+            # mean the previously focused field. Ask for a tap instead.
+            await conn.send(json.dumps({
+                "type": "error", "code": "focus_failed", "requestId": msg.get("requestId"),
+                "message": "Couldn't focus that field; tap it again",
+            }))
+            return
         if not lv.request_binding(conn, msg["targetId"], msg["focusGen"], msg.get("requestId")):
             await self._input_busy(conn)
 
@@ -1048,8 +1056,11 @@ class TakeoverServer:
         lv = await self._bound_input_view(h, msg, conn)
         if lv is None:
             return
+        # `editable` = the phone hit-tested an editable rect: the daemon then
+        # proves the click really focused it before any text is accepted.
         if not lv.dispatch_tap(float(x), float(y), target_id, msg["focusGen"],
-                               owner=conn, request_id=msg.get("requestId")):
+                               owner=conn, request_id=msg.get("requestId"),
+                               verify_focus=msg.get("editable") is True):
             await self._input_busy(conn)
 
     async def _on_ws_insert(

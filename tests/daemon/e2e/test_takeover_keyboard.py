@@ -87,6 +87,10 @@ class _KeyboardSite:
                     "<input id='disabled-field' class='field' autocomplete='disabled-test'>"
                     "</fieldset>"
                     "<input id='readonly-field' class='field' readonly autocomplete='readonly-test'>"
+                    # Cancels mousedown: a click succeeds but focus stays put.
+                    "<input id='sticky-field' autocomplete='sticky-test'"
+                    " style='position:fixed;left:400px;top:240px;width:200px;height:38px'"
+                    " onmousedown='event.preventDefault()' placeholder='Sticky'>"
                     "</form>"
                     "<button type='button' id='focus-text' style='position:fixed;right:40px;top:80px'"
                     " onclick=\"document.getElementById('text-field').focus();"
@@ -1003,3 +1007,33 @@ def test_typed_text_never_reaches_daemon_logs_or_disk(
     post_shutdown_hits = _scan_files_for_marker(runtime_dir, marker.encode("utf-8"))
     post_shutdown_hits += _scan_files_for_marker(_BS_HOME, marker.encode("utf-8"))
     assert not post_shutdown_hits, f"typed text persisted at shutdown: {post_shutdown_hits!r}"
+
+
+def test_click_that_does_not_take_focus_never_types_into_the_previous_field(
+    e2e_cdp_daemon, kb_site, takeover_phone,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "kb-sticky")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Keyboard focus proof")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_editables_pipeline(phone, sid, e2e_cdp_daemon)
+            phone.tap_editable(autocomplete="username")
+            phone.type_text("first")
+            _wait_remote_value(sid, e2e_cdp_daemon, "#text-field", "first")
+            # The sticky field cancels mousedown, so remote focus stays on the
+            # username field even though the click itself succeeds.
+            phone.tap_editable(autocomplete="sticky-test")
+            phone.type_text("demo")
+            phone.page.wait_for_timeout(1500)
+            assert _read_value(sid, e2e_cdp_daemon, "#text-field") == "first"
+            assert _read_value(sid, e2e_cdp_daemon, "#sticky-field") == ""
+            note = phone.page.evaluate(
+                "() => (document.getElementById('status-note') || {}).textContent || ''")
+            assert "tap" in note.lower(), note
+            phone.decline()
+            phone.wait_for_ws_closed()
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)

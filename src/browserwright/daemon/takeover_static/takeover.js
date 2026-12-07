@@ -1179,7 +1179,8 @@
             suppressCompatMouse = ev.pointerType === "touch";
             if (noteEl) noteEl.textContent = "";
             if (!sendJson({type: "tap", x: pt.x, y: pt.y, targetId: tid,
-                focusGen: tapFocusGen, requestId: binding.requestId})) invalidateProxy(true);
+                focusGen: tapFocusGen, requestId: binding.requestId,
+                editable: true})) invalidateProxy(true);
             editableHandled = true;
           }
         }
@@ -1285,6 +1286,11 @@
           } else {
             if (msg.code === "input_failed") {
               inputFailureNotice = true;
+              invalidateProxy(false);
+            }
+            if (msg.code === "focus_failed") {
+              // The Keyboard claim was refused: drop the local proxy session
+              // (and anything it buffered) so nothing is typed blind.
               invalidateProxy(false);
             }
             if (noteEl) noteEl.textContent = msg.message || "Action rejected";

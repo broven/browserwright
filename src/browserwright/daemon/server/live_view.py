@@ -64,6 +64,34 @@ EDITABLES_POLL_INTERVAL_S = 0.75
 EDITABLES_EVAL_TIMEOUT_S = 3.0
 EDITABLES_WORLD_NAME = "browserwright-editables"
 
+#: After a tap on an editable field, prove the click actually focused it: a
+#: page can cancel mousedown (focus stays where it was), and text inserted
+#: then would land in the *previous* field. Evaluated in the isolated world;
+#: reads no values. ``%X%``/``%Y%`` are the tap's CSS coordinates.
+FOCUS_CHECK_JS = r"""/*bw-focus-check*/(() => {
+  const hit = document.elementFromPoint(%X%, %Y%);
+  const top = document.activeElement;
+  if (!hit || !top || top === document.body || top === document.documentElement) return false;
+  const label = hit.closest ? hit.closest("label") : null;
+  const near = top === hit || top.contains(hit) || hit.contains(top)
+    || (label && label.control === top);
+  if (!near) return false;
+  let el = top;
+  for (let i = 0; i < 8; i++) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+    if (el.tagName === "IFRAME") {
+      try { const inner = el.contentDocument && el.contentDocument.activeElement;
+            if (inner && inner !== el.contentDocument.body) { el = inner; continue; } } catch (e) {}
+      return true;  // cross-origin frame: positionally right; can't see inside (E3)
+    }
+    break;
+  }
+  if (el.isContentEditable) return true;
+  if (el.getAttribute && el.getAttribute("role") === "textbox") return true;
+  const tag = (el.tagName || "").toLowerCase();
+  return tag === "textarea" || tag === "input" || tag === "select";
+})()"""
+
 #: The only keys the takeover page may forward (keyboard whitelist, #155).
 #: Maps key -> (DOM ``code``, Windows virtual key code); CDP also uses the
 #: virtual key as ``nativeVirtualKeyCode``.
@@ -329,7 +357,9 @@ class HandoffLiveView:
         self._accepted_input_seq = 0
         self._undelivered_input = False
         self._undelivered_warned = False
-        self._failure_cutoff = 0
+        # Set when a focus tap fails; a Keyboard claim can't fall back to
+        # "whatever is focused" until a later tap establishes focus again.
+        self._focus_failed = False
         self._stopped = False
 
     @property
@@ -639,10 +669,10 @@ class HandoffLiveView:
     def _mark_undelivered(self) -> None:
         if self._stopped:
             return
+        # Cleared only by the explicit second Hand back press: no later
+        # success (another viewer, a re-type) proves this text arrived.
         self._undelivered_input = True
         self._undelivered_warned = False
-        # Already queued successes are continuation, not a deliberate re-type.
-        self._failure_cutoff = self._accepted_input_seq
 
     def record_rejected_input(self, owner: Any, binding_id: Any) -> None:
         if isinstance(binding_id, int) and not isinstance(binding_id, bool):
@@ -695,6 +725,11 @@ class HandoffLiveView:
             and binding.focus_gen == focus_gen and self.matches_input_focus(target_id, focus_gen)
         )
 
+    @property
+    def keyboard_needs_a_tap(self) -> bool:
+        """A focus tap failed and nothing has established focus since."""
+        return self._current_binding is None and self._focus_failed
+
     def request_binding(
         self, owner: Any, target_id: str, focus_gen: int, request_id: Any,
     ) -> bool:
@@ -704,6 +739,8 @@ class HandoffLiveView:
         received while the barrier was queued. No text is buffered here.
         """
         if not self._accepting_inputs or not self.matches_input_focus(target_id, focus_gen):
+            return False
+        if self._current_binding is None and self._focus_failed:
             return False
         binding = self._new_binding(owner, target_id, focus_gen)
         predecessor = self._current_binding.id if self._current_binding is not None else None
@@ -718,7 +755,7 @@ class HandoffLiveView:
 
     def dispatch_tap(
         self, x: float, y: float, target_id: str, focus_gen: int,
-        *, owner: Any = None, request_id: Any = None,
+        *, owner: Any = None, request_id: Any = None, verify_focus: bool = False,
     ) -> bool:
         """The last accepted focus tap wins across all viewers of this handoff."""
         if not self._accepting_inputs or not self.matches_input_focus(target_id, focus_gen):
@@ -729,7 +766,8 @@ class HandoffLiveView:
         channel = self._channel
         assert channel is not None
         self._action_queue.put_nowait(QueuedInput(
-            self._channel_gen, channel, binding, "tap", (float(x), float(y)), request_id,
+            self._channel_gen, channel, binding, "tap", (float(x), float(y), bool(verify_focus)),
+            request_id,
         ))
         self._ack_binding(binding, request_id)
         self._ensure_action_worker()
@@ -746,7 +784,7 @@ class HandoffLiveView:
 
     async def _run_tap(self, action: QueuedInput) -> None:
         self._schedule_tab_pokes()
-        x, y = action.args
+        x, y = action.args[0], action.args[1]
         for phase in ("mouseMoved", "mousePressed", "mouseReleased"):
             if not self._action_binding_is_current(action):
                 return
@@ -757,6 +795,28 @@ class HandoffLiveView:
             # click is not successful merely because its queue item finished.
             await action.channel.send("Input.dispatchMouseEvent", params, timeout=10.0)
         self._tab_poll_wake.set()
+        if len(action.args) > 2 and action.args[2] and self._action_binding_is_current(action):
+            if not await self._tap_focused_an_editable(action, x, y):
+                raise RuntimeError("tap did not focus the field")
+        if self._current_binding is action.binding:
+            self._focus_failed = False
+
+    async def _tap_focused_an_editable(self, action: QueuedInput, x: float, y: float) -> bool:
+        """True when the remote focus is (on) the editable under the tap."""
+        ctx_id = await self._ensure_editables_context(
+            action.channel_gen, self._editables_doc_gen, action.channel,
+        )
+        if ctx_id is None:
+            return False  # can't prove it: never guess where text would go
+        expression = FOCUS_CHECK_JS.replace("%X%", repr(float(x))).replace("%Y%", repr(float(y)))
+        try:
+            res = await action.channel.send("Runtime.evaluate", {
+                "expression": expression, "contextId": ctx_id, "returnByValue": True,
+            }, timeout=EDITABLES_EVAL_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - treated as "not focused"
+            return False
+        value = (res.get("result") or {}).get("value") if isinstance(res, dict) else None
+        return value is True
 
     # ---- phone keyboard input (#155) --------------------------------------
 
@@ -842,7 +902,9 @@ class HandoffLiveView:
                         continue
                     if action.kind == "bind":
                         current_id = self._current_binding.id if self._current_binding else None
-                        if self._binding_counter != action.binding.id or current_id != action.predecessor_id:
+                        if (self._binding_counter != action.binding.id
+                                or current_id != action.predecessor_id
+                                or (current_id is None and self._focus_failed)):
                             self._focus_moved(action)
                             continue
                         self._activate_binding(action.binding)
@@ -856,9 +918,6 @@ class HandoffLiveView:
                         await self._run_tap(action)
                     elif action.kind == "insert":
                         await action.channel.send("Input.insertText", {"text": action.args[0]}, timeout=10.0)
-                        if action.sequence > self._failure_cutoff:
-                            self._undelivered_input = False
-                            self._undelivered_warned = False
                     else:
                         await self._dispatch_key(action)
                 except asyncio.CancelledError:
@@ -867,9 +926,15 @@ class HandoffLiveView:
                     if action.kind == "tap":
                         if self._current_binding is action.binding:
                             self._current_binding = None
+                            self._focus_failed = True
                         self._focus_moved(action)
                     elif action.kind in ("insert", "key"):
                         self._mark_undelivered()
+                        # Revoke: after a failed Tab/Enter/insert, remote focus
+                        # (or the text) is no longer what the user saw; queued
+                        # text for this binding must not go on to some field.
+                        if self._current_binding is action.binding:
+                            self._current_binding = None
                         self._notify_input(action.binding.owner, {
                             "type": "error", "code": "input_failed",
                             "message": "Some typed text didn't reach the page; check the field",
