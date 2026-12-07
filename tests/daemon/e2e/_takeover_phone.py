@@ -221,6 +221,220 @@ class TakeoverPhone:
     def decline(self) -> None:
         self.page.locator('button[data-action="decline"]').tap()
 
+    # ---- interactive helpers (#153+; reused by #155/#156/#157) ------------
+
+    def domain_text(self) -> str:
+        return (self.page.locator("#current-domain").text_content() or "").strip()
+
+    def url_text(self) -> str:
+        return (self.page.locator("#current-url").text_content() or "").strip()
+
+    def tabs(self) -> list[dict[str, Any]]:
+        val = self.page.evaluate(
+            "() => (window.__bwTakeover && Array.isArray(window.__bwTakeover.tabs))"
+            " ? window.__bwTakeover.tabs : []"
+        )
+        return list(val) if isinstance(val, list) else []
+
+    def wait_for_tabs(
+        self,
+        predicate: Callable[[list[dict[str, Any]]], bool],
+        *,
+        timeout: float = 15.0,
+    ) -> list[dict[str, Any]]:
+        deadline = time.monotonic() + timeout
+        last: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            last = self.tabs()
+            if predicate(last):
+                return last
+            time.sleep(0.1)
+        raise TimeoutError(
+            f"phone tabs did not match predicate within {timeout:.1f}s (last={last!r})"
+        )
+
+    def dialog(self) -> dict[str, Any] | None:
+        val = self.page.evaluate(
+            "() => (window.__bwTakeover && window.__bwTakeover.dialog) ? window.__bwTakeover.dialog : null"
+        )
+        return dict(val) if isinstance(val, dict) else None
+
+    def wait_for_dialog(self, *, timeout: float = 15.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            dlg = self.dialog()
+            visible = self.page.locator("#js-dialog-backdrop").is_visible()
+            if dlg is not None and visible:
+                return dlg
+            time.sleep(0.1)
+        raise TimeoutError(
+            f"JS dialog did not appear on phone within {timeout:.1f}s (dialog={self.dialog()!r})"
+        )
+
+    def wait_for_dialog_closed(self, *, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.dialog() is None and not self.page.locator("#js-dialog-backdrop").is_visible():
+                return
+            time.sleep(0.1)
+        raise TimeoutError(
+            f"JS dialog did not close on phone within {timeout:.1f}s (dialog={self.dialog()!r})"
+        )
+
+    def zoom_state(self) -> dict[str, float]:
+        val = self.page.evaluate(
+            "() => (window.__bwTakeover && window.__bwTakeover.zoom)"
+            " ? window.__bwTakeover.zoom : {scale: 1, tx: 0, ty: 0}"
+        )
+        return {
+            "scale": float(val.get("scale", 1.0)),
+            "tx": float(val.get("tx", 0.0)),
+            "ty": float(val.get("ty", 0.0)),
+        }
+
+    def set_zoom(
+        self, scale: float, pan: tuple[float, float] = (0.0, 0.0),
+    ) -> dict[str, float]:
+        val = self.page.evaluate(
+            "([s, tx, ty]) => window.__bwTakeover.setZoom(s, tx, ty)",
+            [float(scale), float(pan[0]), float(pan[1])],
+        )
+        return {
+            "scale": float(val.get("scale", 1.0)),
+            "tx": float(val.get("tx", 0.0)),
+            "ty": float(val.get("ty", 0.0)),
+        }
+
+    def remote_to_client(self, css_x: float, css_y: float) -> tuple[float, float]:
+        """Map a remote page CSS coordinate to its current client (x, y) on the phone."""
+        res = self.page.evaluate(
+            """([rx, ry]) => {
+                const img = document.getElementById('live-frame');
+                const stage = document.getElementById('live-stage');
+                const hook = window.__bwTakeover;
+                const geom = window.bwTakeoverGeom;
+                if (!img || !stage || !hook || !geom) return null;
+                const meta = hook.lastFrameMeta || {};
+                const rawRect = img.getBoundingClientRect();
+                const rect = geom.fittedImageRect(rawRect, img.naturalWidth, img.naturalHeight);
+                const dw = Number(meta.deviceWidth) || img.naturalWidth || 0;
+                const dh = Number(meta.deviceHeight) || img.naturalHeight || 0;
+                const ot = Number(meta.offsetTop) || 0;
+                if (!rect || dw <= 0 || dh <= 0) return null;
+                const cx = rect.left + (rx / dw) * rect.width;
+                const cy = rect.top + ((ry - ot) / Math.max(1, dh - ot)) * rect.height;
+                const s = stage.getBoundingClientRect();
+                return {
+                    x: cx,
+                    y: cy,
+                    inStage: cx >= s.left && cx <= s.right && cy >= s.top && cy <= s.bottom,
+                    stage: {left: s.left, top: s.top, right: s.right, bottom: s.bottom, width: s.width, height: s.height},
+                };
+            }""",
+            [float(css_x), float(css_y)],
+        )
+        if not res:
+            raise RuntimeError("cannot map remote coordinates: frame not ready")
+        if not res.get("inStage"):
+            raise RuntimeError(
+                f"remote ({css_x}, {css_y}) maps to ({res['x']:.1f}, {res['y']:.1f}), "
+                f"outside visible stage {res['stage']!r}"
+            )
+        return (float(res["x"]), float(res["y"]))
+
+    def map_remote_or_none(self, css_x: float, css_y: float) -> dict[str, Any] | None:
+        """Map a remote CSS point to client coordinates without raising when it
+        lies outside the visible stage (or before a frame has arrived)."""
+        return self.page.evaluate(
+            """([rx, ry]) => {
+                const img = document.getElementById('live-frame');
+                const stage = document.getElementById('live-stage');
+                const hook = window.__bwTakeover;
+                const geom = window.bwTakeoverGeom;
+                if (!img || !stage || !hook || !geom) return null;
+                const meta = hook.lastFrameMeta || {};
+                const rawRect = img.getBoundingClientRect();
+                const rect = geom.fittedImageRect(rawRect, img.naturalWidth, img.naturalHeight);
+                const dw = Number(meta.deviceWidth) || img.naturalWidth || 0;
+                const dh = Number(meta.deviceHeight) || img.naturalHeight || 0;
+                const ot = Number(meta.offsetTop) || 0;
+                if (!rect || dw <= 0 || dh <= 0) return null;
+                const cx = rect.left + (rx / dw) * rect.width;
+                const cy = rect.top + ((ry - ot) / Math.max(1, dh - ot)) * rect.height;
+                const s = stage.getBoundingClientRect();
+                return {
+                    x: cx,
+                    y: cy,
+                    inStage: cx >= s.left && cx <= s.right && cy >= s.top && cy <= s.bottom,
+                };
+            }""",
+            [float(css_x), float(css_y)],
+        )
+
+    def stage_rect(self) -> dict[str, float]:
+        return dict(self.page.evaluate(
+            """() => {
+                const s = document.getElementById('live-stage').getBoundingClientRect();
+                return {left: s.left, top: s.top, width: s.width, height: s.height};
+            }"""
+        ))
+
+    def tap_stage_fraction(self, fx: float, fy: float) -> tuple[float, float]:
+        """Tap a fractional point of the live *stage* (not of the image contents)."""
+        s = self.stage_rect()
+        cx = s["left"] + fx * s["width"]
+        cy = s["top"] + fy * s["height"]
+        self.page.touchscreen.tap(cx, cy)
+        return (cx, cy)
+
+    def tap_remote(self, css_x: float, css_y: float) -> tuple[float, float]:
+        """Tap the phone screen at the current rendered position of remote (css_x, css_y)."""
+        cx, cy = self.remote_to_client(css_x, css_y)
+        self.page.touchscreen.tap(cx, cy)
+        return (cx, cy)
+
+    def tap(self, x_frac: float, y_frac: float) -> tuple[float, float]:
+        """Tap fractional coordinates (0..1, 0..1) of the live frame."""
+        res = self.page.evaluate(
+            """([fx, fy]) => {
+                const img = document.getElementById('live-frame');
+                const geom = window.bwTakeoverGeom;
+                if (!img) return null;
+                const rawRect = img.getBoundingClientRect();
+                const rect = geom
+                    ? geom.fittedImageRect(rawRect, img.naturalWidth, img.naturalHeight)
+                    : rawRect;
+                if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+                return { x: rect.left + fx * rect.width, y: rect.top + fy * rect.height };
+            }""",
+            [float(x_frac), float(y_frac)],
+        )
+        if not res:
+            raise RuntimeError("cannot tap live frame: frame not ready")
+        cx, cy = float(res["x"]), float(res["y"])
+        self.page.touchscreen.tap(cx, cy)
+        return (cx, cy)
+
+    def switch_tab(self, index_or_target: int | str) -> None:
+        if isinstance(index_or_target, int):
+            self.page.locator("#tab-bar .tab-pill").nth(index_or_target).tap()
+        else:
+            self.page.locator(f'#tab-bar .tab-pill[data-target-id="{index_or_target}"]').tap()
+
+    def navigate(self, url: str) -> None:
+        inp = self.page.locator("#address-input")
+        inp.fill(url)
+        self.page.locator("#address-go").tap()
+
+    def answer_dialog(
+        self, *, accept: bool = True, prompt_text: str | None = None,
+    ) -> None:
+        self.wait_for_dialog()
+        if prompt_text is not None:
+            self.page.locator("#js-dialog-input").fill(prompt_text)
+        btn = "#js-dialog-ok" if accept else "#js-dialog-cancel"
+        self.page.locator(btn).tap()
+
     def close(self) -> None:
         if self._closed:
             return

@@ -32,6 +32,8 @@ import html
 import http
 import json
 import logging
+import math
+import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -60,8 +62,73 @@ if _WS_LOGGER.level == logging.NOTSET or _WS_LOGGER.level < logging.INFO:
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "takeover_static"
 _STATIC_ASSETS: dict[str, str] = {
     "takeover.css": "text/css; charset=utf-8",
+    "takeover_geom.js": "application/javascript; charset=utf-8",
     "takeover.js": "application/javascript; charset=utf-8",
 }
+
+_BARE_HOST_PORT_RE = re.compile(
+    r"^(localhost|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+|(?:\d{1,3}\.){3}\d{1,3}):\d{1,5}(?:$|[/?#])",
+    re.IGNORECASE,
+)
+_BARE_DOMAIN_RE = re.compile(
+    r"^(localhost|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-f:]+\])(?:$|[/?#])",
+    re.IGNORECASE,
+)
+
+
+def normalize_navigation_url(raw: str) -> str:
+    """Validate and normalize an address-bar URL for ``Page.navigate``.
+
+    Accepts ``http://`` / ``https://`` URLs and bare domains
+    (``example.com`` -> ``https://example.com``). Rejects all non-HTTP(S)
+    schemes (``javascript:``, ``file:``, ``chrome:``, ``data:``, ``about:``,
+    ``blob:``, ``ftp:``, etc.), protocol-relative URLs, empty inputs, and
+    URLs with embedded whitespace or control characters.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("URL must be a string")
+    text = raw.strip()
+    if not text:
+        raise ValueError("URL must not be empty")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError("URL must not contain whitespace or control characters")
+    if text.startswith("//"):
+        raise ValueError("Only http:// and https:// URLs are allowed")
+
+    if "://" in text:
+        scheme_raw, rest = text.split("://", 1)
+        scheme = scheme_raw.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError("Only http:// and https:// URLs are allowed")
+        candidate = f"{scheme}://{rest}"
+    else:
+        # Distinguish bare host[:port] from non-http schemes like javascript:, data:, file:, chrome:.
+        head = re.split(r"[/?#]", text, maxsplit=1)[0]
+        if ":" in head and not head.startswith("["):
+            if not _BARE_HOST_PORT_RE.match(text):
+                raise ValueError("Only http:// and https:// URLs are allowed")
+            candidate = f"https://{text}"
+        else:
+            if not _BARE_DOMAIN_RE.match(text):
+                raise ValueError("Invalid domain or URL")
+            candidate = f"https://{text}"
+
+    try:
+        parts = urlsplit(candidate)
+    except ValueError as exc:
+        raise ValueError("Malformed URL") from exc
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError("Only http:// and https:// URLs are allowed")
+    hostname = parts.hostname
+    if not hostname:
+        raise ValueError("URL must include a hostname")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("URL has an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("URL port out of range")
+    return candidate
 
 WsMessageHandler = Callable[[Handoff, dict[str, Any], ServerConnection], Awaitable[None]]
 
@@ -142,20 +209,43 @@ class TakeoverServer:
 
         open_ch = getattr(daemon, "open_session_page_channel", None)
         resolve_tab = getattr(daemon, "resolve_session_front_tab", None)
+        list_tabs = self._build_list_tabs_fn(daemon)
         self._live_views: LiveViewManager | None = (
             LiveViewManager(
                 open_channel=open_ch,
                 resolve_front_tab=resolve_tab,
+                list_tabs=list_tabs,
             )
             if callable(open_ch) and callable(resolve_tab)
             else None
         )
 
-        # Register built-in control actions; later slices (#159/#153/#155/#157)
-        # plug into `register_ws_handler` and inherit the central pending gate.
+        # Register built-in control actions; every action inherits the central
+        # pending gate and type-only logging in `_handle_ws`.
         self.register_ws_handler("handback", self._on_ws_handback)
         self.register_ws_handler("decline", self._on_ws_decline)
+        self.register_ws_handler("tap", self._on_ws_tap)
+        self.register_ws_handler("switch", self._on_ws_switch)
+        self.register_ws_handler("navigate", self._on_ws_navigate)
+        self.register_ws_handler("dialog-answer", self._on_ws_dialog_answer)
         self._registry.on_state_change(self._on_handoff_state_change)
+
+    @staticmethod
+    def _build_list_tabs_fn(daemon: Any):
+        direct = getattr(daemon, "list_session_tabs", None)
+        if callable(direct):
+            return direct
+        ctx_for = getattr(daemon, "context_for_required", None)
+        if not callable(ctx_for):
+            return None
+
+        async def _list_tabs(session_id: str) -> list[dict[str, Any]]:
+            ctx = ctx_for(session_id)
+            if not ctx.upstream.is_open:
+                await ctx.holder.ensure_open()
+            return await ctx.upstream.list_tabs(session_id)
+
+        return _list_tabs
 
     @property
     def live_views(self) -> LiveViewManager | None:
@@ -429,8 +519,9 @@ class TakeoverServer:
             body = self._render_ended_page(h)
             return self._respond_html(conn, http.HTTPStatus.OK, body)
         tab = await self._current_tab_info(h.session_id)
-        domain = _domain_from_url(tab.get("url", ""))
-        body = self._render_pending_page(h, domain=domain)
+        tab_url = tab.get("url", "")
+        domain = _domain_from_url(tab_url)
+        body = self._render_pending_page(h, domain=domain, url=tab_url)
         return self._respond_html(conn, http.HTTPStatus.OK, body)
 
     def _render_index(self) -> str:
@@ -467,30 +558,47 @@ class TakeoverServer:
             "</div></body></html>\n"
         )
 
-    def _render_pending_page(self, h: Handoff, *, domain: str) -> str:
+    def _render_pending_page(self, h: Handoff, *, domain: str, url: str = "") -> str:
         hid_q = html.escape(h.id, quote=True)
         reason = html.escape(h.reason)
         sname = html.escape(h.session_name)
         dom = html.escape(domain)
+        full_url = html.escape(url)
+        full_url_q = html.escape(url, quote=True)
         left = html.escape(_format_remaining(h.remaining_s()))
         return (
             "<!doctype html>\n"
             '<html lang="en"><head><meta charset="utf-8">\n'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">\n'
             f"<title>Handoff — {dom}</title>\n"
             '<link rel="stylesheet" href="/static/takeover.css">\n'
             "</head><body><div class=\"container\" id=\"handoff-app\" "
             f'data-handoff-id="{hid_q}" data-state="pending" '
             f'data-expires-at="{h.expires_at:.3f}">\n'
             '<header><a class="back-link" href="/">&larr; All handoffs</a>'
-            '<span id="state-badge" class="badge pending">pending</span></header>\n'
+            '<div class="header-right">'
+            f'<span id="time-left" class="time-pill">{left} left</span>'
+            '<span id="state-badge" class="badge pending">pending</span>'
+            '</div></header>\n'
             '<div class="card">\n'
+            '<div class="domain-bar">\n'
             f'<div id="current-domain" class="domain-banner">{dom}</div>\n'
+            f'<div id="current-url" class="full-url">{full_url}</div>\n'
+            '</div>\n'
             f'<p class="reason">{reason}</p>\n'
-            f'<div class="meta"><span>Session: {sname}</span>'
-            f'<span id="time-left">{left} left</span></div>\n'
+            f'<div class="meta"><span>Session: {sname}</span></div>\n'
+            '<form id="address-form" class="address-bar" novalidate>\n'
+            f'<input id="address-input" class="address-input" type="text" inputmode="url" '
+            'autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" '
+            f'placeholder="Enter URL or domain" value="{full_url_q}">\n'
+            '<button type="submit" id="address-go" class="btn-go">Go</button>\n'
+            '</form>\n'
+            '<div id="tab-bar" class="tab-bar" role="tablist" aria-label="Session tabs" hidden></div>\n'
             '<div id="live-stage" class="live-stage">\n'
-            '<img id="live-frame" class="live-frame" alt="Live browser view" hidden>\n'
+            '<div id="live-viewport" class="live-viewport">\n'
+            '<img id="live-frame" class="live-frame" draggable="false" alt="Live browser view" hidden>\n'
+            '</div>\n'
+            '<button type="button" id="zoom-reset" class="zoom-reset" hidden>1&times; Reset</button>\n'
             '<div id="no-frames-hint" class="no-frames-hint" hidden>'
             'No picture from the browser. If this is your own Chrome, unlock the Mac / bring Chrome to the front.'
             '</div>\n'
@@ -502,6 +610,21 @@ class TakeoverServer:
             "</div>\n"
             '<div id="status-note" class="status-note"></div>\n'
             "</div></div>\n"
+            '<div id="js-dialog-backdrop" class="dialog-backdrop" hidden>\n'
+            '<div id="js-dialog" class="dialog-modal" role="dialog" aria-modal="true" aria-labelledby="js-dialog-title">\n'
+            '<div class="dialog-header">'
+            '<span id="js-dialog-type" class="badge pending">alert</span>'
+            '<span id="js-dialog-domain" class="dialog-domain"></span>'
+            '</div>\n'
+            '<h2 id="js-dialog-title" class="dialog-title">Page message</h2>\n'
+            '<p id="js-dialog-message" class="dialog-message"></p>\n'
+            '<input id="js-dialog-input" class="dialog-input" type="text" hidden>\n'
+            '<div class="dialog-actions">\n'
+            '<button type="button" id="js-dialog-cancel" class="btn-secondary" hidden>Cancel</button>\n'
+            '<button type="button" id="js-dialog-ok" class="btn-primary">OK</button>\n'
+            '</div>\n'
+            '</div></div>\n'
+            '<script src="/static/takeover_geom.js" defer></script>\n'
             '<script src="/static/takeover.js" defer></script>\n'
             "</body></html>\n"
         )
@@ -698,6 +821,143 @@ class TakeoverServer:
         self, h: Handoff, _msg: dict[str, Any], _conn: ServerConnection
     ) -> None:
         self._registry.decline(h.id)
+
+    async def _on_ws_tap(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        x = msg.get("x")
+        y = msg.get("y")
+        target_id = msg.get("targetId")
+        if (
+            isinstance(x, bool)
+            or isinstance(y, bool)
+            or not isinstance(x, (int, float))
+            or not isinstance(y, (int, float))
+            or not math.isfinite(x)
+            or not math.isfinite(y)
+            or not isinstance(target_id, str)
+            or not target_id
+        ):
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_tap",
+                "message": "tap requires finite x, y, and non-empty targetId",
+            }))
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None:
+            return
+        # Silently ignore taps whose targetId is no longer the shown tab.
+        lv.dispatch_tap(float(x), float(y), target_id)
+
+    async def _on_ws_switch(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        target_id = msg.get("targetId")
+        if not isinstance(target_id, str) or not target_id:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_target",
+                "message": "switch requires a non-empty targetId",
+            }))
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "live_view_unavailable",
+                "message": "live view is not active",
+            }))
+            return
+        try:
+            await lv.switch_to_session_tab(target_id)
+        except ValueError as exc:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_target",
+                "message": str(exc),
+            }))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "takeover ws(%s): switch failed (%s)", h.id, type(exc).__name__,
+            )
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "switch_failed",
+                "message": "could not switch tab",
+            }))
+
+    async def _on_ws_navigate(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        raw_url = msg.get("url")
+        try:
+            url = normalize_navigation_url(raw_url if isinstance(raw_url, str) else "")
+        except ValueError as exc:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_url",
+                "message": str(exc),
+            }))
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "live_view_unavailable",
+                "message": "live view is not active",
+            }))
+            return
+        try:
+            lv.dispatch_navigate(url)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "takeover ws(%s): navigate failed (%s)", h.id, type(exc).__name__,
+            )
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "navigate_failed",
+                "message": "could not navigate tab",
+            }))
+
+    async def _on_ws_dialog_answer(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        accept = msg.get("accept")
+        if not isinstance(accept, bool):
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_dialog_answer",
+                "message": "dialog-answer requires boolean accept",
+            }))
+            return
+        prompt_text = msg.get("promptText")
+        if prompt_text is not None and not isinstance(prompt_text, str):
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_dialog_answer",
+                "message": "promptText must be a string",
+            }))
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "live_view_unavailable",
+                "message": "live view is not active",
+            }))
+            return
+        try:
+            await lv.answer_dialog(accept=accept, prompt_text=prompt_text)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "takeover ws(%s): dialog-answer failed (%s)", h.id, type(exc).__name__,
+            )
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "dialog_answer_failed",
+                "message": "could not answer dialog",
+            }))
 
     async def _on_handoff_state_change(self, h: Handoff) -> None:
         """Stop live screencast, broadcast final state, and close all sockets for ``h``."""

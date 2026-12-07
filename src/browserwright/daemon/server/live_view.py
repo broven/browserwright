@@ -1,4 +1,4 @@
-"""Per-handoff live screencast fan-out over the takeover WebSocket (ADR-0018).
+"""Per-handoff live screencast fan-out & interactive control over the takeover WebSocket (ADR-0018).
 
 One ``HandoffLiveView`` exists per pending handoff that has >= 1 connected
 viewer:
@@ -13,14 +13,23 @@ viewer:
   - Tab updates: text JSON ``{"type":"tab","targetId","url","title"}`` on
     initial attach, ``switch_to(target_id)``, main-frame ``Page.frameNavigated``
     / ``Page.navigatedWithinDocument``, and ``Target.targetInfoChanged``.
+  - Session tab set (#153): backend-agnostic polling of ``Upstream.list_tabs``
+    while viewers are connected (plus fast pokes after taps/navigations/target
+    events) sends ``{"type":"tabs","tabs":[{targetId,url,title,shown}]}`` on
+    change and auto-follows newly opened popups.
+  - Interactive actions (#153): ``tap`` (``Input.dispatchMouseEvent``),
+    ``navigate`` (``Page.navigate``), ``switch`` (``switch_to_session_tab``),
+    and JS dialogs (``Page.javascriptDialogOpening`` / ``Closed`` +
+    ``Page.handleJavaScriptDialog``, including switching to a non-shown session
+    tab that raises a dialog).
   - Backpressure: each ``Page.screencastFrame`` is acked with
     ``Page.screencastFrameAck`` **after** handing the frame to every viewer's
     single-slot send queue (slow viewers drop older unsent frames rather than
     buffering).
-  - Teardown: stops the screencast and closes the ``PageChannel`` when the
+  - Teardown: stops the screencast and closes all ``PageChannel``s when the
     last viewer leaves or the handoff leaves ``pending``.
-  - Logging: never logs frame payloads or ws message bodies; only counts/types
-    at DEBUG on the takeover logger.
+  - Logging: never logs frame payloads, URLs, dialog text, or ws message
+    bodies; only counts/types at DEBUG on the takeover logger.
 """
 from __future__ import annotations
 
@@ -41,9 +50,11 @@ SCREENCAST_QUALITY = 60
 SCREENCAST_MAX_WIDTH = 1280
 SCREENCAST_MAX_HEIGHT = 1280
 SCREENCAST_EVERY_NTH_FRAME = 1
+TAB_POLL_INTERVAL_S = 0.75
 
 OpenChannelFn = Callable[[str, str], Awaitable[PageChannel]]
 ResolveFrontTabFn = Callable[[str], Awaitable[dict[str, str]]]
+ListTabsFn = Callable[[str], Awaitable[list[dict[str, Any]]]]
 
 
 class LiveViewViewer:
@@ -52,7 +63,7 @@ class LiveViewViewer:
     def __init__(self, conn: Any, *, handoff_id: str) -> None:
         self.conn = conn
         self._handoff_id = handoff_id
-        self._pending_tabs: list[str] = []
+        self._pending_control: list[str] = []
         self._pending_frame: tuple[str, bytes] | None = None
         self._wake = asyncio.Event()
         self._closed = False
@@ -64,14 +75,17 @@ class LiveViewViewer:
         if self._task is None and not self._closed:
             self._task = asyncio.create_task(self._sender_loop())
 
-    def enqueue_tab(self, tab_json: str) -> None:
+    def enqueue_control(self, msg_json: str) -> None:
         if self._closed:
             return
-        # Keep only the latest few tab messages if a viewer stalls.
-        if len(self._pending_tabs) >= 8:
-            self._pending_tabs.pop(0)
-        self._pending_tabs.append(tab_json)
+        # Keep only the latest control messages if a viewer stalls.
+        if len(self._pending_control) >= 32:
+            self._pending_control.pop(0)
+        self._pending_control.append(msg_json)
         self._wake.set()
+
+    def enqueue_tab(self, tab_json: str) -> None:
+        self.enqueue_control(tab_json)
 
     def enqueue_frame(self, header_json: str, jpeg_bytes: bytes) -> None:
         if self._closed:
@@ -85,7 +99,7 @@ class LiveViewViewer:
         if self._closed:
             return
         self._closed = True
-        self._pending_tabs.clear()
+        self._pending_control.clear()
         self._pending_frame = None
         self._wake.set()
         task = self._task
@@ -101,9 +115,9 @@ class LiveViewViewer:
                 await self._wake.wait()
                 self._wake.clear()
                 while not self._closed:
-                    if self._pending_tabs:
-                        tab_msg = self._pending_tabs.pop(0)
-                        await self.conn.send(tab_msg)
+                    if self._pending_control:
+                        ctrl_msg = self._pending_control.pop(0)
+                        await self.conn.send(ctrl_msg)
                         continue
                     frame = self._pending_frame
                     if frame is not None:
@@ -123,7 +137,7 @@ class LiveViewViewer:
                 type(e).__name__,
             )
             self._closed = True
-            self._pending_tabs.clear()
+            self._pending_control.clear()
             self._pending_frame = None
 
 
@@ -137,11 +151,15 @@ class HandoffLiveView:
         session_id: str,
         open_channel: OpenChannelFn,
         resolve_front_tab: ResolveFrontTabFn,
+        list_tabs: ListTabsFn | None = None,
+        tab_poll_interval_s: float = TAB_POLL_INTERVAL_S,
     ) -> None:
         self.handoff_id = handoff_id
         self.session_id = session_id
         self._open_channel = open_channel
         self._resolve_front_tab = resolve_front_tab
+        self._list_tabs = list_tabs
+        self._tab_poll_interval_s = max(0.1, float(tab_poll_interval_s))
         self._lock = asyncio.Lock()
         self._viewers: set[LiveViewViewer] = set()
         self._channel: PageChannel | None = None
@@ -157,6 +175,16 @@ class HandoffLiveView:
             asyncio.Queue()
         )
         self._worker_task: asyncio.Task[None] | None = None
+        self._tab_poll_task: asyncio.Task[None] | None = None
+        self._tab_poll_wake = asyncio.Event()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        # Session tabs & background dialog watchers (non-shown session tabs).
+        self._tabs: list[dict[str, str]] = []
+        self._known_tab_ids: set[str] = set()
+        self._previous_target_id: str = ""
+        self._last_tabs_json: str | None = None
+        self._bg_channels: dict[str, tuple[PageChannel, Callable[[], None]]] = {}
+        self._active_dialog: dict[str, Any] | None = None
         self._stopped = False
 
     @property
@@ -171,6 +199,24 @@ class HandoffLiveView:
     def viewer_count(self) -> int:
         return len(self._viewers)
 
+    def _spawn_bg(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug(
+                        "live_view(%s): background task ended with %s",
+                        self.handoff_id,
+                        type(exc).__name__,
+                    )
+
+        task.add_done_callback(_done)
+        return task
+
     def _tab_payload_json(self) -> str:
         return json.dumps({
             "type": "tab",
@@ -179,12 +225,43 @@ class HandoffLiveView:
             "title": self._tab_title,
         })
 
+    def _broadcast_control(self, payload_json: str) -> None:
+        for v in list(self._viewers):
+            v.enqueue_control(payload_json)
+
     def _broadcast_tab(self) -> None:
         if not self._target_id and not self._tab_url and not self._tab_title:
             return
-        payload = self._tab_payload_json()
-        for v in list(self._viewers):
-            v.enqueue_tab(payload)
+        self._broadcast_control(self._tab_payload_json())
+
+    def _broadcast_tabs_if_changed(self, *, force: bool = False) -> None:
+        if self._list_tabs is None:
+            return
+        formatted = [
+            {
+                "targetId": t["targetId"],
+                "url": t["url"],
+                "title": t["title"],
+                "shown": t["targetId"] == self._target_id,
+            }
+            for t in self._tabs
+        ]
+        payload = json.dumps({"type": "tabs", "tabs": formatted})
+        if force or payload != self._last_tabs_json:
+            self._last_tabs_json = payload
+            self._broadcast_control(payload)
+
+    def _broadcast_dialog(self, dialog: dict[str, Any]) -> None:
+        self._active_dialog = dialog
+        self._broadcast_control(json.dumps(dialog))
+
+    def _broadcast_dialog_closed(self, target_id: str) -> None:
+        if self._active_dialog is not None and self._active_dialog.get("targetId") == target_id:
+            self._active_dialog = None
+        self._broadcast_control(json.dumps({
+            "type": "dialog-closed",
+            "targetId": target_id,
+        }))
 
     async def add_viewer(self, conn: Any) -> LiveViewViewer:
         viewer = LiveViewViewer(conn, handoff_id=self.handoff_id)
@@ -202,10 +279,15 @@ class HandoffLiveView:
                     await viewer.stop()
                     raise
             else:
-                # Immediately send current tab and last cached frame so a
-                # second viewer joining a static page does not see a blank area.
+                # Immediately send current tab, tabs list, active dialog, and
+                # last cached frame so a second viewer joining a static page
+                # sees complete state right away.
                 if self._target_id or self._tab_url or self._tab_title:
                     viewer.enqueue_tab(self._tab_payload_json())
+                if self._last_tabs_json is not None:
+                    viewer.enqueue_control(self._last_tabs_json)
+                if self._active_dialog is not None:
+                    viewer.enqueue_control(json.dumps(self._active_dialog))
                 if self._last_frame is not None:
                     viewer.enqueue_frame(*self._last_frame)
         logger.debug(
@@ -237,7 +319,7 @@ class HandoffLiveView:
         url: str | None = None,
         title: str | None = None,
     ) -> None:
-        """Switch the live screencast to another target (used by #153)."""
+        """Switch the live screencast to another target."""
         if not isinstance(target_id, str) or not target_id:
             raise ValueError("switch_to requires a non-empty target_id")
         async with self._lock:
@@ -248,6 +330,175 @@ class HandoffLiveView:
                 url=url if url is not None else "",
                 title=title if title is not None else "",
             )
+            if self._list_tabs is not None:
+                await self._sync_bg_channels_locked()
+                self._broadcast_tabs_if_changed()
+
+    async def switch_to_session_tab(self, target_id: str) -> None:
+        """Switch to ``target_id`` after verifying it belongs to this session's tab set."""
+        if not isinstance(target_id, str) or not target_id:
+            raise ValueError("switch requires a non-empty targetId")
+        async with self._lock:
+            if self._stopped:
+                return
+            if self._list_tabs is not None:
+                raw_tabs = await self._fetch_tabs_locked()
+                match = next((t for t in raw_tabs if t["targetId"] == target_id), None)
+                if match is None:
+                    raise ValueError("target does not belong to this session")
+                self._tabs = [
+                    {
+                        "targetId": t["targetId"],
+                        "url": t["url"],
+                        "title": t["title"],
+                        "openerId": t.get("openerId", ""),
+                    }
+                    for t in raw_tabs
+                ]
+                self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+                if target_id != self._target_id:
+                    await self._attach_target_locked(
+                        target_id,
+                        url=match["url"],
+                        title=match["title"],
+                    )
+                    await self._sync_bg_channels_locked()
+                else:
+                    # Bring to front again if already selected
+                    if self._channel is not None:
+                        with contextlib.suppress(Exception):
+                            await self._channel.send("Page.bringToFront", {})
+                self._broadcast_tabs_if_changed(force=True)
+            else:
+                await self._attach_target_locked(target_id)
+
+    async def refresh_tabs(self) -> None:
+        """Refresh the session's tab list, auto-following newly opened popups."""
+        if self._list_tabs is None:
+            return
+        async with self._lock:
+            if self._stopped or not self._viewers:
+                return
+            await self._refresh_tabs_locked()
+
+    def dispatch_tap(self, x: float, y: float, target_id: str) -> bool:
+        """Dispatch a left click at remote CSS coordinates ``(x, y)`` on ``target_id``.
+
+        Ignores taps whose ``target_id`` is no longer the shown tab. Runs CDP
+        dispatch in a background task so a click that triggers ``alert()`` /
+        ``confirm()`` / ``prompt()`` never blocks the WebSocket reader loop or
+        ``self._lock``.
+        """
+        if self._stopped or not target_id or target_id != self._target_id:
+            return False
+        ch = self._channel
+        if ch is None:
+            return False
+        gen = self._channel_gen
+        self._spawn_bg(self._run_tap(gen, ch, x, y))
+        return True
+
+    async def _run_tap(self, gen: int, ch: PageChannel, x: float, y: float) -> None:
+        if self._stopped or gen != self._channel_gen:
+            return
+        # Schedule a quick tab-poll poke in case the tap opens a popup (even if
+        # mouseReleased stalls behind a modal dialog).
+        self._schedule_tab_pokes()
+        try:
+            await ch.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": x, "y": y},
+                timeout=10.0,
+            )
+            if self._stopped or gen != self._channel_gen:
+                return
+            await ch.send(
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mousePressed",
+                    "x": x,
+                    "y": y,
+                    "button": "left",
+                    "clickCount": 1,
+                },
+                timeout=10.0,
+            )
+            if self._stopped or gen != self._channel_gen:
+                return
+            await ch.send(
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mouseReleased",
+                    "x": x,
+                    "y": y,
+                    "button": "left",
+                    "clickCount": 1,
+                },
+                timeout=10.0,
+            )
+        except Exception as e:  # noqa: BLE001 - e.g. timeout if blocked on JS dialog
+            logger.debug(
+                "live_view(%s): tap dispatch ended (%s)",
+                self.handoff_id,
+                type(e).__name__,
+            )
+        else:
+            self._tab_poll_wake.set()
+
+    def dispatch_navigate(self, url: str) -> None:
+        """Navigate the currently shown tab to a pre-validated ``http(s)`` URL."""
+        if self._stopped or self._channel is None:
+            raise RuntimeError("no active tab to navigate")
+        ch = self._channel
+        gen = self._channel_gen
+        self._spawn_bg(self._run_navigate(gen, ch, url))
+
+    async def _run_navigate(self, gen: int, ch: PageChannel, url: str) -> None:
+        if self._stopped or gen != self._channel_gen:
+            return
+        try:
+            await ch.send("Page.navigate", {"url": url}, timeout=15.0)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(
+                "live_view(%s): navigate ended (%s)",
+                self.handoff_id,
+                type(e).__name__,
+            )
+        self._schedule_tab_pokes()
+
+    async def answer_dialog(
+        self, *, accept: bool, prompt_text: str | None = None,
+    ) -> None:
+        """Send ``Page.handleJavaScriptDialog`` on the active channel without
+        waiting on ``self._lock`` (so it can never deadlock behind a blocked tap)."""
+        ch = self._channel
+        if self._stopped or ch is None:
+            raise RuntimeError("no active tab for dialog answer")
+        params: dict[str, Any] = {"accept": bool(accept)}
+        if prompt_text is not None:
+            params["promptText"] = prompt_text
+        logger.debug(
+            "live_view(%s): answering dialog accept=%s",
+            self.handoff_id,
+            bool(accept),
+        )
+        await ch.send("Page.handleJavaScriptDialog", params, timeout=10.0)
+        # Do not rely solely on javascriptDialogClosed in case a backend misses it.
+        if self._active_dialog is not None and self._active_dialog.get("targetId") == self._target_id:
+            self._active_dialog = None
+
+    def _schedule_tab_pokes(self) -> None:
+        if self._list_tabs is None or self._stopped:
+            return
+
+        async def _poke() -> None:
+            for delay in (0.15, 0.5):
+                await asyncio.sleep(delay)
+                if self._stopped:
+                    return
+                self._tab_poll_wake.set()
+
+        self._spawn_bg(_poke())
 
     async def stop(self) -> None:
         async with self._lock:
@@ -265,6 +516,358 @@ class HandoffLiveView:
             url=str(tab.get("url") or ""),
             title=str(tab.get("title") or ""),
         )
+        if self._list_tabs is not None:
+            try:
+                raw_tabs = await self._fetch_tabs_locked()
+            except Exception as e:  # noqa: BLE001 - best-effort initial tab list
+                logger.debug(
+                    "live_view(%s): initial list_tabs failed (%s)",
+                    self.handoff_id,
+                    type(e).__name__,
+                )
+                raw_tabs = [{
+                    "targetId": target_id,
+                    "url": self._tab_url,
+                    "title": self._tab_title,
+                    "openerId": "",
+                }]
+            if not any(t["targetId"] == target_id for t in raw_tabs):
+                raw_tabs.insert(0, {
+                    "targetId": target_id,
+                    "url": self._tab_url,
+                    "title": self._tab_title,
+                    "openerId": "",
+                })
+            self._tabs = [
+                {
+                    "targetId": t["targetId"],
+                    "url": t["url"],
+                    "title": t["title"],
+                    "openerId": t.get("openerId", ""),
+                }
+                for t in raw_tabs
+            ]
+            self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+            await self._sync_bg_channels_locked()
+            self._broadcast_tabs_if_changed(force=True)
+            if self._tab_poll_task is None or self._tab_poll_task.done():
+                self._tab_poll_task = asyncio.create_task(self._tab_poll_loop())
+
+    async def _fetch_tabs_locked(self) -> list[dict[str, str]]:
+        assert self._list_tabs is not None
+        raw = await self._list_tabs(self.session_id)
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            tid = item.get("targetId")
+            if not isinstance(tid, str) or not tid or tid in seen:
+                continue
+            seen.add(tid)
+            out.append({
+                "targetId": tid,
+                "url": str(item.get("url") or ""),
+                "title": str(item.get("title") or ""),
+                "openerId": str(item.get("openerId") or ""),
+            })
+        return out
+
+    def _pick_fallback_tab(
+        self,
+        raw_tabs: list[dict[str, str]],
+        *,
+        dead_target_id: str,
+        dead_opener_id: str = "",
+    ) -> dict[str, str] | None:
+        """Choose replacement tab when ``dead_target_id`` closes:
+        prefer its opener, else the previously shown tab, else first live tab."""
+        if not raw_tabs:
+            return None
+        if dead_opener_id:
+            match = next((t for t in raw_tabs if t["targetId"] == dead_opener_id), None)
+            if match is not None:
+                return match
+        if self._previous_target_id and self._previous_target_id != dead_target_id:
+            match = next(
+                (t for t in raw_tabs if t["targetId"] == self._previous_target_id), None
+            )
+            if match is not None:
+                return match
+        return raw_tabs[0]
+
+    async def _handle_shown_target_gone(self, gen: int) -> None:
+        """Handle destruction/detachment of the currently shown target so the
+        live view never stays active on a dead channel."""
+        async with self._lock:
+            if self._stopped or gen != self._channel_gen:
+                return
+            dead_tid = self._target_id
+            dead_entry = next((t for t in self._tabs if t["targetId"] == dead_tid), None)
+            dead_opener = dead_entry.get("openerId", "") if dead_entry else ""
+            await self._close_channel_locked()
+            self._active_dialog = None
+            if self._list_tabs is not None and self._viewers:
+                try:
+                    raw_tabs = await self._fetch_tabs_locked()
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(
+                        "live_view(%s): list_tabs after target gone failed (%s)",
+                        self.handoff_id,
+                        type(e).__name__,
+                    )
+                    raw_tabs = []
+                raw_tabs = [t for t in raw_tabs if t["targetId"] != dead_tid]
+                self._tabs = list(raw_tabs)
+                self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+                fallback = self._pick_fallback_tab(
+                    raw_tabs, dead_target_id=dead_tid, dead_opener_id=dead_opener,
+                )
+                if fallback is not None:
+                    logger.debug(
+                        "live_view(%s): shown target gone, switching to target=%s",
+                        self.handoff_id,
+                        fallback["targetId"],
+                    )
+                    await self._attach_target_locked(
+                        fallback["targetId"],
+                        url=fallback["url"],
+                        title=fallback["title"],
+                    )
+                    await self._sync_bg_channels_locked()
+                    self._broadcast_tabs_if_changed(force=True)
+                    return
+                await self._sync_bg_channels_locked()
+                self._target_id = ""
+                self._tab_url = ""
+                self._tab_title = ""
+                self._broadcast_tabs_if_changed(force=True)
+            else:
+                self._target_id = ""
+                self._tab_url = ""
+                self._tab_title = ""
+            # No live tab left: notify viewers so the no-frames hint appears.
+            self._broadcast_control(json.dumps({
+                "type": "tab",
+                "targetId": "",
+                "url": "",
+                "title": "",
+                "gone": True,
+            }))
+
+    async def _refresh_tabs_locked(self) -> None:
+        try:
+            raw_tabs = await self._fetch_tabs_locked()
+        except Exception as e:  # noqa: BLE001 - transient poll error
+            logger.debug(
+                "live_view(%s): tab poll failed (%s)",
+                self.handoff_id,
+                type(e).__name__,
+            )
+            return
+
+        prev_entry = next(
+            (t for t in self._tabs if t["targetId"] == self._target_id), None
+        )
+        dead_opener = prev_entry.get("openerId", "") if prev_entry else ""
+        new_tabs = [t for t in raw_tabs if t["targetId"] not in self._known_tab_ids]
+        self._tabs = [
+            {
+                "targetId": t["targetId"],
+                "url": t["url"],
+                "title": t["title"],
+                "openerId": t.get("openerId", ""),
+            }
+            for t in raw_tabs
+        ]
+        self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+
+        switched = False
+        if new_tabs:
+            # Prefer a new tab opened by the currently shown tab, else latest new tab.
+            chosen = next(
+                (t for t in reversed(new_tabs) if t.get("openerId") == self._target_id),
+                new_tabs[-1],
+            )
+            logger.debug(
+                "live_view(%s): auto-following new tab target=%s",
+                self.handoff_id,
+                chosen["targetId"],
+            )
+            await self._attach_target_locked(
+                chosen["targetId"],
+                url=chosen["url"],
+                title=chosen["title"],
+            )
+            switched = True
+        elif self._target_id and not any(t["targetId"] == self._target_id for t in raw_tabs):
+            fallback = self._pick_fallback_tab(
+                raw_tabs, dead_target_id=self._target_id, dead_opener_id=dead_opener,
+            )
+            if fallback is not None:
+                logger.debug(
+                    "live_view(%s): shown tab closed, switching to target=%s",
+                    self.handoff_id,
+                    fallback["targetId"],
+                )
+                await self._attach_target_locked(
+                    fallback["targetId"],
+                    url=fallback["url"],
+                    title=fallback["title"],
+                )
+                switched = True
+            else:
+                await self._close_channel_locked()
+                self._target_id = ""
+                self._tab_url = ""
+                self._tab_title = ""
+                self._broadcast_control(json.dumps({
+                    "type": "tab",
+                    "targetId": "",
+                    "url": "",
+                    "title": "",
+                    "gone": True,
+                }))
+                switched = True
+
+        if not switched:
+            shown = next((t for t in raw_tabs if t["targetId"] == self._target_id), None)
+            if shown is not None:
+                tab_changed = False
+                if shown["url"] and shown["url"] != self._tab_url:
+                    self._tab_url = shown["url"]
+                    tab_changed = True
+                if shown["title"] and shown["title"] != self._tab_title:
+                    self._tab_title = shown["title"]
+                    tab_changed = True
+                if tab_changed:
+                    self._broadcast_tab()
+
+        await self._sync_bg_channels_locked()
+        self._broadcast_tabs_if_changed()
+
+        # Self-heal after a failed attach (e.g. a popup Chrome refuses to
+        # expose): never leave viewers with no channel while a tab is live.
+        if self._channel is None and self._viewers and not self._stopped:
+            shown = next(
+                (t for t in raw_tabs if t["targetId"] == self._target_id), None
+            ) or (raw_tabs[0] if raw_tabs else None)
+            if shown is not None:
+                try:
+                    await self._attach_target_locked(
+                        shown["targetId"], url=shown["url"], title=shown["title"],
+                    )
+                    await self._sync_bg_channels_locked()
+                    self._broadcast_tabs_if_changed(force=True)
+                except Exception as e:  # noqa: BLE001 - retried by the next poll
+                    logger.debug(
+                        "live_view(%s): heal attach failed (%s)",
+                        self.handoff_id,
+                        type(e).__name__,
+                    )
+
+    async def _tab_poll_loop(self) -> None:
+        try:
+            while not self._stopped:
+                self._tab_poll_wake.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        self._tab_poll_wake.wait(),
+                        timeout=self._tab_poll_interval_s,
+                    )
+                if self._stopped or not self._viewers:
+                    return
+                try:
+                    await self.refresh_tabs()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001 - the poll must survive
+                    logger.debug(
+                        "live_view(%s): poll iteration failed (%s)",
+                        self.handoff_id,
+                        type(e).__name__,
+                    )
+        except asyncio.CancelledError:
+            raise
+
+    async def _sync_bg_channels_locked(self) -> None:
+        """Maintain lightweight ``Page.enable`` channels on non-shown session
+        tabs so JS dialogs opened in background tabs are caught immediately."""
+        if self._list_tabs is None or self._stopped:
+            return
+        wanted = {t["targetId"] for t in self._tabs if t["targetId"] != self._target_id}
+
+        # Close channels for tabs that became shown or were closed.
+        for tid in list(self._bg_channels):
+            if tid not in wanted:
+                ch, unsub = self._bg_channels.pop(tid)
+                with contextlib.suppress(Exception):
+                    unsub()
+                with contextlib.suppress(Exception):
+                    await ch.close()
+
+        # Open lightweight watchers for newly discovered non-shown session tabs.
+        for tid in sorted(wanted):
+            if tid in self._bg_channels:
+                continue
+            try:
+                ch = await self._open_channel(self.session_id, tid)
+            except Exception:  # noqa: BLE001 - best-effort bg dialog watcher
+                continue
+            if self._stopped or tid == self._target_id:
+                with contextlib.suppress(Exception):
+                    await ch.close()
+                continue
+            unsub = ch.subscribe(
+                lambda ev, _tid=tid: self._on_bg_channel_event(_tid, ev)
+            )
+            with contextlib.suppress(Exception):
+                await ch.send("Page.enable", {})
+            self._bg_channels[tid] = (ch, unsub)
+
+    async def _close_bg_channels_locked(self) -> None:
+        for _tid, (ch, unsub) in list(self._bg_channels.items()):
+            with contextlib.suppress(Exception):
+                unsub()
+            with contextlib.suppress(Exception):
+                await ch.close()
+        self._bg_channels.clear()
+
+    def _on_bg_channel_event(self, target_id: str, event: dict[str, Any]) -> None:
+        if self._stopped or target_id == self._target_id:
+            return
+        method = event.get("method")
+        params = event.get("params") or {}
+        if method == "Page.javascriptDialogOpening" and isinstance(params, dict):
+            self._spawn_bg(self._handle_bg_dialog_opening(target_id, dict(params)))
+
+    async def _handle_bg_dialog_opening(
+        self, target_id: str, params: dict[str, Any],
+    ) -> None:
+        async with self._lock:
+            if self._stopped or not self._viewers:
+                return
+            if self._target_id != target_id:
+                tab_info = next(
+                    (t for t in self._tabs if t["targetId"] == target_id), None
+                )
+                url = tab_info["url"] if tab_info else ""
+                title = tab_info["title"] if tab_info else ""
+                await self._attach_target_locked(
+                    target_id,
+                    url=url,
+                    title=title,
+                    reuse_bg_channel=True,
+                )
+                await self._sync_bg_channels_locked()
+                self._broadcast_tabs_if_changed(force=True)
+            self._broadcast_dialog({
+                "type": "dialog",
+                "dialogType": str(params.get("type") or "alert"),
+                "message": str(params.get("message") or ""),
+                "defaultPrompt": str(params.get("defaultPrompt") or ""),
+                "targetId": target_id,
+            })
 
     async def _close_channel_locked(self) -> None:
         unsub = self._unsubscribe
@@ -287,12 +890,23 @@ class HandoffLiveView:
         *,
         url: str = "",
         title: str = "",
+        reuse_bg_channel: bool = False,
     ) -> None:
+        promoted: PageChannel | None = None
+        if reuse_bg_channel and target_id in self._bg_channels:
+            promoted_ch, promoted_unsub = self._bg_channels.pop(target_id)
+            with contextlib.suppress(Exception):
+                promoted_unsub()
+            promoted = promoted_ch
+
         await self._close_channel_locked()
         if self._stopped or not self._viewers:
+            if promoted is not None:
+                with contextlib.suppress(Exception):
+                    await promoted.close()
             return
 
-        ch = await self._open_channel(self.session_id, target_id)
+        ch = promoted if promoted is not None else await self._open_channel(self.session_id, target_id)
         try:
             if self._stopped or not self._viewers:
                 await ch.close()
@@ -300,10 +914,13 @@ class HandoffLiveView:
             gen = self._channel_gen + 1
             self._channel_gen = gen
             self._channel = ch
+            if self._target_id and self._target_id != target_id:
+                self._previous_target_id = self._target_id
             self._target_id = target_id
             self._tab_url = url
             self._tab_title = title
             self._main_frame_id = None
+            self._active_dialog = None
 
             if self._worker_task is None or self._worker_task.done():
                 self._worker_task = asyncio.create_task(self._frame_worker())
@@ -313,9 +930,10 @@ class HandoffLiveView:
             )
             self._broadcast_tab()
 
-            # Enable Page events for navigation updates (best-effort).
-            with contextlib.suppress(Exception):
-                await ch.send("Page.enable", {})
+            # Enable Page events for navigation & JS dialog updates (best-effort).
+            if promoted is None:
+                with contextlib.suppress(Exception):
+                    await ch.send("Page.enable", {})
             # Bring background tabs to the front so Chrome emits frames (E4).
             with contextlib.suppress(Exception):
                 await ch.send("Page.bringToFront", {})
@@ -346,10 +964,28 @@ class HandoffLiveView:
 
     async def _stop_locked(self) -> None:
         self._stopped = True
+        poll = self._tab_poll_task
+        self._tab_poll_task = None
+        if poll is not None and not poll.done():
+            poll.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await poll
+        for task in list(self._bg_tasks):
+            if not task.done():
+                task.cancel()
+        if self._bg_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+        self._bg_tasks.clear()
         for v in list(self._viewers):
             await v.stop()
         self._viewers.clear()
+        await self._close_bg_channels_locked()
         await self._close_channel_locked()
+        self._active_dialog = None
+        self._tabs.clear()
+        self._known_tab_ids.clear()
+        self._last_tabs_json = None
         worker = self._worker_task
         self._worker_task = None
         if worker is not None and not worker.done():
@@ -362,6 +998,22 @@ class HandoffLiveView:
                 self._incoming.get_nowait()
         logger.debug("live_view(%s): stopped", self.handoff_id)
 
+    def _update_cached_tab_meta(self, target_id: str, url: str | None = None, title: str | None = None) -> None:
+        if self._list_tabs is None:
+            return
+        changed = False
+        for t in self._tabs:
+            if t["targetId"] == target_id:
+                if url is not None and t["url"] != url:
+                    t["url"] = url
+                    changed = True
+                if title is not None and t["title"] != title:
+                    t["title"] = title
+                    changed = True
+                break
+        if changed:
+            self._broadcast_tabs_if_changed()
+
     def _on_channel_event(
         self, gen: int, ch: PageChannel, event: dict[str, Any],
     ) -> None:
@@ -371,6 +1023,24 @@ class HandoffLiveView:
         params = event.get("params") or {}
         if method == "Page.screencastFrame":
             self._incoming.put_nowait((gen, ch, params))
+            return
+        if method == "Page.javascriptDialogOpening" and isinstance(params, dict):
+            logger.debug(
+                "live_view(%s): dialog opening type=%s",
+                self.handoff_id,
+                params.get("type"),
+            )
+            self._broadcast_dialog({
+                "type": "dialog",
+                "dialogType": str(params.get("type") or "alert"),
+                "message": str(params.get("message") or ""),
+                "defaultPrompt": str(params.get("defaultPrompt") or ""),
+                "targetId": self._target_id,
+            })
+            return
+        if method == "Page.javascriptDialogClosed":
+            logger.debug("live_view(%s): dialog closed", self.handoff_id)
+            self._broadcast_dialog_closed(self._target_id)
             return
         if method == "Page.frameNavigated":
             frame = params.get("frame") if isinstance(params, dict) else None
@@ -382,6 +1052,7 @@ class HandoffLiveView:
                 if isinstance(new_url, str) and new_url != self._tab_url:
                     self._tab_url = new_url
                     self._broadcast_tab()
+                    self._update_cached_tab_meta(self._target_id, url=new_url)
             return
         if method == "Page.navigatedWithinDocument":
             fid = params.get("frameId") if isinstance(params, dict) else None
@@ -393,6 +1064,7 @@ class HandoffLiveView:
             ):
                 self._tab_url = new_url
                 self._broadcast_tab()
+                self._update_cached_tab_meta(self._target_id, url=new_url)
             return
         if method == "Target.targetInfoChanged":
             info = params.get("targetInfo") if isinstance(params, dict) else None
@@ -408,6 +1080,22 @@ class HandoffLiveView:
                     changed = True
                 if changed:
                     self._broadcast_tab()
+                    self._update_cached_tab_meta(
+                        self._target_id,
+                        url=self._tab_url,
+                        title=self._tab_title,
+                    )
+            return
+        if method in ("Target.targetDestroyed", "Target.detachedFromTarget"):
+            destroyed_tid = params.get("targetId") if isinstance(params, dict) else None
+            if (
+                method == "Target.detachedFromTarget"
+                or not isinstance(destroyed_tid, str)
+                or destroyed_tid == self._target_id
+            ):
+                self._spawn_bg(self._handle_shown_target_gone(gen))
+            else:
+                self._tab_poll_wake.set()
             return
 
     async def _frame_worker(self) -> None:
@@ -482,9 +1170,11 @@ class LiveViewManager:
         *,
         open_channel: OpenChannelFn,
         resolve_front_tab: ResolveFrontTabFn,
+        list_tabs: ListTabsFn | None = None,
     ) -> None:
         self._open_channel = open_channel
         self._resolve_front_tab = resolve_front_tab
+        self._list_tabs = list_tabs
         self._views: dict[str, HandoffLiveView] = {}
 
     def get(self, handoff_id: str) -> HandoffLiveView | None:
@@ -509,6 +1199,7 @@ class LiveViewManager:
                 session_id=session_id,
                 open_channel=self._open_channel,
                 resolve_front_tab=self._resolve_front_tab,
+                list_tabs=self._list_tabs,
             )
             self._views[handoff_id] = lv
         try:
