@@ -66,7 +66,7 @@ $ browserwright-daemon doctor
 |---|---|
 | `browserwright-daemon serve` | 运行单全局 daemon（shared extension relay + per-session cdp） |
 | `browserwright-daemon status [--json]` | 报告 daemon 存活状态、endpoint URL、cdp surface |
-| `browserwright-daemon stop` / `restart` | 停止 / 重启 daemon（已注册 LaunchAgent 时 launchd 会自动拉起；restart 走 LaunchAgent） |
+| `browserwright-daemon stop` / `restart` | 停止 / 重启 daemon（已注册 LaunchAgent 或 systemd user unit 时由服务管理器拉起；restart 走服务管理器并校验新版本） |
 | `browserwright-daemon doctor` | 详细诊断每个 backend 状态（端口、文件路径、HTTP 响应等） |
 | `browserwright-daemon logs [-f]` | 打印 log 文件路径或 tail 之 |
 | `browserwright-daemon launch-chrome` | 启动隔离 profile 的 Chrome 并输出其 ws URL |
@@ -94,9 +94,9 @@ $ browserwright-daemon doctor
 
 为什么要这条路径：用户日常使用的 Chrome（带 1Password、Bitwarden、所有书签、所有 cookie）**不能**重启加 `--remote-debugging-port`，否则丢 session、丢已登录状态、丢扩展状态。扩展模型让 daemon 既能用上用户日常 Chrome，又不要求用户改启动方式。
 
-### 一次性安装（macOS）
+### 一次性安装（macOS / Linux）
 
-1. **注册 daemon 为 LaunchAgent**：`browserwright-daemon install`
+1. **注册 daemon 为系统服务**：`browserwright-daemon install`
 
    写入 `~/Library/LaunchAgents/com.browserwright-daemon.plist` 并 `launchctl load`。daemon 会：
    - 每次登录自动启动（`RunAtLoad`）
@@ -109,6 +109,16 @@ $ browserwright-daemon doctor
    想换端口：`browserwright-daemon install --extension-port N`。  
    想卸：`browserwright-daemon uninstall`。  
    想查：`browserwright-daemon list`。
+
+   **Linux（systemd user unit）**：同样的三个动词管理
+   `${XDG_CONFIG_HOME:-~/.config}/systemd/user/browserwright-daemon.service`，
+   走 `systemctl --user daemon-reload` + `enable --now`。unit 的 `Restart=always`
+   对应 LaunchAgent 的 KeepAlive 意图：正常退出（含 `stop`、watchdog 自退）和崩溃都会复活；
+   无交互登录也要常驻时，需先 `loginctl enable-linger "$USER"`。
+   被 systemd 监管时 `stop` 只是临时停止（`Restart=always` 会马上拉起），
+   永久停掉用 `browserwright-daemon uninstall`；`restart` 记录旧 MainPID，
+   `systemctl --user restart` 后轮询到新 MainPID 且 `/__status__` 报告新版本才算成功，
+   报告里 `owner: "systemd"`。未安装 unit 时退回 CLI-owned 模式。
 
 2. 把扩展装到 Chrome（二选一）：
    - **商店版（推荐）**：Chrome Web Store 搜索 browserwright 安装：
@@ -147,7 +157,7 @@ daemon 会让已连接的扩展调用 `chrome.runtime.reload()` 从磁盘重新�
 
 | `available` | `detail` | 含义 |
 |---|---|---|
-| `false` | "no extension relay listening on 127.0.0.1:19989…" | daemon 没启动 — 跑 `browserwright-daemon install` 一次性注册成 LaunchAgent，或临时 `browserwright-daemon serve` |
+| `false` | "no extension relay listening on 127.0.0.1:19989…" | daemon 没启动 — 跑 `browserwright-daemon install` 一次性注册成 LaunchAgent / systemd user unit，或临时 `browserwright-daemon serve` |
 | `false` | "extension relay is running but no Chrome extension has connected yet" | daemon 起来了，但 Chrome 扩展还没装/还没启动 |
 | `true` | `"<N> extension(s) connected (install_ids=[…], attached tabs=N)"` | 健康 |
 
@@ -173,7 +183,8 @@ daemon 会让已连接的扩展调用 `chrome.runtime.reload()` 从磁盘重新�
 
 `$BS_HOME/config.toml`（默认 `~/.browserwright/config.toml`，与 `global.md`、`sessions/`、
 `site-skills/` 同一个 home；`--config` / `BD_CONFIG` 可指定别的文件，文件不存在等于空配置）。
-装 LaunchAgent 的机器上也可以把同样的条目写进 plist 的 `ProgramArguments`——那是另一种
+装 LaunchAgent / systemd unit 的机器上也可以把同样的条目写进 plist 的 `ProgramArguments`
+或 unit 的 `ExecStart`——那是另一种
 endpoint 归属模式（ADR-0012 规则 7），两种模式只需要选一种：
 
 ```toml

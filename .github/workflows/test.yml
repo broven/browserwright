@@ -26,6 +26,43 @@ jobs:
       - name: Run the fast gate
         run: mise run test
 
+  # Linux parity for the daemon's always-on service (#151). Unlike the launchd
+  # gate (macOS-only, local), this one runs for real on the ubuntu runner: it
+  # installs a throwaway `bw-test-<random>.service` user unit, restarts it and
+  # removes it again. `loginctl enable-linger` keeps the user manager running
+  # even without an interactive login; `XDG_RUNTIME_DIR` is how `systemctl
+  # --user` finds it.
+  test-systemd:
+    name: Linux systemd user service
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up mise (python + uv per mise.toml)
+        uses: jdx/mise-action@v2
+
+      - name: Install dependencies
+        run: mise run install
+
+      - name: Enable linger for the runner user
+        run: sudo loginctl enable-linger "$USER"
+
+      - name: Wait for the user runtime dir
+        run: |
+          for _ in $(seq 1 30); do
+            [ -d "/run/user/$(id -u)" ] && exit 0
+            sleep 1
+          done
+          echo "user runtime dir /run/user/$(id -u) never appeared" >&2
+          exit 1
+
+      - name: Run the systemd integration test
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          mise run test:systemd
+
   # Real-Chrome E2E (tests/daemon/e2e) — REMOVED from CI, kept for local use.
   #
   # This job (Chrome for Testing + unpacked extension + live daemon under

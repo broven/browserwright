@@ -367,6 +367,31 @@ def plist_serve_args(path: Path) -> dict:
     return out
 
 
+def version_from_program(program: str | None, fallback: str) -> str:
+    """The version ``program version`` prints, or ``fallback`` when it can't.
+
+    Shared by both service backends: the plist and the systemd unit each name a
+    daemon binary, and *that* binary — not whoever runs the restart — defines
+    the version a healthy daemon must report (issue #57). See
+    :func:`expected_version` for why this is a subprocess call rather than
+    ``__version__``.
+    """
+    if not program:
+        return fallback
+    import subprocess
+
+    try:
+        proc = subprocess.run([program, "version"], capture_output=True,
+                              text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return fallback
+    if proc.returncode != 0:
+        return fallback
+    # `browserwright-daemon version` prints "browserwright-daemon X.Y.Z".
+    parts = proc.stdout.strip().split()
+    return parts[-1] if parts else fallback
+
+
 def expected_version(path: Path, fallback: str) -> str:
     """The version the LaunchAgent's *own* binary reports.
 
@@ -382,21 +407,7 @@ def expected_version(path: Path, fallback: str) -> str:
     installed version (which is exactly the drift issue #57 is about), and from a
     checkout it is whatever the global install provides.
     """
-    program = plist_program(path)
-    if not program:
-        return fallback
-    import subprocess
-
-    try:
-        proc = subprocess.run([program, "version"], capture_output=True,
-                              text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return fallback
-    if proc.returncode != 0:
-        return fallback
-    # `browserwright-daemon version` prints "browserwright-daemon X.Y.Z".
-    parts = proc.stdout.strip().split()
-    return parts[-1] if parts else fallback
+    return version_from_program(plist_program(path), fallback)
 
 
 def _live_daemon_version(cfg) -> str | None:

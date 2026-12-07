@@ -18,6 +18,8 @@ CLI worked, which it does with no daemon running, so ``doctor`` reported
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 
 # Doctor blobs this browserwright build knows how to read. The daemon's current
@@ -29,6 +31,9 @@ _SUPPORTED_DOCTOR_SCHEMAS = (1, 2, 3, 4)
 #: a *restart*, not a first start — `serve` would fight launchd over the socket.
 _LAUNCHAGENT_PLIST = Path.home() / "Library" / "LaunchAgents" \
     / "com.browserwright-daemon.plist"
+
+#: systemd user unit (Linux autostart), same meaning as the plist.
+_SYSTEMD_UNIT = "browserwright-daemon.service"
 
 
 def daemon_doctor() -> dict:
@@ -73,6 +78,50 @@ def _launchagent_installed() -> bool:
     socket. Kept as its own probe so tests can pin it either way.
     """
     return _LAUNCHAGENT_PLIST.exists()
+
+
+def _systemd_unit_path() -> Path:
+    """The Linux systemd user unit, resolved the way systemd resolves it."""
+    base = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(base) if base else Path.home() / ".config"
+    return root / "systemd" / "user" / _SYSTEMD_UNIT
+
+
+def _systemd_unit_installed() -> bool:
+    """Whether the daemon is registered as a systemd user unit (Linux).
+
+    The mirror of :func:`_launchagent_installed`; kept separate so tests pin it
+    without a real unit on disk.
+    """
+    return _systemd_unit_path().exists()
+
+
+def _systemd_state() -> dict:
+    """``{state, pid}`` from ``systemctl --user show``; None when unaskable."""
+    import subprocess
+
+    out: dict = {"state": None, "pid": None}
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "MainPID",
+             "-p", "ActiveState", _SYSTEMD_UNIT],
+            capture_output=True, text=True, timeout=3.0)
+    except (OSError, subprocess.SubprocessError):
+        return out
+    if res.returncode != 0:
+        return out
+    for line in res.stdout.splitlines():
+        key, _, value = line.partition("=")
+        value = value.strip()
+        if key == "ActiveState":
+            out["state"] = value or None
+        elif key == "MainPID":
+            try:
+                pid = int(value)
+            except ValueError:
+                continue
+            out["pid"] = pid if pid > 0 else None
+    return out
 
 
 def _launchd_state() -> dict:
@@ -139,11 +188,26 @@ def _daemon_fix(info: dict) -> str:
             "own; read `browserwright-daemon logs` for why the last start "
             "exited before assuming it is stuck"
         )
+    if sys.platform.startswith("linux") and _systemd_unit_installed():
+        st = _systemd_state()
+        detail = ", ".join(
+            f"{k}={v}" for k, v in (("state", st.get("state")),
+                                    ("pid", st.get("pid")))
+            if v is not None)
+        return (
+            "systemd manages the daemon (user unit "
+            f"{_SYSTEMD_UNIT} installed"
+            + (f": {detail}" if detail else "") + ") and restarts it on crash; "
+            "read `browserwright-daemon logs` for why the last start exited "
+            "before assuming it is stuck. `browserwright session new` starts "
+            "one on demand on the default endpoint"
+        )
     return (
-        "no LaunchAgent is installed, so nothing supervises the daemon — it "
-        "is CLI-owned, which is a supported mode: `browserwright session new` "
-        "starts one on demand on the default endpoint, and `browserwright "
-        "install` makes launchd own it instead (ADR-0012 rule 7)"
+        "no LaunchAgent or systemd unit is installed, so nothing supervises "
+        "the daemon — it is CLI-owned, which is a supported mode: "
+        "`browserwright session new` starts one on demand on the default "
+        "endpoint, and `browserwright install` makes the OS service own it "
+        "instead (ADR-0012 rule 7)"
     )
 
 
