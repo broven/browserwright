@@ -305,8 +305,9 @@ Extension-specific (E1–E8, accepted for 1.0):
 All backends: a JavaScript dialog already open **before the handoff starts**
 is not replayed or adopted. Chromium's `Page.enable` does not re-emit it, and
 only Page sessions enabled when it opened have its response callback. In
-practice Playwright's existing handling may already have acted on it. Dialogs
-raised after watchers are armed at handoff start, including before the first
+practice Playwright's existing handling may already have acted on it.
+A brand-new popup's synchronous-on-load alert/confirm/prompt is likewise not guaranteed before its watcher attaches (up to one tab-poll interval): the accepted 1.0 pre-observer limitation.
+Dialogs raised after watchers are armed at handoff start, including before the first
 viewer connects or while all viewers are disconnected, remain captured and
 answerable through their owner channel. Native browser UI other than JS dialogs
 (file chooser, permissions, HTTP Basic Auth, passkeys/WebAuthn, credential-save
