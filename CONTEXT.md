@@ -543,6 +543,10 @@ opens); the address bar navigates only `http(s)` URLs and normalizes bare
 domains; and alert/confirm/prompt dialogs raised in a session tab are shown on
 the page and answered through `Page.handleJavaScriptDialog`. All of it rides
 the same backend-agnostic `PageChannel` — no backend branching in the page.
+Dialog watchers belong to the **pending handoff**, not to a phone connection:
+watching starts when the handoff starts and ends when it ends. Viewers may
+connect/disconnect without losing an open dialog. A dialog that predates the
+handoff is an accepted limitation (Chromium does not replay it).
 
 **Trap:** the takeover listener is deliberately **separate from the endpoint**
 (19990) and never serves `/cdp`, `/control`, or `/exec`. Exposing the takeover
@@ -560,7 +564,11 @@ no `dialog` listener is registered — including on a mere guarded read such as
 While the handoff guard is armed the executor registers a no-op `dialog`
 listener on its context **and** every page (plus a `page` listener for tabs
 that appear later) and flushes the subscription; the listeners are removed when
-the guard lifts.
+the guard lifts. Attach-owned CDP executors additionally keep a context-level
+ownership-aware listener throughout their browser connection, so an idle
+observer cannot auto-dismiss a sibling session's or a user's dialog. It only
+applies Playwright's default dismissal to this session's own, unhandled dialogs
+when no handoff is pending; extension targets remain group-scoped.
 
 **Trap:** this is about *not answering the user's dialog*, never about
 `Dialog.accept()`/`dismiss()` — those stay blocked by the `HandoffActive`
@@ -571,9 +579,11 @@ which is why the executor disarms only after the handoff ends.
 ### hand back
 The user's explicit signal (on the takeover page, `{"type": "handback"}`) that
 they are done with the session's browser. Before transitioning to `handed_back`,
-the daemon reads the session's front tab URL and title via `Upstream`, unblocks
-the session's executor guard, closes the handoff's takeover sockets, and wakes
-`browserwright handoff wait <id>` with exit **0** and the final URL/title.
+the daemon captures the live view's shown tab URL/title when there is a live
+view (including an auto-followed popup), else reads the session front tab via
+`Upstream`, unblocks the session's executor guard, closes the handoff's takeover
+sockets, and wakes `browserwright handoff wait <id>` with exit **0** and the
+final URL/title.
 
 **Trap:** hand back is **explicit** — nothing is ever inferred from page
 navigation, URL change, or login cookies. The session stays guarded until the
