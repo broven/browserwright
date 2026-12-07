@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -43,9 +44,12 @@ class _KeyboardSite:
         self._server = None
         self._thread: threading.Thread | None = None
         self.base_url = ""
+        self.suggest_queries: list[str] = []
 
     def start(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        site = self
 
         class _H(BaseHTTPRequestHandler):
             def log_message(self, _fmt: str, *_args) -> None:  # pragma: no cover
@@ -93,12 +97,16 @@ class _KeyboardSite:
                     "<button type='button' id='scroll-btn'"
                     " onclick=\"window.scrollTo(0, 900);\">Scroll down</button>"
                     "<div id='submitted'>none</div>"
-                    "<div id='value-length' hidden>0</div>"
-                    "<script>document.getElementById('text-field').addEventListener('input',"
-                    "event => document.getElementById('value-length').textContent="
-                    "String(event.target.value.length));</script>"
+                    "<script>document.getElementById('go-field').addEventListener('input', event => "
+                    "fetch('/suggest?q='+encodeURIComponent(event.target.value)).catch(()=>{}));"
+                    "</script>"
                     "</body>"
                 )
+                if self.path.startswith("/suggest?"):
+                    site.suggest_queries.extend(
+                        urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("q", [])
+                    )
+                    body = '{"suggestions":[]}'
                 encoded = body.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -616,21 +624,23 @@ def test_typed_text_never_reaches_daemon_logs_or_disk(
         phone = takeover_phone(h["url"])
         try:
             _wait_editables_pipeline(phone, sid, e2e_cdp_daemon)
-            phone.tap_editable(autocomplete="username")
+            phone.tap_editable(enterkeyhint="go")
             phone.wait_for_proxy(lambda s: s.get("active") is True)
             # Commit one string (e.g. a mobile keyboard suggestion or SMS
             # code), not one character per command: a whole-marker search must
             # not pass merely because DEBUG logged every character separately.
             phone.page.keyboard.insert_text(marker)
-            # Verify the insert arrived without echoing the marker through an
-            # agent read (that is a separate, existing generic CDP log path).
+            # Exercise both an explicit guarded read and browser events that
+            # echo the value in a suggestion URL. CLI stdout is allowed; none
+            # of the resident daemon bridges may write the value to a log.
+            _wait_remote_value(sid, e2e_cdp_daemon, "#go-field", marker)
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
-                if _read_text(sid, e2e_cdp_daemon, "#value-length") == str(len(marker)):
+                if marker in kb_site.suggest_queries:
                     break
                 time.sleep(0.2)
             else:
-                pytest.fail("typed marker did not arrive in the remote field")
+                pytest.fail("the remote suggestion request did not arrive")
             time.sleep(0.4)
 
             # The daemon really is at root DEBUG; otherwise the generic

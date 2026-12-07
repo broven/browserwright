@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -77,3 +78,42 @@ async def test_bridge_bypasses_ambient_proxy(monkeypatch, bogus_proxy):
         await facade.stop()
         srv.close()
         await srv.wait_closed()
+
+
+async def test_facade_never_logs_cdp_frame_bodies_at_root_debug(monkeypatch, caplog):
+    """Both resident bridge legs can see field values and browser echoes."""
+    marker = "secret-155"
+    quiet = logging.getLogger("browserwright.tests.quiet_websocket")
+    quiet.setLevel(logging.INFO)
+
+    async def browser(conn):
+        async for raw in conn:
+            msg = json.loads(raw)
+            await conn.send(json.dumps({"id": msg["id"], "result": marker}))
+            await conn.send(json.dumps({"method": "Echo", "params": marker}))
+
+    with caplog.at_level(logging.DEBUG):
+        srv = await websockets.serve(browser, "127.0.0.1", 0, logger=quiet)
+        port = srv.sockets[0].getsockname()[1]
+
+        async def resolve(_cfg):
+            return SimpleNamespace(ws_url=f"ws://127.0.0.1:{port}")
+
+        monkeypatch.setattr("browserwright.daemon.server.facade.resolve_upstream", resolve)
+        facade = PlaywrightFacade(cfg=Config(backend="cdp"), port=0)
+        await facade.start()
+        try:
+            async with websockets.connect(
+                f"ws://127.0.0.1:{facade.port}/cdp", proxy=None, logger=quiet,
+            ) as client:
+                await client.send(json.dumps({"id": 1, "params": marker}))
+                reply = json.loads(await asyncio.wait_for(client.recv(), 2))
+                event = json.loads(await asyncio.wait_for(client.recv(), 2))
+                assert reply == {"id": 1, "result": marker}
+                assert event == {"method": "Echo", "params": marker}
+        finally:
+            await facade.stop()
+            srv.close()
+            await srv.wait_closed()
+
+    assert marker not in caplog.text

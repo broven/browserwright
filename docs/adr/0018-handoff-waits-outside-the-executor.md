@@ -393,11 +393,12 @@ page and the daemon never branch on backend (ADR-0003).
 - **Logging.** The takeover ws handler logs the message **type only**. Typed
   text, key payloads and `Input.insertText` params never reach a log record at
   any level, and nothing is written to disk. The takeover socket, raw-CDP
-  upstream and extension relay use dedicated WebSocket loggers clamped to INFO
-  so enabling root DEBUG cannot dump command/event bodies. The E2E launches a
-  daemon at root DEBUG (the serve CLI's `-v` flag does not do that), commits a
-  whole unique marker, and scans logs plus state/runtime files with `grep -r`
-  before and after session shutdown.
+  upstream, extension relay, and both facade WebSocket legs use dedicated
+  loggers clamped to INFO so enabling root DEBUG cannot dump command/event
+  bodies. The E2E launches a daemon at root DEBUG (the serve CLI's `-v` flag
+  does not do that), commits a whole unique marker, performs a guarded field
+  read and a suggestion request echoing it, and scans logs plus state/runtime
+  files with `grep -r` before and after session shutdown.
 
 ## Consequences
 
