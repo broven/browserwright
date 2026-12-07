@@ -1033,20 +1033,20 @@ class HandoffLiveView:
             return False
         previous_shown = self._target_id
         previous_channel = self._channel
-        previous_url, previous_title = self._tab_url, self._tab_title
         switching = previous_shown != target_id or previous_channel is None
-        if switching:
-            # The old tab stops accepting taps/navigation *before the first
-            # await* (opening the new channel, Page.enable, stopping the old
-            # stream): it may be a tab that just left the session.
-            self._channel = None
-            self._channel_gen += 1
-            self._last_frame = None
         committed = False
         try:
+            if switching:
+                # The old tab stops accepting taps/navigation *before the
+                # first await*: it may be a tab that just left the session.
+                self._channel = None
+                self._channel_gen += 1
+                self._last_frame = None
+                # Stop its stream first, so `_streaming` never claims a stream
+                # while no channel is shown (a later restart would no-op).
+                if previous_channel is not None:
+                    await self._stop_screencast_locked(previous_channel)
             ch = await self._ensure_channel_locked(target_id)
-            if previous_channel is not None and previous_channel is not ch:
-                await self._stop_screencast_locked(previous_channel)
             if (still_wanted is not None and not still_wanted()) or self._stopped:
                 return False
             self._channel = ch
@@ -1059,19 +1059,10 @@ class HandoffLiveView:
             committed = True
         finally:
             if not committed and switching:
-                # Abandoned, failed or cancelled: show the previous tab again,
-                # but only if it is still ours: still a session member and
-                # still holding its own channel. No await here, so this runs
-                # even under cancellation; the tab poll restarts its stream.
-                if (
-                    not self._stopped
-                    and previous_channel is not None
-                    and self._channels.get(previous_shown) is previous_channel
-                    and self._is_session_member(previous_shown)
-                ):
-                    self._channel = previous_channel
-                    self._channel_gen += 1
-                    self._tab_url, self._tab_title = previous_url, previous_title
+                # Abandoned, failed or cancelled. Never re-grant input from a
+                # membership snapshot taken before these awaits: leave no
+                # shown channel and let the tab poll, which re-queries the
+                # session's tabs, attach the right one and restart its stream.
                 self._tab_poll_wake.set()
         if not committed:
             return False
@@ -1093,14 +1084,6 @@ class HandoffLiveView:
             self._broadcast_control(json.dumps(record))
         await self._restart_screencast_best_effort_locked()
         return True
-
-    def _is_session_member(self, target_id: str) -> bool:
-        """Whether ``target_id`` is in the last known session tab set."""
-        if not target_id:
-            return False
-        if self._list_tabs is None:
-            return True
-        return target_id in self._known_tab_ids
 
     async def _restart_screencast_best_effort_locked(self) -> None:
         """Start the stream on the shown channel if viewers are waiting.

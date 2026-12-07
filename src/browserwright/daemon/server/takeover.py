@@ -62,10 +62,9 @@ if _WS_LOGGER.level == logging.NOTSET or _WS_LOGGER.level < logging.INFO:
 
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "takeover_static"
 
-#: Watcher arming retries after a failed first attempt (front tab not yet
-#: resolvable, upstream reconnecting). Backoff 0.5 s → 4 s, about a minute
-#: in total; the first viewer arms watchers on its own after that.
-_ARMING_RETRY_ATTEMPTS = 18
+#: Watcher arming retries after a failed attempt (front tab not yet
+#: resolvable, upstream reconnecting): backoff 0.5 s → 4 s, for as long as the
+#: handoff is pending (at most its 60 min timeout).
 _ARMING_RETRY_FIRST_S = 0.5
 _ARMING_RETRY_MAX_S = 4.0
 _STATIC_ASSETS: dict[str, str] = {
@@ -317,15 +316,18 @@ class TakeoverServer:
         if self._live_views is None:
             return
         delay = _ARMING_RETRY_FIRST_S
-        for attempt in range(_ARMING_RETRY_ATTEMPTS):
-            if not h.is_pending:
-                break
+        attempt = 0
+        while h.is_pending:
+            attempt += 1
             try:
                 await self._live_views.start(h.id, h.session_id)
             except Exception as exc:  # noqa: BLE001 - never leak message payloads
-                logger.warning(
+                # Loud for the first attempts only; a long outage retries
+                # every few seconds and must not flood the log.
+                logger.log(
+                    logging.WARNING if attempt <= 3 else logging.DEBUG,
                     "takeover: watcher startup failed (%s), attempt %d",
-                    type(exc).__name__, attempt + 1,
+                    type(exc).__name__, attempt,
                 )
             else:
                 # `start()` returning is not enough: a concurrently failing

@@ -990,7 +990,8 @@ class SessionVerbsMixin:
         # awaited. Report the authority stamp as it is *now*, so the caller's
         # executor never locks itself on a handoff that is already over.
         stamp = registry.stamp_for_session(session_id)
-        ended_while_arming = stamp["id"] is None
+        # Ended (or ended and replaced by another handoff) while arming.
+        ended_while_arming = stamp["id"] != h.id
         await self._send_to_client(client.client_id, _result_response(req_id, {
             "id": h.id,
             "url": f"{base_url.rstrip('/')}/h/{h.id}",
@@ -1004,8 +1005,9 @@ class SessionVerbsMixin:
         }))
         if ended_while_arming:
             # An executor adopted from an older daemon ignores `guard_id` and
-            # locks itself on (id, gen). Advance the session's generation so
-            # its very next request carries a newer, unguarded stamp.
+            # locks itself on (h.id, gen). Advance the session's generation so
+            # its very next request carries a newer stamp naming the session's
+            # real state (unguarded, or the replacement handoff).
             registry.advance_gen(session_id)
 
     async def _handle_handoff_wait(

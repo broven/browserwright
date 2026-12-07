@@ -182,11 +182,13 @@ async def test_old_tab_takes_no_tap_while_the_new_tab_channel_is_still_opening()
         gate, entered = _gate_enable(workspace, "c")
         workspace.tabs.append({"targetId": "c", "url": "https://c.example/", "title": "C"})
         switch = asyncio.create_task(workspace.live.switch_to_session_tab("c"))
-        await asyncio.wait_for(entered.wait(), timeout=2)
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
-        await workspace.drain()
-        gate.set()
-        await switch
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            assert workspace.live.dispatch_tap(10, 10, "a") is False
+            await workspace.drain()
+        finally:
+            gate.set()
+            await switch
         assert _clicks(workspace.channels["a"]) == []
         assert workspace.live.target_id == "c"
     finally:
@@ -226,13 +228,13 @@ async def test_cancelled_switch_restores_the_healthy_previous_tab():
         with pytest.raises(asyncio.CancelledError):
             await switch
         old.resume_stop.set()
-        # The handoff continues: A is still shown and still drivable.
+        # The handoff continues: the next poll re-checks membership and puts
+        # the still-healthy A back, stream included.
+        await workspace.live.refresh_tabs()
         assert workspace.live.target_id == "a"
         assert workspace.live._channel is old
         assert workspace.live.dispatch_tap(10, 10, "a") is True
-        await workspace.drain()
-        await workspace.live.refresh_tabs()
-        assert workspace.live._streaming, "poll did not restart the restored stream"
+        assert workspace.live._streaming, "poll did not restart the stream"
     finally:
         await workspace.close()
 
@@ -286,6 +288,87 @@ async def test_ended_while_arming_never_locks_an_older_executor():
         nxt = harness.registry.stamp_for_session("session")
         assert handoff_guard.apply_stamp(nxt["id"], nxt["gen"]), "next request can't unlock it"
         assert handoff_guard._active_handoff_id is None
+    finally:
+        handoff_guard._active_handoff_id, handoff_guard._active_gen = None, 0
+        await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_tab_leaving_during_the_stop_is_not_regranted_input_after_an_abandoned_switch():
+    workspace = await Workspace().start()
+    try:
+        # No background poll: this test owns every membership re-query.
+        workspace.live._tab_poll_task.cancel()
+        shown = workspace.channels["a"]
+        background = workspace.channels["b"]
+        shown.resume_stop = asyncio.Event()
+        opening(background, "B prompt")  # membership query still says A, B
+        await asyncio.wait_for(shown.stop_entered.wait(), timeout=2)
+        # While A's stream is stopping, A leaves the session and B's dialog closes.
+        workspace.tabs = [tab for tab in workspace.tabs if tab["targetId"] == "b"]
+        background.emit("Page.javascriptDialogClosed", {"result": False})
+        shown.resume_stop.set()
+        await workspace.drain()
+        # Before any poll re-queries membership, A must not be re-granted input.
+        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        await workspace.live.refresh_tabs()
+        assert workspace.live.target_id == "b"
+        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        await workspace.drain()
+        assert _clicks(shown) == []
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_open_of_the_new_tab_still_ends_with_a_stream_on_the_healed_tab():
+    workspace = await Workspace().start()
+    try:
+        failing = {"left": 1}
+        open_real = workspace.open_channel
+
+        async def open_channel(session, tid):
+            if tid == "c" and failing["left"]:
+                failing["left"] -= 1
+                raise RuntimeError("target not attachable yet")
+            return await open_real(session, tid)
+
+        workspace.manager._open_channel = open_channel
+        workspace.live._open_channel = open_channel
+        workspace.tabs = [{"targetId": "c", "url": "https://c.example/", "title": "C"}]
+        with pytest.raises(RuntimeError):
+            await workspace.live.switch_to_session_tab("c")
+        for _ in range(3):
+            await workspace.live.refresh_tabs()
+        assert workspace.live.target_id == "c"
+        assert ("Page.startScreencast" in [m for m, _ in workspace.channels["c"].sent]), \
+            "healed tab never got a stream"
+        assert workspace.live._streaming
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_handoff_replaced_while_arming_advances_the_stamp_for_older_executors():
+    from browserwright.repl import handoff_guard
+
+    harness = Harness(blocked=True)
+    try:
+        task = asyncio.create_task(harness.start())
+        for _ in range(50):
+            if harness.channel is not None:
+                break
+            await asyncio.sleep(0.01)
+        h1 = next(iter(harness.registry._by_id))
+        harness.registry.cancel(h1)
+        h2, _created, _gen = harness.registry.start("session", "Test", "second", timeout_s=60)
+        result = await task
+        handoff_guard._active_handoff_id, handoff_guard._active_gen = None, 0
+        handoff_guard.apply_stamp(result["id"], result["gen"])  # older primitive
+        nxt = harness.registry.stamp_for_session("session")
+        assert nxt["id"] == h2.id
+        assert handoff_guard.apply_stamp(nxt["id"], nxt["gen"]), "next request kept the cancelled H1"
+        assert handoff_guard._active_handoff_id == h2.id
     finally:
         handoff_guard._active_handoff_id, handoff_guard._active_gen = None, 0
         await harness.close()
