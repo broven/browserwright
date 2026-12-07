@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ from ... import session_registry
 from .. import __version__
 from ..errors import Unavailable
 from .relay import RelayServer, GhostTarget, _CommandError
+from .upstream import PageChannel, PageEventCallback, _await_callback
 
 logger = logging.getLogger(__name__)
 
@@ -1679,3 +1681,115 @@ class ExtensionUpstream:
         out: dict[str, Any] = {"method": method, "params": params}
         out["sessionId"] = sid
         await self._on_frame(json.dumps(out))
+
+    async def open_page_channel(
+        self, session_id: str | None, target_id: str,
+    ) -> PageChannel:
+        """Open a daemon-side CDP channel to one extension tab target.
+
+        Maps ``target_id`` (``ext-tab-<tabId>``) to its Chrome ``tabId``;
+        commands go through ``relay.send_cdp(tab_id, ...)`` and events are
+        subscribed via ``relay.add_event_listener`` filtered to ``tab_id``.
+        """
+        tab_id = _tab_id_from_target_id(target_id)
+        if tab_id is None:
+            tab_id = self.resolve_tab_id(target_id)
+        if tab_id is None:
+            raise ValueError(f"unknown targetId {target_id!r}")
+        return _ExtensionPageChannel(self._relay, target_id, tab_id)
+
+
+class _ExtensionPageChannel:
+    """Extension-backed ``PageChannel`` filtering relay events by ``tabId``."""
+
+    def __init__(self, relay: Any, target_id: str, tab_id: int) -> None:
+        self._relay = relay
+        self._target_id = target_id
+        self._tab_id = tab_id
+        self._subscribers: list[PageEventCallback] = []
+        self._closed = False
+        self._listener_registered = False
+
+    @property
+    def target_id(self) -> str:
+        return self._target_id
+
+    @property
+    def tab_id(self) -> int:
+        return self._tab_id
+
+    async def send(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("page channel is closed")
+        coro = self._relay.send_cdp(
+            self._tab_id, method, params if params is not None else {},
+        )
+        res = await asyncio.wait_for(coro, timeout=timeout)
+        return res if isinstance(res, dict) else {}
+
+    async def _on_relay_msg(self, msg: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        if msg.get("tabId") != self._tab_id:
+            return
+        kind = msg.get("type")
+        if kind == "event":
+            method = msg.get("method")
+            if not isinstance(method, str):
+                return
+            event: dict[str, Any] = {
+                "method": method,
+                "params": msg.get("params") or {},
+            }
+        elif kind == "detached":
+            event = {
+                "method": "Target.detachedFromTarget",
+                "params": {"targetId": self._target_id},
+            }
+        else:
+            return
+        for cb in list(self._subscribers):
+            try:
+                res = cb(event)
+                if inspect.isawaitable(res):
+                    asyncio.create_task(_await_callback(res))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("extension page channel subscriber raised: %r", e)
+
+    def subscribe(self, callback: PageEventCallback) -> Callable[[], None]:
+        if not self._closed:
+            if not self._listener_registered:
+                self._relay.add_event_listener(self._on_relay_msg)
+                self._listener_registered = True
+            if callback not in self._subscribers:
+                self._subscribers.append(callback)
+
+        def _unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._subscribers.remove(callback)
+            if not self._subscribers and self._listener_registered:
+                self._relay.remove_event_listener(self._on_relay_msg)
+                self._listener_registered = False
+
+        return _unsubscribe
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._subscribers.clear()
+        if self._listener_registered:
+            with contextlib.suppress(Exception):
+                self._relay.remove_event_listener(self._on_relay_msg)
+            self._listener_registered = False
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(
+                self._relay.send_cdp(self._tab_id, "Page.stopScreencast", {}),
+                timeout=3.0,
+            )

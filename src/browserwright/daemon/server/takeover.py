@@ -47,6 +47,7 @@ from ..config import (
     needs_loopback_cobind,
 )
 from .handoff import Handoff, HandoffRegistry
+from .live_view import LiveViewManager, LiveViewViewer
 
 logger = logging.getLogger(__name__)
 
@@ -139,11 +140,26 @@ class TakeoverServer:
         self._sockets: dict[str, set[ServerConnection]] = {}
         self._ws_handlers: dict[str, WsMessageHandler] = {}
 
+        open_ch = getattr(daemon, "open_session_page_channel", None)
+        resolve_tab = getattr(daemon, "resolve_session_front_tab", None)
+        self._live_views: LiveViewManager | None = (
+            LiveViewManager(
+                open_channel=open_ch,
+                resolve_front_tab=resolve_tab,
+            )
+            if callable(open_ch) and callable(resolve_tab)
+            else None
+        )
+
         # Register built-in control actions; later slices (#159/#153/#155/#157)
         # plug into `register_ws_handler` and inherit the central pending gate.
         self.register_ws_handler("handback", self._on_ws_handback)
         self.register_ws_handler("decline", self._on_ws_decline)
         self._registry.on_state_change(self._on_handoff_state_change)
+
+    @property
+    def live_views(self) -> LiveViewManager | None:
+        return self._live_views
 
     def register_ws_handler(self, msg_type: str, handler: WsMessageHandler) -> None:
         """Extension point for takeover WebSocket JSON actions."""
@@ -279,6 +295,8 @@ class TakeoverServer:
         return self._port
 
     async def stop(self) -> None:
+        if self._live_views is not None:
+            await self._live_views.stop_all()
         for hid, conns in list(self._sockets.items()):
             for conn in list(conns):
                 with contextlib.suppress(Exception):
@@ -315,10 +333,17 @@ class TakeoverServer:
 
         if path == "/api/handoffs":
             base = self.public_base_url
+            active_ids = (
+                self._live_views.active_handoff_ids()
+                if self._live_views is not None
+                else []
+            )
             payload = {
                 "handoffs": [
                     h.to_dict(base_url=base) for h in self._registry.list_pending()
-                ]
+                ],
+                "active_screencasts": len(active_ids),
+                "active_screencast_ids": active_ids,
             }
             return self._respond_json(conn, http.HTTPStatus.OK, payload)
 
@@ -464,6 +489,13 @@ class TakeoverServer:
             f'<p class="reason">{reason}</p>\n'
             f'<div class="meta"><span>Session: {sname}</span>'
             f'<span id="time-left">{left} left</span></div>\n'
+            '<div id="live-stage" class="live-stage">\n'
+            '<img id="live-frame" class="live-frame" alt="Live browser view" hidden>\n'
+            '<div id="no-frames-hint" class="no-frames-hint" hidden>'
+            'No picture from the browser. If this is your own Chrome, unlock the Mac / bring Chrome to the front.'
+            '</div>\n'
+            '<div id="stage-loading" class="stage-loading">Connecting to browser&hellip;</div>\n'
+            '</div>\n'
             '<div id="action-buttons" class="actions">'
             '<button type="button" data-action="handback">Hand back</button>'
             '<button type="button" data-action="decline">Decline</button>'
@@ -566,12 +598,32 @@ class TakeoverServer:
 
         conns = self._sockets.setdefault(hid, set())
         conns.add(conn)
+        viewer: LiveViewViewer | None = None
+        live_task: asyncio.Task[LiveViewViewer] | None = None
+        if self._live_views is not None:
+            async def _attach_live_view() -> LiveViewViewer:
+                return await self._live_views.add_viewer(hid, h.session_id, conn)
+
+            live_task = asyncio.create_task(_attach_live_view())
+            # Allow the screencast attach task to run concurrently with
+            # incoming ws messages (e.g. an immediate handback/decline) while
+            # logging any startup failure cleanly without dropping control ws.
+            def _on_live_done(t: asyncio.Task[LiveViewViewer]) -> None:
+                if t.cancelled():
+                    return
+                exc = t.exception()
+                if exc is not None:
+                    logger.warning(
+                        "takeover ws(%s): live view failed to start: %r", hid, exc,
+                    )
+
+            live_task.add_done_callback(_on_live_done)
         try:
             async for raw in conn:
                 if isinstance(raw, bytes):
-                    # Binary frames are reserved for #159 screencast frames;
+                    # Binary frames are server->client live screencast frames;
                     # never log raw payload bytes.
-                    logger.info("takeover ws(%s): ignoring unexpected binary frame", hid)
+                    logger.debug("takeover ws(%s): ignoring unexpected client binary frame", hid)
                     await conn.send(json.dumps({
                         "type": "error",
                         "code": "unsupported_binary",
@@ -597,7 +649,7 @@ class TakeoverServer:
 
                 msg_type = msg["type"]
                 # Log message TYPE only, never message body (secrets/typed text).
-                logger.info("takeover ws(%s): recv type=%s", hid, msg_type)
+                logger.debug("takeover ws(%s): recv type=%s", hid, msg_type)
 
                 # Central pending gate: every client action is rejected unless
                 # this handoff is still pending. All future slices (taps, keys,
@@ -625,6 +677,14 @@ class TakeoverServer:
         except websockets.exceptions.ConnectionClosed:
             pass
         finally:
+            if live_task is not None:
+                if not live_task.done():
+                    live_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    viewer = await live_task
+            if viewer is not None and self._live_views is not None:
+                with contextlib.suppress(Exception):
+                    await self._live_views.remove_viewer(hid, viewer)
             conns.discard(conn)
             if not conns:
                 self._sockets.pop(hid, None)
@@ -640,7 +700,10 @@ class TakeoverServer:
         self._registry.decline(h.id)
 
     async def _on_handoff_state_change(self, h: Handoff) -> None:
-        """Broadcast final state and close all open sockets for ``h``."""
+        """Stop live screencast, broadcast final state, and close all sockets for ``h``."""
+        if self._live_views is not None:
+            with contextlib.suppress(Exception):
+                await self._live_views.stop(h.id)
         conns = list(self._sockets.get(h.id, ()))
         if not conns:
             return
