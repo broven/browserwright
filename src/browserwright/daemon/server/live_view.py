@@ -183,7 +183,13 @@ class HandoffLiveView:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         # Session tabs & background dialog watchers (non-shown session tabs).
         self._tabs: list[dict[str, str]] = []
+        # Session membership as of the latest fresh query: decides whether a
+        # tab's dialogs are accepted and whether it may be shown.
         self._known_tab_ids: set[str] = set()
+        # Tabs the tab poll has already considered for auto-follow. Separate
+        # from membership: a tab first seen outside the poll (e.g. by a heal)
+        # is a member at once but must still be followed by the next poll.
+        self._followed_ids: set[str] = set()
         self._previous_target_id: str = ""
         self._last_tabs_json: str | None = None
         # One cleanup owner and one stable subscription per target throughout
@@ -645,6 +651,7 @@ class HandoffLiveView:
                 for t in raw_tabs
             ]
             self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+            self._followed_ids = set(self._known_tab_ids)
             await self._sync_bg_channels_locked()
             self._broadcast_tabs_if_changed(force=True)
             if self._tab_poll_task is None or self._tab_poll_task.done():
@@ -770,7 +777,7 @@ class HandoffLiveView:
             (t for t in self._tabs if t["targetId"] == self._target_id), None
         )
         dead_opener = prev_entry.get("openerId", "") if prev_entry else ""
-        new_tabs = [t for t in raw_tabs if t["targetId"] not in self._known_tab_ids]
+        new_tabs = [t for t in raw_tabs if t["targetId"] not in self._followed_ids]
         self._tabs = [
             {
                 "targetId": t["targetId"],
@@ -781,6 +788,7 @@ class HandoffLiveView:
             for t in raw_tabs
         ]
         self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+        self._followed_ids = set(self._known_tab_ids)
 
         switched = False
         if new_tabs:
@@ -869,9 +877,11 @@ class HandoffLiveView:
             )
             return
         self._tabs = list(raw_tabs)
-        # Only forget tabs that left; a tab first seen here stays "new" so the
-        # next poll still auto-follows it (e.g. a popup opened meanwhile).
-        self._known_tab_ids &= {t["targetId"] for t in raw_tabs}
+        # Fresh membership (dialogs of a tab first seen here are accepted),
+        # but leave `_followed_ids` alone so the next poll still auto-follows
+        # a tab first seen here (e.g. a popup opened meanwhile).
+        self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+        self._followed_ids &= self._known_tab_ids
         candidates = sorted(raw_tabs, key=lambda t: t["targetId"] != self._target_id)
         for tab in candidates:
             if self._stopped or self._channel is not None:
@@ -1073,9 +1083,26 @@ class HandoffLiveView:
             # is published, so no caller can grant input from a tab set that
             # was queried before its own awaits (stop, open, Page.enable).
             if self._list_tabs is not None and not self._stopped:
-                members = await self._fetch_tabs_locked()
-                if not any(t["targetId"] == target_id for t in members):
-                    self._known_tab_ids.discard(target_id)
+                try:
+                    members = await self._fetch_tabs_locked()
+                except Exception as exc:  # noqa: BLE001 - unknown is not "ours"
+                    # Membership unknown: publish nothing, destroy nothing
+                    # (the watcher keeps any dialog it already recorded); the
+                    # poll retries the attach.
+                    logger.debug(
+                        "live_view(%s): commit membership check failed (%s)",
+                        self.handoff_id, type(exc).__name__,
+                    )
+                    return False
+                self._known_tab_ids = {t["targetId"] for t in members}
+                if target_id not in self._known_tab_ids:
+                    if not switching and self._channel is ch:
+                        # Re-selecting the shown tab and it has left: revoke.
+                        self._channel = None
+                        self._channel_gen += 1
+                        self._last_frame = None
+                        self._announce_stream_gap()
+                        self._tab_poll_wake.set()
                     return False
             if (still_wanted is not None and not still_wanted()) or self._stopped:
                 return False
@@ -1198,6 +1225,7 @@ class HandoffLiveView:
         await self._close_channel_locked()
         self._tabs.clear()
         self._known_tab_ids.clear()
+        self._followed_ids.clear()
         self._last_tabs_json = None
         worker = self._worker_task
         self._worker_task = None

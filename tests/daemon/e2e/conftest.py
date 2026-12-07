@@ -264,6 +264,11 @@ def e2e_daemon(e2e_artifacts_dir, tmp_path_factory):
     # this daemon clear of the developer's real one.
     env["XDG_RUNTIME_DIR"] = runtime_dir
     env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
+    # Never the user's ~/.config: it holds the real Bark endpoint
+    # (notifyuser/endpoint), so every test handoff would push to
+    # the user's phone. A notifier test sets BARK_ENDPOINT itself.
+    env["XDG_CONFIG_HOME"] = str(Path(runtime_dir) / "config")
+    env.pop("BARK_ENDPOINT", None)
     # ADR-0011: pin every client in this subtree to THIS daemon's endpoint.
     env["BW_DAEMON_URL"] = endpoint_url(TEST_EXT_FACADE_PORT)
     env["TMPDIR"] = runtime_dir
@@ -935,6 +940,11 @@ def e2e_cdp_daemon(e2e_chrome_cdp, e2e_artifacts_dir, daemon_extra_env):
     env = os.environ.copy()
     env["XDG_RUNTIME_DIR"] = runtime_dir
     env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
+    # Never the user's ~/.config: it holds the real Bark endpoint
+    # (notifyuser/endpoint), so every test handoff would push to
+    # the user's phone. A notifier test sets BARK_ENDPOINT itself.
+    env["XDG_CONFIG_HOME"] = str(Path(runtime_dir) / "config")
+    env.pop("BARK_ENDPOINT", None)
     env["TMPDIR"] = runtime_dir
     # ADR-0011: pin every client in this subtree to THIS daemon's endpoint.
     env["BW_DAEMON_URL"] = endpoint_url(TEST_CDP_FACADE_PORT)

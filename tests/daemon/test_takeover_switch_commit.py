@@ -569,3 +569,76 @@ async def test_ending_the_view_does_not_wait_for_a_slow_heal():
         assert live._stopped
     finally:
         await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_reselecting_a_shown_tab_that_left_revokes_its_input():
+    workspace = await Workspace().start()
+    try:
+        workspace.live._tab_poll_task.cancel()
+        a = workspace.channels["a"]
+        workspace.tabs = [t for t in workspace.tabs if t["targetId"] != "a"]
+        async with workspace.live._lock:
+            published = await workspace.live._attach_target_locked("a")
+        assert published is False
+        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        await workspace.drain()
+        assert _clicks(a) == []
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_dialog_of_a_tab_first_seen_by_a_heal_is_kept_and_shown_when_followed():
+    workspace = await Workspace().start()
+    try:
+        live = workspace.live
+        live._tab_poll_task.cancel()
+        live._channel = None
+        live._channel_gen += 1
+        workspace.tabs.append(
+            {"targetId": "p", "url": "https://a.example/popup", "title": "P", "openerId": "a"}
+        )
+        await live._heal_shown_channel_locked()
+        popup = workspace.channels["p"]
+        opening(popup, "popup prompt")
+        await workspace.drain()
+        await live.refresh_tabs()  # the poll follows the popup
+        assert live.target_id == "p"
+        shown = [m for m in workspace.viewer.messages
+                 if m.get("type") == "dialog" and m.get("targetId") == "p"]
+        assert shown, "dialog of a heal-discovered tab was dropped"
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_membership_check_on_first_attach_keeps_the_watcher_and_its_dialog():
+    workspace = Workspace()
+    calls = {"n": 0}
+    list_real = workspace.list_tabs
+
+    async def list_tabs(session):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # The first attach's commit check times out right after Page.enable,
+            # by which time the tab has already raised a prompt.
+            opening(workspace.channels["a"], "raised during start")
+            raise asyncio.TimeoutError()
+        return await list_real(session)
+
+    workspace.manager._list_tabs = list_tabs
+    await workspace.start()
+    try:
+        live = workspace.live
+        live._list_tabs = list_tabs
+        a = workspace.channels["a"]
+        assert not a.closed, "query failure destroyed the watcher"
+        await live.refresh_tabs()
+        assert live._channel is a
+        for _ in range(5):  # let the viewer's sender loop flush
+            await asyncio.sleep(0)
+        assert any(m.get("type") == "dialog" and m.get("targetId") == "a"
+                   for m in workspace.viewer.messages)
+    finally:
+        await workspace.close()
