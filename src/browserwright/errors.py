@@ -299,7 +299,10 @@ class UnsupportedContentType(BrowserwrightError):
 
 class AuthWall(BrowserwrightError):
     exit_code = 4
-    default_fix = "stop and ask the user to log in; do not type credentials from a screenshot"
+    default_fix = (
+        "call handoff('Sign in to this site') and tell the user; "
+        "never type credentials yourself"
+    )
 
     def __init__(self, url: str = "", signals=None, fix: str = ""):
         self.url, self.signals = url, list(signals or [])
@@ -308,11 +311,36 @@ class AuthWall(BrowserwrightError):
 
 class Captcha(BrowserwrightError):
     exit_code = 5
-    default_fix = "stop and ask the user to solve the captcha; do not attempt to bypass it"
+    default_fix = (
+        "call handoff('Solve the captcha') and tell the user; "
+        "do not attempt to bypass it"
+    )
 
     def __init__(self, kind: str = "unknown", url: str = "", fix: str = ""):
         self.kind, self.url = kind, url
         super().__init__(f"captcha ({kind}) at {url}", fix=fix)
+
+
+class HandoffActive(BrowserwrightError):
+    """A user handoff is pending for this session; mutating calls are blocked (ADR-0018)."""
+
+    exit_code = 9
+
+    def __init__(self, handoff_id: str = "", action: str = "", fix: str = ""):
+        self.handoff_id = handoff_id
+        self.action = action
+        hid = handoff_id or "<id>"
+        what = f" ({action})" if action else ""
+        default_fix = (
+            f"the user has this session's browser; run "
+            f"`browserwright handoff wait {hid}` until it exits 0, then retry; "
+            "reads (snapshot(), read_markdown(), page.title(), page.url, "
+            "screenshots) still work"
+        )
+        super().__init__(
+            f"handoff active{what}: session is handed off to the user ({hid})",
+            fix=fix or default_fix,
+        )
 
 
 class NetworkError(BrowserwrightError):
@@ -407,7 +435,8 @@ def serialize(exc: BaseException) -> dict:
     out = {"type": type(exc).__name__, "msg": str(exc)}
     for k in ("url", "selector", "target_id", "timeout", "scope", "reason", "signals", "kind",
               "status", "detail", "site", "task", "failed_check",
-              "method", "cdp_message", "what", "proposal", "fix", "retryable"):
+              "method", "cdp_message", "what", "proposal", "fix", "retryable",
+              "handoff_id", "action"):
         v = getattr(exc, k, None)
         if v is not None and not isinstance(v, (type(None),)):
             try:

@@ -288,8 +288,10 @@ def test_daemon_restart_cold_starts_fresh_executor_cdp(
         env = os.environ.copy()
         env["XDG_RUNTIME_DIR"] = runtime_dir
         env["TMPDIR"] = runtime_dir
+        env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
         env["BD_CDP_PORT"] = str(TEST_CDP_PORT)
         env["BD_FACADE_PORT"] = str(TEST_AUTOFACADE_PORT)
+        env["BD_TAKEOVER_PORT"] = "0"
         # ADR-0011: the `stop` below and the client calls after the respawn must
         # target THIS daemon, not whatever :19990 happens to be.
         env["BW_DAEMON_URL"] = f"http://127.0.0.1:{TEST_AUTOFACADE_PORT}"

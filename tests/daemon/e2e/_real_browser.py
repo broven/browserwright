@@ -254,6 +254,7 @@ def spawn_daemon(
 
     run_env = env or scrubbed_env()
     run_env["XDG_RUNTIME_DIR"] = runtime_dir
+    run_env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
     run_env["TMPDIR"] = runtime_dir
     run_env["BD_EXTENSION_PORT"] = str(ext_port)
     run_env["BW_DAEMON_URL"] = f"http://127.0.0.1:{endpoint_port}"
@@ -267,6 +268,7 @@ def spawn_daemon(
             "--backend", "extension",
             "--extension-port", str(ext_port),
             "--facade-port", str(endpoint_port),
+            "--takeover-port", "0",
             "-v",
         ],
         stdout=log_fh,

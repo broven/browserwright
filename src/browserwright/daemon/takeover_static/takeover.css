@@ -1,0 +1,166 @@
+:root {
+  --bg: #0f1117;
+  --surface: #181c25;
+  --border: #2a3140;
+  --text: #eef1f7;
+  --muted: #98a2b3;
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --danger: #ef4444;
+  --danger-hover: #dc2626;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 16px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.container {
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+h1 {
+  font-size: 1.25rem;
+  margin: 0;
+}
+
+.badge {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.badge.pending {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.badge.ended {
+  color: var(--muted);
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  margin-bottom: 14px;
+}
+
+.domain-banner {
+  font-size: 1.1rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  word-break: break-all;
+  color: #93c5fd;
+  margin: 0 0 8px 0;
+}
+
+.reason {
+  font-size: 1.05rem;
+  margin: 0 0 12px 0;
+}
+
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+button {
+  appearance: none;
+  border: none;
+  border-radius: 10px;
+  padding: 14px 16px;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  color: #ffffff;
+}
+
+button[data-action="handback"] {
+  background: var(--accent);
+}
+
+button[data-action="handback"]:hover {
+  background: var(--accent-hover);
+}
+
+button[data-action="decline"] {
+  background: var(--danger);
+}
+
+button[data-action="decline"]:hover {
+  background: var(--danger-hover);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.handoff-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.handoff-item a {
+  display: block;
+  text-decoration: none;
+  color: inherit;
+}
+
+.handoff-item .card:hover {
+  border-color: var(--accent);
+}
+
+.empty {
+  color: var(--muted);
+  text-align: center;
+  padding: 32px 16px;
+}
+
+.status-note {
+  margin-top: 12px;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+a.back-link {
+  color: #93c5fd;
+  text-decoration: none;
+  font-size: 0.9rem;
+}

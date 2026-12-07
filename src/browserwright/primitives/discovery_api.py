@@ -69,6 +69,9 @@ def run_task(site: str, name: Optional[str] = None, **kwargs) -> Any:
     this through the REPL namespace get the same isolation semantics as
     the CLI ``task`` subcommand.
     """
+    from ..repl.handoff_guard import check_guard
+
+    check_guard("run_task")
     if name is None and "/" in site:
         site, name = site.split("/", 1)
     if name is None:

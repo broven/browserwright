@@ -144,6 +144,21 @@ def _build_parser() -> argparse.ArgumentParser:
               "(default: 127.0.0.1 / loopback). Set a Tailscale/LAN IP or "
               "0.0.0.0 to reach it from another machine. Equivalent to "
               "BD_FACADE_HOST env or `facade_host` in config.toml."))
+    p_serve.add_argument(
+        "--takeover-port", type=int, default=None, metavar="N",
+        help=("bind the separate user-takeover listener on this port "
+              "(default: 19991; 0 = ephemeral). Equivalent to "
+              "BD_TAKEOVER_PORT env or `takeover_port` in config.toml."))
+    p_serve.add_argument(
+        "--takeover-host", type=str, default=None, metavar="HOST",
+        help=("bind the user-takeover listener on this host "
+              "(default: 127.0.0.1 / loopback). Equivalent to "
+              "BD_TAKEOVER_HOST env or `takeover_host` in config.toml."))
+    p_serve.add_argument(
+        "--takeover-public-url", type=str, default=None, metavar="URL",
+        help=("public base URL for handoff links (e.g. https://bw.tail.ts.net). "
+              "Defaults to http://<takeover-host>:<bound-port>. Equivalent to "
+              "BD_TAKEOVER_PUBLIC_URL env or `takeover_public_url` in config.toml."))
 
     # stop (v0.2)
     p_stop = sub.add_parser("stop", help="stop the running daemon")
@@ -369,6 +384,18 @@ def _build_parser() -> argparse.ArgumentParser:
               "and no flag, the installed service's value (LaunchAgent plist / "
               "systemd unit) is kept; pass "
               "--facade-host '' to go back to loopback only."))
+    p_inst.add_argument("--takeover-port", type=int, default=None, metavar="N",
+                        help="override the takeover listener port (default 19991)")
+    p_inst.add_argument(
+        "--takeover-host", type=str, default=None, metavar="HOST",
+        help=("bind the takeover listener on this host (default 127.0.0.1). "
+              "With --force and no flag, the installed plist's value is kept; "
+              "pass --takeover-host '' to reset to loopback only."))
+    p_inst.add_argument(
+        "--takeover-public-url", type=str, default=None, metavar="URL",
+        help=("public base URL for takeover links. With --force and no flag, "
+              "the installed plist's value is kept; pass --takeover-public-url '' "
+              "to clear it."))
     p_inst.add_argument("--force", action="store_true",
                         help="replace an existing service unit (LaunchAgent "
                              "plist / systemd unit) with the same name")
@@ -437,6 +464,9 @@ def _cfg_from_args(args) -> Config:
         cli_extension_port=getattr(args, "extension_port", None),
         cli_facade_port=getattr(args, "facade_port", None),
         cli_facade_host=getattr(args, "facade_host", None),
+        cli_takeover_port=getattr(args, "takeover_port", None),
+        cli_takeover_host=getattr(args, "takeover_host", None),
+        cli_takeover_public_url=getattr(args, "takeover_public_url", None),
     )
 
 
@@ -1269,6 +1299,9 @@ def _cmd_install(args, cfg: Config) -> int:
             extension_port=args.extension_port,
             facade_host=getattr(args, "facade_host", None),
             facade_port=getattr(args, "facade_port", None),
+            takeover_port=getattr(args, "takeover_port", None),
+            takeover_host=getattr(args, "takeover_host", None),
+            takeover_public_url=getattr(args, "takeover_public_url", None),
             force=args.force,
         )
 

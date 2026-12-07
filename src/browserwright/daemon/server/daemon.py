@@ -71,8 +71,14 @@ class Daemon:
         # reap via the idle-watchdog, endSession kill in the endSession handler,
         # kill-all on graceful shutdown, orphan-sweep on startup.
         from .executor_registry import ExecutorRegistry
+        from .handoff import HandoffRegistry
         from .session_state import RecoveryStateMachine, ledger_persist
         self.executors = ExecutorRegistry()
+        # ADR-0018: in-memory handoff registry owned by the daemon.
+        self.handoffs = HandoffRegistry(read_front_tab=self.read_session_front_tab)
+        self.takeover_base_url: str | None = None
+        self.takeover_bind_error: str | None = None
+        self.takeover_configured_port: int = cfg.resolved_takeover_port()
         # ADR-0013 rule 1: one recovery state per session, persisted into the
         # ledger row. The registry, the relay and the recovery sweep report
         # into it; `status`, `doctor` and `recover` read it.
@@ -310,6 +316,7 @@ class Daemon:
         second initiate.
         """
         lock = self._termination_locks.setdefault(session_id, asyncio.Lock())
+        self.handoffs.cancel_for_session(session_id)
         revocations: list[asyncio.Task[None]] = []
         try:
             async with lock:
@@ -407,6 +414,43 @@ class Daemon:
         workspace goes through `end_workspace`, which closes first."""
         return self.contexts.pop(session_id, None)
 
+    async def read_session_front_tab(self, session_id: str) -> dict[str, str]:
+        """Read ``session_id``'s front tab URL + title via the backend-agnostic
+        ``Upstream`` protocol (``list_tabs`` / ``current_page``; ADR-0003).
+
+        Prefers the live tab list (which queries Chrome / the extension for
+        fresh URLs and titles) matched against the ledger's cached
+        ``runtime.current_target_id``, falling back to the first tab or
+        ``current_page``.
+        """
+        ctx = self.context_for_required(session_id)
+        if not ctx.upstream.is_open:
+            await ctx.holder.ensure_open()
+        tabs = await ctx.upstream.list_tabs(session_id)
+        rec = session_registry.get(session_id)
+        current_tid = (
+            (rec.get("runtime") or {}).get("current_target_id")
+            if isinstance(rec, dict) else None
+        )
+        chosen: dict | None = None
+        if current_tid:
+            for t in tabs:
+                if t.get("targetId") == current_tid:
+                    chosen = t
+                    break
+        if chosen is None and tabs:
+            chosen = tabs[0]
+        if chosen is None:
+            page = await ctx.upstream.current_page(session_id)
+            if isinstance(page, dict):
+                chosen = page
+        if isinstance(chosen, dict):
+            return {
+                "url": str(chosen.get("url") or ""),
+                "title": str(chosen.get("title") or ""),
+            }
+        return {"url": "", "title": ""}
+
     async def end_workspace(self, session_id: str, *,
                             deadline: float | None = None) -> dict:
         """Tear down one session's workspace through its context.
@@ -416,6 +460,7 @@ class Daemon:
         closes its own connection, and on success that context is dropped so
         the registry never keeps a dead session's entry.
         """
+        self.handoffs.cancel_for_session(session_id)
         ctx = self.context_for_required(session_id)
         result = await ctx.end_session(session_id, deadline=deadline)
         if (ctx is not self.shared_context and isinstance(result, dict)

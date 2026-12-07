@@ -129,6 +129,9 @@ def _split_quoted(raw: str) -> list[str]:
 def build_unit(*, extension_port: int | None,
                facade_host: str | None = None,
                facade_port: int | None = None,
+               takeover_port: int | None = None,
+               takeover_host: str | None = None,
+               takeover_public_url: str | None = None,
                extra_env: dict[str, str] | None = None) -> str:
     """Emit the unit content. Pure: no filesystem side effects.
 
@@ -145,6 +148,12 @@ def build_unit(*, extension_port: int | None,
         args += ["--facade-port", str(facade_port)]
     if facade_host is not None:
         args += ["--facade-host", str(facade_host)]
+    if takeover_port is not None:
+        args += ["--takeover-port", str(takeover_port)]
+    if takeover_host is not None:
+        args += ["--takeover-host", str(takeover_host)]
+    if takeover_public_url is not None:
+        args += ["--takeover-public-url", str(takeover_public_url)]
 
     lines = [
         "[Unit]",
@@ -227,12 +236,12 @@ def unit_program(path: Path) -> str | None:
 
 
 def unit_serve_args(path: Path) -> dict:
-    """The ``--extension-port`` / ``--facade-host`` / ``--facade-port`` values
+    """The ``--extension-port`` / ``--facade-*`` / ``--takeover-*`` values
     an installed unit passes to ``serve`` (ADR-0012 rule 3).
 
     ``install --force`` with no flags must carry these forward, or the tailnet
-    bind that remote use depends on silently disappears. An unreadable unit
-    yields ``{}``.
+    bind / takeover config that remote use depends on silently disappears. An
+    unreadable unit yields ``{}``.
     """
     args = _execstart_args(path)
     if not args:
@@ -240,12 +249,16 @@ def unit_serve_args(path: Path) -> dict:
     out: dict = {}
     names = {"--extension-port": "extension_port",
              "--facade-port": "facade_port",
-             "--facade-host": "facade_host"}
+             "--facade-host": "facade_host",
+             "--takeover-port": "takeover_port",
+             "--takeover-host": "takeover_host",
+             "--takeover-public-url": "takeover_public_url"}
+    int_keys = frozenset({"extension_port", "facade_port", "takeover_port"})
     for i, arg in enumerate(args):
         key = names.get(arg)
         if key and i + 1 < len(args):
             raw = args[i + 1]
-            out[key] = int(raw) if key != "facade_host" and raw.isdigit() else raw
+            out[key] = int(raw) if key in int_keys and raw.isdigit() else raw
     return out
 
 
@@ -257,6 +270,9 @@ def expected_version(path: Path, fallback: str) -> str:
 def install(*, extension_port: int | None,
             facade_host: str | None = None,
             facade_port: int | None = None,
+            takeover_port: int | None = None,
+            takeover_host: str | None = None,
+            takeover_public_url: str | None = None,
             force: bool = False,
             extra_env: dict[str, str] | None = None) -> dict:
     """Write the unit and ``systemctl --user enable --now`` it."""
@@ -266,11 +282,19 @@ def install(*, extension_port: int | None,
         raise SystemdUnitError(
             f"{path} already exists. Use --force to replace.", 1)
     carried: dict = {}
-    # `--facade-host ""` is the explicit way back to loopback-only, exactly as
-    # in the plist path.
+    # `--facade-host ""` (and `--takeover-host ""` / `--takeover-public-url ""`)
+    # are the explicit way back to defaults, exactly as in the plist path.
     reset_host = facade_host is not None and str(facade_host).strip() == ""
     if reset_host:
         facade_host = None
+    reset_takeover_host = takeover_host is not None and str(takeover_host).strip() == ""
+    if reset_takeover_host:
+        takeover_host = None
+    reset_takeover_pub = (
+        takeover_public_url is not None and str(takeover_public_url).strip() == ""
+    )
+    if reset_takeover_pub:
+        takeover_public_url = None
     if path.exists():
         previous = unit_serve_args(path)
         if extension_port is None and "extension_port" in previous:
@@ -282,12 +306,24 @@ def install(*, extension_port: int | None,
         if facade_port is None and "facade_port" in previous:
             facade_port = previous["facade_port"]
             carried["facade_port"] = facade_port
+        if takeover_port is None and "takeover_port" in previous:
+            takeover_port = previous["takeover_port"]
+            carried["takeover_port"] = takeover_port
+        if takeover_host is None and not reset_takeover_host and "takeover_host" in previous:
+            takeover_host = previous["takeover_host"]
+            carried["takeover_host"] = takeover_host
+        if takeover_public_url is None and not reset_takeover_pub and "takeover_public_url" in previous:
+            takeover_public_url = previous["takeover_public_url"]
+            carried["takeover_public_url"] = takeover_public_url
 
     path.parent.mkdir(parents=True, exist_ok=True)
     os.makedirs(os.path.expanduser(LOG_DIR), exist_ok=True)
     content = build_unit(extension_port=extension_port,
                          facade_host=facade_host,
                          facade_port=facade_port,
+                         takeover_port=takeover_port,
+                         takeover_host=takeover_host,
+                         takeover_public_url=takeover_public_url,
                          extra_env=extra_env)
     # --force over an existing unit: stop it first so the new ExecStart is what
     # runs (enable alone leaves an already-active unit on its old argv).
@@ -309,6 +345,9 @@ def install(*, extension_port: int | None,
         "extension_port": extension_port,
         "facade_host": facade_host,
         "facade_port": facade_port,
+        "takeover_port": takeover_port,
+        "takeover_host": takeover_host,
+        "takeover_public_url": takeover_public_url,
     }
     if carried:
         payload["carried_from_previous_unit"] = carried

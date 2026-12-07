@@ -116,7 +116,8 @@ async def serve_exec_relay(conn: ServerConnection, *, daemon,
     # ADR-0014: bind each call's deadline to the session while it runs, so
     # the CDP commands its code sends wait on what is left of it.
     calls = RelayedCalls(session_id)
-    c2e = asyncio.create_task(_ws_to_executor(conn, writer, calls=calls))
+    c2e = asyncio.create_task(_ws_to_executor(
+        conn, writer, daemon=daemon, session_id=session_id, calls=calls))
     e2c = asyncio.create_task(_executor_to_ws(
         reader, conn, daemon=daemon, session_id=session_id, calls=calls))
     try:
@@ -134,7 +135,26 @@ async def serve_exec_relay(conn: ServerConnection, *, daemon,
             await conn.close()
 
 
-async def _ws_to_executor(conn: ServerConnection, writer,
+def stamp_handoff_frame(daemon, session_id: str | None, payload: bytes) -> bytes:
+    """Stamp the daemon's authoritative handoff state onto an ``ExecuteRequest``.
+
+    The frame may carry ``env`` secrets, so it is NEVER logged here.
+    """
+    registry = getattr(daemon, "handoffs", None) if daemon is not None else None
+    if registry is None or not session_id:
+        return payload
+    try:
+        frame = json.loads(payload)
+    except ValueError:
+        return payload
+    if not isinstance(frame, dict):
+        return payload
+    frame["handoff"] = registry.stamp_for_session(session_id)
+    return json.dumps(frame).encode("utf-8")
+
+
+async def _ws_to_executor(conn: ServerConnection, writer, *, daemon=None,
+                          session_id: str | None = None,
                           calls: RelayedCalls | None = None) -> None:
     """One ws message → one length-prefixed executor frame."""
     try:
@@ -145,6 +165,10 @@ async def _ws_to_executor(conn: ServerConnection, writer,
                     f"exec frame too large: {len(payload)} > {_MAX_FRAME}")
             if calls is not None:
                 calls.request(payload)
+            payload = stamp_handoff_frame(daemon, session_id, payload)
+            if len(payload) > _MAX_FRAME:
+                raise ExecRelayError(
+                    f"exec frame too large: {len(payload)} > {_MAX_FRAME}")
             writer.write(_LEN.pack(len(payload)) + payload)
             await writer.drain()
     except websockets.exceptions.ConnectionClosed:

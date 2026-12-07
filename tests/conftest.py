@@ -111,8 +111,8 @@ _GLOBAL_STATE = _global_state_paths()
 #: otherwise (collection, e2e tests, other plugins).
 _guard = {"armed": False, "busy": False, "hits": []}
 
-#: Extension relay and the one TCP endpoint of the global daemon (AGENTS.md).
-_PRODUCTION_PORTS = frozenset({19989, 19990})
+#: Extension relay, single TCP endpoint, and takeover listener of the global daemon (AGENTS.md / ADR-0018).
+_PRODUCTION_PORTS = frozenset({19989, 19990, 19991})
 _WRITE_FLAGS =os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 _MUTATING_EVENTS = frozenset({
     "os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.symlink", "os.link",

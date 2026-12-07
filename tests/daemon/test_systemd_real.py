@@ -90,6 +90,7 @@ def isolated(monkeypatch, tmp_path):
         "XDG_RUNTIME_DIR": str(tmp_path / "runtime"),
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
         "TMPDIR": str(tmp_path / "tmp"),
+        "BD_TAKEOVER_PORT": "0",
     }
     for key, value in extra_env.items():
         monkeypatch.setenv(key, value)

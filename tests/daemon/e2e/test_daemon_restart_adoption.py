@@ -169,6 +169,8 @@ def test_sigterm_replacement_adopts_both_executors_with_state(
                     str(TEST_EXT_PORT),
                     "--facade-port",
                     str(TEST_EXT_FACADE_PORT),
+                    "--takeover-port",
+                    "0",
                     "-v",
                 ],
                 stdout=output,

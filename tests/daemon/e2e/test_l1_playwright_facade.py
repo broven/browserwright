@@ -43,6 +43,7 @@ def e2e_cdp_facade_daemon(e2e_chrome_cdp, e2e_artifacts_dir):
     runtime_dir = _isolated_runtime_dir()
     env = os.environ.copy()
     env["XDG_RUNTIME_DIR"] = runtime_dir
+    env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
     env["TMPDIR"] = runtime_dir
     env["BD_CDP_PORT"] = str(TEST_CDP_PORT)
     # ADR-0011: clients in this subtree talk to THIS daemon's endpoint.
@@ -57,6 +58,7 @@ def e2e_cdp_facade_daemon(e2e_chrome_cdp, e2e_artifacts_dir):
             sys.executable, "-m", "browserwright.daemon.cli", "serve",
             "--backend", "cdp",
             "--facade-port", str(TEST_FACADE_PORT),
+            "--takeover-port", "0",
             "-v",
         ],
         stdout=log_fh,

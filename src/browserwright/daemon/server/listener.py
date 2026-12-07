@@ -38,6 +38,7 @@ from ..observability import (
 from .state import UpstreamPhase
 from .daemon import Daemon, UnknownSessionError
 from .facade import PlaywrightFacade
+from .takeover import TakeoverServer
 from .upstream import OWNED_PROFILE_PREFIX
 from .upstream_context import build_context
 
@@ -450,6 +451,30 @@ async def run_serve(cfg: Config) -> int:
     else:
         logger.info("endpoint started at %s (control/cdp/exec)", endpoint_url)
 
+    # ADR-0018: start the separate takeover listener (never on the endpoint
+    # port). A bind failure here is non-fatal: keep serving the endpoint and
+    # relay, and let `handoff.start` report the port + fix clearly. Never
+    # silently fall back to a different port.
+    takeover: TakeoverServer | None = None
+    takeover_port = cfg.resolved_takeover_port()
+    try:
+        takeover = TakeoverServer(cfg=cfg, daemon=daemon)
+        await takeover.start()
+        daemon.takeover_base_url = takeover.public_base_url
+        daemon.takeover_bind_error = None
+        logger.info("takeover listener started at %s", takeover.public_base_url)
+    except Exception as e:  # noqa: BLE001 - non-fatal; keep serving everything else
+        takeover = None
+        daemon.takeover_base_url = None
+        daemon.takeover_bind_error = (
+            f"takeover listener failed to bind {cfg.takeover_host}:{takeover_port}: {e}"
+        )
+        logger.error(
+            "%s — continuing without takeover listener; pass --takeover-port "
+            "(or set BD_TAKEOVER_PORT / takeover_port in config.toml) to pick "
+            "a free port", daemon.takeover_bind_error
+        )
+
     # Start the shared context's daemon-lifetime resources eagerly — for the
     # extension backend that binds the relay, so `browserwright-daemon doctor`
     # can probe `__status__` even before any Skill client connects. The relay
@@ -472,6 +497,9 @@ async def run_serve(cfg: Config) -> int:
             )
         _ipc.stderr_line(
             f"browserwright-daemon failed to bind extension relay: {e}{hint}")
+        with contextlib.suppress(Exception):
+            if takeover is not None:
+                await takeover.stop()
         with contextlib.suppress(Exception):
             await endpoint.stop()
         _ipc.cleanup_endpoint()
@@ -499,6 +527,11 @@ async def run_serve(cfg: Config) -> int:
         for ctx in daemon.all_contexts():
             with contextlib.suppress(Exception):
                 await ctx.stop()
+        with contextlib.suppress(Exception):
+            await daemon.handoffs.aclose()
+        if takeover is not None:
+            with contextlib.suppress(Exception):
+                await takeover.stop()
         # The endpoint goes last: it is the only client-facing transport, so
         # closing it earlier would drop in-flight teardown replies.
         with contextlib.suppress(Exception):
@@ -841,6 +874,8 @@ async def _idle_watchdog(
                     await daemon.executors.reap_idle(idle_after)
             except Exception as e:  # noqa: BLE001 - never let reap break the loop
                 logger.warning("executor reap failed: %r", e)
+            with contextlib.suppress(Exception):
+                daemon.handoffs.prune(now)
             # --- upstream idle-close (gated) ---
             if session_idle_prune and (
                     now - last_session_prune_at >= _SESSION_PRUNE_INTERVAL_S):

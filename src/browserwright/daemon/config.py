@@ -42,6 +42,13 @@ DEFAULT_FACADE_PORT = 19990
 # interface (e.g. `0.0.0.0` or a specific tailnet IP) for remote CDP clients.
 DEFAULT_FACADE_HOST = "127.0.0.1"
 
+# Default port and bind host for the separate user-takeover listener (ADR-0018).
+# Distinct from the extension relay (19989), the endpoint (19990), and
+# playwriter (19988). Stays loopback by default; exposing the takeover page
+# must never expose the CDP/control/exec endpoint.
+DEFAULT_TAKEOVER_PORT = 19991
+DEFAULT_TAKEOVER_HOST = "127.0.0.1"
+
 #: The loopback address every local client falls back to (`DEFAULT_DAEMON_URL`
 #: in `daemon_url.py` is built from it).
 LOOPBACK_HOST = "127.0.0.1"
@@ -283,6 +290,13 @@ class Config:
     # Precedence mirrors facade_port: CLI `--facade-host` > `BD_FACADE_HOST` env
     # > toml `facade_host` > DEFAULT_FACADE_HOST.
     facade_host: str = DEFAULT_FACADE_HOST
+    # Separate HTTP+WS takeover listener for user handoffs (ADR-0018).
+    # Precedence mirrors facade_port/facade_host:
+    #   CLI `--takeover-*` > `BD_TAKEOVER_*` env > toml `takeover_*` > default.
+    # Port 0 means ephemeral (the OS-bound port goes into generated links).
+    takeover_port: int | None = None
+    takeover_host: str = DEFAULT_TAKEOVER_HOST
+    takeover_public_url: str | None = None
     # ADR-0011: the URL downstreams use to REACH a daemon (the read side of the
     # same endpoint `facade_host`/`facade_port` binds). Resolved by
     # `browserwright.daemon_url`; carried here so daemon-side code can read the
@@ -307,6 +321,12 @@ class Config:
         if self.facade_port is None:
             return DEFAULT_FACADE_PORT
         return self.facade_port
+
+    def resolved_takeover_port(self) -> int:
+        """The TCP port the takeover listener binds (0 = ephemeral)."""
+        if self.takeover_port is None:
+            return DEFAULT_TAKEOVER_PORT
+        return self.takeover_port
 
 
 #: Filename of the default config, inside the browserwright home.
@@ -359,6 +379,9 @@ def load(
     cli_extension_port: int | None = None,
     cli_facade_port: int | None = None,
     cli_facade_host: str | None = None,
+    cli_takeover_port: int | None = None,
+    cli_takeover_host: str | None = None,
+    cli_takeover_public_url: str | None = None,
     env: dict[str, str] | None = None,
 ) -> Config:
     """Build a Config from CLI flags + env + optional toml file.
@@ -421,6 +444,14 @@ def load(
     # Playwright facade bind host. toml key `facade_host`.
     if "facade_host" in toml and isinstance(toml["facade_host"], str):
         cfg.facade_host = toml["facade_host"]
+    # Takeover listener config (ADR-0018).
+    if "takeover_port" in toml and isinstance(toml["takeover_port"], int) and not isinstance(toml["takeover_port"], bool):
+        cfg.takeover_port = toml["takeover_port"]
+    if "takeover_host" in toml and isinstance(toml["takeover_host"], str):
+        cfg.takeover_host = toml["takeover_host"]
+    if "takeover_public_url" in toml and isinstance(toml["takeover_public_url"], str):
+        pub = toml["takeover_public_url"].strip().rstrip("/")
+        cfg.takeover_public_url = pub or None
 
     # env level — BD_* wins over BU_*
     if "BD_TIMEOUT" in e:
@@ -526,6 +557,18 @@ def load(
     # BD_FACADE_HOST=<tailnet-ip>/0.0.0.0 to reach the facade off-box.
     if "BD_FACADE_HOST" in e:
         cfg.facade_host = e["BD_FACADE_HOST"]
+    if "BD_TAKEOVER_PORT" in e:
+        try:
+            cfg.takeover_port = int(e["BD_TAKEOVER_PORT"])
+        except ValueError:
+            from .errors import UserError
+            raise UserError(
+                f"BD_TAKEOVER_PORT must be an integer, got {e['BD_TAKEOVER_PORT']!r}")
+    if "BD_TAKEOVER_HOST" in e:
+        cfg.takeover_host = e["BD_TAKEOVER_HOST"]
+    if "BD_TAKEOVER_PUBLIC_URL" in e:
+        pub = e["BD_TAKEOVER_PUBLIC_URL"].strip().rstrip("/")
+        cfg.takeover_public_url = pub or None
 
     # CLI level — last word
     if cli_backend is not None:
@@ -545,6 +588,13 @@ def load(
     if cli_facade_host is not None:
         # CLI `--facade-host` tops env / toml.
         cfg.facade_host = cli_facade_host
+    if cli_takeover_port is not None:
+        cfg.takeover_port = cli_takeover_port
+    if cli_takeover_host is not None:
+        cfg.takeover_host = cli_takeover_host
+    if cli_takeover_public_url is not None:
+        pub = cli_takeover_public_url.strip().rstrip("/")
+        cfg.takeover_public_url = pub or None
 
     # ADR-0011 endpoint URL. Precedence (CLI `--daemon-url` > `BW_DAEMON_URL` >
     # toml `daemon_url` > the running daemon's state file > default) lives in

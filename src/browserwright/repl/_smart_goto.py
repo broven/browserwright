@@ -46,6 +46,9 @@ def patch_context_pages(context: Any) -> None:
     orig_new_page = context.new_page
 
     def new_page(*args: Any, **kwargs: Any) -> Any:
+        from .handoff_guard import check_guard
+
+        check_guard("BrowserContext.new_page")
         page = orig_new_page(*args, **kwargs)
         patch_page_goto(page)
         return page
@@ -72,6 +75,9 @@ def patch_page_goto(page: Any) -> Any:
 
     def smart_goto(self: Any, url: str, *, timeout: int | float | timedelta | None = None,
                    wait_until: str | None = None, referer: str | None = None) -> Any:
+        from .handoff_guard import check_guard
+
+        check_guard("Page.goto")
         if timeout is None:
             timeout = _default_navigation_timeout_ms(self)
         timeout_ms = _normalize_timeout(timeout)
@@ -137,6 +143,9 @@ def _track_default_timeouts(obj: Any) -> None:
         orig = getattr(obj, method_name)
 
         def setter(timeout: float | None) -> None:
+            from .handoff_guard import check_guard
+
+            check_guard(f"{type(obj).__name__}.{method_name}")
             orig(timeout)
             setattr(obj, attr, timeout)
 

@@ -232,6 +232,9 @@ def bind_target(sess, target_id: str) -> dict:
     This is the internal switch_tab: after it returns, the session's current
     tab is ``target_id`` and the live ``page`` (executor) follows via the
     target-changed hook."""
+    from .repl.handoff_guard import check_guard
+
+    check_guard("bind_target")
     sess.cdp.attach(target_id)
     sess.current_target_id = target_id
     persist_target(target_id, sess=sess)
@@ -257,6 +260,9 @@ def open_session_tab(
     group honoring ``background=`` (don't steal the user's focus); cdp/env use
     ``Target.createTarget``. Returns ``{targetId, tabId, url, title, groupId}``
     (``groupId`` is -1 on non-extension backends)."""
+    from .repl.handoff_guard import check_guard
+
+    check_guard("open_session_tab")
     rec = getattr(sess, "session_record", None)
     sid = rec.get("id") if isinstance(rec, dict) else None
     try:
@@ -310,6 +316,9 @@ def close_session_tab(
 
     Returns ``{"ok": True, "tabId": N}``; clears any cached CDP state for the
     closed target."""
+    from .repl.handoff_guard import check_guard
+
+    check_guard("close_session_tab")
     if target_id is None and session_id is None:
         target_id = sess.current_target_id
         if not target_id:
@@ -414,6 +423,9 @@ def eval_js(sess, expression: str, *, await_promise: bool = False) -> Any:
     Transparently recovers the tab binding first (``ensure_session_target``).
     Internal helper for browserwright's own verify paths and the
     daemon-capability e2e tests — the agent surface is ``page.evaluate``."""
+    from .repl.handoff_guard import check_guard
+
+    check_guard("eval_js")
     target_id = sess.current_target_id or ensure_session_target(sess)
     if not target_id:
         raise CDPError(

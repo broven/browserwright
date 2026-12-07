@@ -1,0 +1,384 @@
+"""In-memory handoff registry owned by the daemon (ADR-0018).
+
+A handoff pauses the agent's mutating browser calls on one session while a
+human completes an auth wall, 2FA, or captcha on the takeover page and
+explicitly hands the session back (or declines).
+
+Invariants:
+  - In memory only: a daemon restart forgets every handoff, so old ids become
+    unknown (CLI exit 1).
+  - At most one pending handoff per session: starting while one is already
+    pending returns the existing handoff unchanged (``created=False``) and
+    does not re-fire creation hooks.
+  - Per-session monotonic generation counter (``gen``): bumped on every state
+    change of that session's handoff, stamped onto every ``/exec`` request so
+    the resident executor enforces the read-allowlist with sticky semantics.
+  - Expiry is driven by ``loop.call_later`` so ``wait()`` wakes on time.
+  - Ended handoffs are retained for ``ended_retention_s`` (default 1 h) so
+    late ``wait`` / page loads still observe the final state, then pruned.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import logging
+import secrets
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_HANDOFF_TIMEOUT_S = 900
+MIN_HANDOFF_TIMEOUT_S = 1
+MAX_HANDOFF_TIMEOUT_S = 3600
+ENDED_RETENTION_S = 3600.0
+
+STATE_PENDING = "pending"
+STATE_HANDED_BACK = "handed_back"
+STATE_DECLINED = "declined"
+STATE_EXPIRED = "expired"
+STATE_CANCELLED = "cancelled"
+
+ENDED_STATES = frozenset({
+    STATE_HANDED_BACK,
+    STATE_DECLINED,
+    STATE_EXPIRED,
+    STATE_CANCELLED,
+})
+
+#: Dedicated JSON-RPC error code when a handoff id is unknown (maps to CLI exit 1).
+HANDOFF_UNKNOWN_ERROR_CODE = -32004
+
+ReadFrontTabFn = Callable[[str], Awaitable[dict[str, str]]]
+HandoffHook = Callable[["Handoff"], Any]
+
+
+@dataclass
+class Handoff:
+    """One handoff record in daemon memory."""
+
+    id: str
+    session_id: str
+    session_name: str
+    reason: str
+    created_at: float
+    expires_at: float
+    timeout_s: float
+    state: str = STATE_PENDING
+    ended_at: float | None = None
+    final: dict[str, str] | None = None
+    _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+    _timer: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
+    _handback_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+
+    @property
+    def is_pending(self) -> bool:
+        return self.state == STATE_PENDING
+
+    def remaining_s(self, now: float | None = None) -> float:
+        if not self.is_pending:
+            return 0.0
+        t = time.time() if now is None else now
+        return max(0.0, self.expires_at - t)
+
+    def age_s(self, now: float | None = None) -> float:
+        t = time.time() if now is None else now
+        return max(0.0, t - self.created_at)
+
+    def to_dict(self, *, base_url: str | None = None, now: float | None = None) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "session_id": self.session_id,
+            "session_name": self.session_name,
+            "reason": self.reason,
+            "state": self.state,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+            "timeout_s": self.timeout_s,
+            "remaining_s": round(self.remaining_s(now), 2),
+            "age_s": round(self.age_s(now), 2),
+            "ended_at": self.ended_at,
+            "final": self.final,
+        }
+        if base_url:
+            out["url"] = f"{base_url.rstrip('/')}/h/{self.id}"
+        return out
+
+
+class HandoffRegistry:
+    """In-memory handoff state machine owned by ``Daemon``."""
+
+    def __init__(
+        self,
+        *,
+        read_front_tab: ReadFrontTabFn | None = None,
+        ended_retention_s: float = ENDED_RETENTION_S,
+    ) -> None:
+        self._read_front_tab = read_front_tab
+        self._ended_retention_s = float(ended_retention_s)
+        self._by_id: dict[str, Handoff] = {}
+        self._pending_by_session: dict[str, str] = {}
+        self._session_gen: dict[str, int] = {}
+        self._on_created_hooks: list[HandoffHook] = []
+        self._on_state_change_hooks: list[HandoffHook] = []
+        self._hook_tasks: set[asyncio.Task[Any]] = set()
+
+    def _on_hook_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._hook_tasks.discard(task)
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return
+        if exc is not None:
+            # Log exception type only — never payload/args that might carry
+            # takeover URLs, tokens, or secrets.
+            logger.warning("handoff async hook failed: %s", type(exc).__name__)
+
+    def _fire_hooks(self, hooks: list[HandoffHook], handoff: Handoff) -> None:
+        """Invoke registered hooks; track async hook tasks strongly so they
+        cannot be garbage-collected mid-flight and retrieve their exceptions."""
+        for hook in list(hooks):
+            try:
+                res = hook(handoff)
+                if inspect.isawaitable(res):
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        if hasattr(res, "close"):
+                            res.close()
+                        continue
+                    task = loop.create_task(res)
+                    self._hook_tasks.add(task)
+                    task.add_done_callback(self._on_hook_task_done)
+            except Exception as exc:  # noqa: BLE001 - hooks must not break registry state
+                logger.warning("handoff hook failed: %s", type(exc).__name__)
+
+    def on_created(self, callback: HandoffHook) -> None:
+        """Register a creation-only hook, fired once when a new handoff is created.
+
+        Not called when ``start()`` returns an already-pending handoff.
+        Downstream notifiers (e.g. Bark in #154) plug in here.
+        """
+        self._on_created_hooks.append(callback)
+
+    def on_state_change(self, callback: HandoffHook) -> None:
+        """Register a hook fired whenever a handoff leaves ``pending``."""
+        self._on_state_change_hooks.append(callback)
+
+    def stamp_for_session(self, session_id: str) -> dict[str, Any]:
+        """Current authority stamp for ``exec_relay`` frames."""
+        pending_id = self._pending_by_session.get(session_id)
+        if pending_id is not None:
+            h = self._by_id.get(pending_id)
+            if h is None or not h.is_pending:
+                self._pending_by_session.pop(session_id, None)
+                pending_id = None
+        return {
+            "id": pending_id,
+            "gen": self._session_gen.get(session_id, 0),
+        }
+
+    def pending_for_session(self, session_id: str) -> Handoff | None:
+        hid = self._pending_by_session.get(session_id)
+        if not hid:
+            return None
+        h = self._by_id.get(hid)
+        if h is None or not h.is_pending:
+            self._pending_by_session.pop(session_id, None)
+            return None
+        return h
+
+    def get(self, handoff_id: str) -> Handoff | None:
+        return self._by_id.get(handoff_id)
+
+    def list_pending(self) -> list[Handoff]:
+        self.prune()
+        out = [h for h in self._by_id.values() if h.is_pending]
+        out.sort(key=lambda h: h.created_at)
+        return out
+
+    def start(
+        self,
+        session_id: str,
+        session_name: str,
+        reason: str,
+        *,
+        timeout_s: float = DEFAULT_HANDOFF_TIMEOUT_S,
+    ) -> tuple[Handoff, bool, int]:
+        """Start a handoff for ``session_id`` (idempotent while pending).
+
+        Returns ``(handoff, created, gen)``.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("handoff reason must be a non-empty string")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+            raise ValueError("handoff timeout_s must be a number")
+        timeout = float(timeout_s)
+        if timeout < MIN_HANDOFF_TIMEOUT_S or timeout > MAX_HANDOFF_TIMEOUT_S:
+            raise ValueError(
+                f"handoff timeout_s must be between {MIN_HANDOFF_TIMEOUT_S} "
+                f"and {MAX_HANDOFF_TIMEOUT_S}, got {timeout_s!r}"
+            )
+
+        self.prune()
+        existing = self.pending_for_session(session_id)
+        if existing is not None:
+            return existing, False, self._session_gen.get(session_id, 0)
+
+        now = time.time()
+        hid = secrets.token_urlsafe(16)
+        h = Handoff(
+            id=hid,
+            session_id=session_id,
+            session_name=session_name or session_id,
+            reason=reason.strip(),
+            created_at=now,
+            expires_at=now + timeout,
+            timeout_s=timeout,
+            state=STATE_PENDING,
+        )
+        self._by_id[hid] = h
+        self._pending_by_session[session_id] = hid
+        gen = self._bump_gen(session_id)
+
+        try:
+            loop = asyncio.get_running_loop()
+            h._timer = loop.call_later(timeout, self._on_timeout, hid)
+        except RuntimeError:
+            h._timer = None
+
+        self._fire_hooks(self._on_created_hooks, h)
+        return h, True, gen
+
+    async def hand_back(self, handoff_id: str) -> Handoff | None:
+        """Read the session's front tab URL + title, then mark ``handed_back``."""
+        h = self._by_id.get(handoff_id)
+        if h is None:
+            return None
+        async with h._handback_lock:
+            if not h.is_pending:
+                return h
+            final: dict[str, str] = {"url": "", "title": ""}
+            if self._read_front_tab is not None:
+                try:
+                    info = await asyncio.wait_for(
+                        self._read_front_tab(h.session_id), timeout=5.0
+                    )
+                    if isinstance(info, dict):
+                        final = {
+                            "url": str(info.get("url") or ""),
+                            "title": str(info.get("title") or ""),
+                        }
+                except Exception as e:  # noqa: BLE001 - never wedge handback
+                    logger.warning(
+                        "handoff %s: could not read front tab on handback: %r",
+                        handoff_id, e,
+                    )
+            if not h.is_pending:
+                return h
+            self._finish(h, STATE_HANDED_BACK, final=final)
+            return h
+
+    def decline(self, handoff_id: str) -> Handoff | None:
+        h = self._by_id.get(handoff_id)
+        if h is None:
+            return None
+        if h.is_pending:
+            self._finish(h, STATE_DECLINED)
+        return h
+
+    def cancel(self, handoff_id: str) -> Handoff | None:
+        h = self._by_id.get(handoff_id)
+        if h is None:
+            return None
+        if h.is_pending:
+            self._finish(h, STATE_CANCELLED)
+        return h
+
+    def cancel_for_session(self, session_id: str) -> Handoff | None:
+        h = self.pending_for_session(session_id)
+        if h is None:
+            return None
+        self._finish(h, STATE_CANCELLED)
+        return h
+
+    async def wait(self, handoff_id: str, timeout_s: float) -> Handoff | None:
+        """Wait until ``handoff_id`` leaves ``pending``, or until ``timeout_s``."""
+        h = self._by_id.get(handoff_id)
+        if h is None:
+            return None
+        if not h.is_pending:
+            return h
+        if timeout_s > 0:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(h._event.wait(), timeout=timeout_s)
+        return h
+
+    def prune(self, now: float | None = None) -> int:
+        """Remove ended handoffs older than ``ended_retention_s``."""
+        t = time.time() if now is None else now
+        stale = [
+            hid for hid, h in self._by_id.items()
+            if not h.is_pending
+            and h.ended_at is not None
+            and (t - h.ended_at) >= self._ended_retention_s
+        ]
+        for hid in stale:
+            self._by_id.pop(hid, None)
+        return len(stale)
+
+    def close(self) -> None:
+        """Cancel all active expiry timers (sync cleanup)."""
+        for h in self._by_id.values():
+            if h._timer is not None:
+                h._timer.cancel()
+                h._timer = None
+
+    async def aclose(self, *, timeout: float = 2.0) -> None:
+        """Cancel all active expiry timers and briefly drain pending hook tasks."""
+        self.close()
+        tasks = list(self._hook_tasks)
+        if not tasks:
+            return
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        with contextlib.suppress(Exception):
+            await asyncio.wait(tasks, timeout=timeout)
+        self._hook_tasks.clear()
+
+    def _bump_gen(self, session_id: str) -> int:
+        gen = self._session_gen.get(session_id, 0) + 1
+        self._session_gen[session_id] = gen
+        return gen
+
+    def _on_timeout(self, handoff_id: str) -> None:
+        h = self._by_id.get(handoff_id)
+        if h is None or not h.is_pending:
+            return
+        self._finish(h, STATE_EXPIRED)
+
+    def _finish(
+        self,
+        h: Handoff,
+        new_state: str,
+        *,
+        final: dict[str, str] | None = None,
+    ) -> None:
+        if h._timer is not None:
+            h._timer.cancel()
+            h._timer = None
+        h.state = new_state
+        h.ended_at = time.time()
+        if final is not None:
+            h.final = final
+        if self._pending_by_session.get(h.session_id) == h.id:
+            self._pending_by_session.pop(h.session_id, None)
+        self._bump_gen(h.session_id)
+        h._event.set()
+        self._fire_hooks(self._on_state_change_hooks, h)

@@ -45,6 +45,7 @@ from .._text import spill_text, truncate_hard
 from ..errors import (
     BrowserwrightError,
     DeadlineExceeded,
+    HandoffActive,
     OperationTimeout,
     TabRebindFailed,
     serialize,
@@ -86,6 +87,10 @@ def _is_target_closed_family(exc: BaseException) -> bool:
     context destroyed, frame detached). The executor cannot repair the zombie
     page in place -- it must exit so the next command cold-starts and
     re-attaches the session (B, target-closed self-heal)."""
+    # Control/guard exceptions are never "tab gone" and must never trigger a
+    # dead-tab rebind, regardless of the blocked action name or message text.
+    if isinstance(exc, HandoffActive):
+        return False
     if type(exc).__name__ == "TargetClosedError":
         return True
     # Issue #86: `page.goto` is wrapped by `repl._smart_goto`, which TRANSLATES
@@ -532,6 +537,8 @@ class _Worker:
                 is_connected = getattr(self._browser, "is_connected", None)
                 try:
                     alive = bool(is_connected()) if callable(is_connected) else True
+                except HandoffActive:
+                    alive = True
                 except Exception:  # noqa: BLE001 - a failed probe is disconnected
                     alive = False
                 if not alive:
@@ -661,20 +668,22 @@ class _Worker:
         wrong when the old page IS the corpse being replaced, because "keep the
         old page and warn" is how this failure became permanent."""
         from ..repl import playwright_handle as ph
+        from ..repl.handoff_guard import suspend_handoff_guard
         from ..repl.snapshot import make_snapshot
 
         if sess is None:
             from ..session import current_session
             sess = current_session()
-        if strict:
-            page = ph.rebind_dead_page(self._context, sess)
-        else:
-            try:
-                page = ph.bind_current_page(self._context, sess)
-            except Exception as e:  # noqa: BLE001 - keep the old page + warn
-                self._call_warnings.append(
-                    f"page rebind to the session's current tab failed: {e}")
-                return
+        with suspend_handoff_guard():
+            if strict:
+                page = ph.rebind_dead_page(self._context, sess)
+            else:
+                try:
+                    page = ph.bind_current_page(self._context, sess)
+                except Exception as e:  # noqa: BLE001 - keep the old page + warn
+                    self._call_warnings.append(
+                        f"page rebind to the session's current tab failed: {e}")
+                    return
         self._page = page
         self._page_target_id = sess.current_target_id
         self._live_page_holder.page = page
@@ -771,6 +780,15 @@ class _Worker:
         if self._rebinding_page:
             return
         if self._page_maybe_dead or self._live_page_is_dead():
+            # `_live_page_is_dead()` pumps Playwright events via
+            # `drain_page_events`. If `Browser.disconnected` arrived during
+            # that pump, `_on_facade_dead` cleared `self._connected` and
+            # `self._context` — that is a dropped browser/facade transport,
+            # NOT a single dead tab, so re-enter cold-start reconnect instead
+            # of passing `self._context=None` into `rebind_dead_page`.
+            if not self._connected or self._context is None:
+                self._ensure_cold_started()
+                return
             self._rebind_dead_page()
             return
         try:
@@ -892,8 +910,17 @@ class _Worker:
         self._call_screenshots = []
         self._rebinds_this_call = 0
         self._call_recovery_event = None
+        # Apply daemon's authoritative handoff stamp (sticky by gen) before
+        # running user code. Internal cold-start / tab-reconcile plumbing runs
+        # with the guard temporarily suspended so read calls still work on a
+        # cold executor while a handoff is active.
+        from ..repl.handoff_guard import apply_stamp, suspend_handoff_guard
+
+        if isinstance(req.handoff, dict):
+            apply_stamp(req.handoff.get("id"), req.handoff.get("gen", -1))
         try:
-            self._ensure_cold_started()
+            with suspend_handoff_guard():
+                self._ensure_cold_started()
         except BrowserwrightError as e:
             return self._finish(
                 io.StringIO(), error=serialize(e), exit_code=e.exit_code)
@@ -917,7 +944,8 @@ class _Worker:
         # the ledger binding without this executor noticing) — and, issue #86,
         # rebind if the tab the live page points at is gone.
         try:
-            self._reconcile_page_binding()
+            with suspend_handoff_guard():
+                self._reconcile_page_binding()
         except TabRebindFailed as e:
             # The tab is gone AND opening a replacement failed. This is the
             # bound on issue #86's recovery: escalate to the pre-existing
@@ -928,6 +956,13 @@ class _Worker:
             return self._finish(
                 io.StringIO(), error=serialize(e), exit_code=e.exit_code,
                 terminal_reason=TERMINAL_TARGET_CLOSED)
+        except BrowserwrightError as e:
+            # A dropped facade during reconcile re-enters `_ensure_cold_started()`.
+            # Surface `FacadeUnavailable` / `PageBindTimeout` identically to the
+            # cold-start path above (non-terminal, retryable, preserving `state`
+            # per ADR-0013) instead of letting it escape to `_internal_error_response`.
+            return self._finish(
+                io.StringIO(), error=serialize(e), exit_code=e.exit_code)
         self._active_globals = globals_ = self._build_globals()
         buf = io.StringIO()
         return_value: str | None = None
@@ -1104,6 +1139,8 @@ class _Worker:
         is_connected = getattr(self._browser, "is_connected", None)
         try:
             alive = bool(is_connected()) if callable(is_connected) else True
+        except HandoffActive:
+            alive = True
         except Exception:  # noqa: BLE001 - a failed probe is disconnected
             alive = False
         if not alive:
@@ -1215,7 +1252,10 @@ class _Worker:
         **kwargs: Any,
     ) -> Any:
         """Run a task while borrowing this executor's sole browser surface."""
+        from ..repl.handoff_guard import check_guard
         from ..task_runner import BrowserSurface, _run_task_on_surface
+
+        check_guard("run_task")
 
         if name is None and "/" in site:
             site, name = site.split("/", 1)
@@ -1262,12 +1302,16 @@ class _Worker:
         Called by ``build_globals`` BEFORE ``_load_agent_helpers``, so the
         helper modules are seeded from the live surface too.
         """
+        from ..repl.handoff_guard import install_handoff_guard
         from ..repl.human_input import install_human_input
         from ..repl.markdown import make_read_markdown
         from ..repl.screenshot_defaults import install_screenshot_defaults
 
         install_screenshot_defaults(self._context)
         install_human_input(self._context)
+        # Install outermost so HandoffActive fires before human_input or any
+        # Playwright CDP traffic runs.
+        install_handoff_guard()
 
         g.pop("__bw_playwright_handle__", None)
         g["page"] = self._page
