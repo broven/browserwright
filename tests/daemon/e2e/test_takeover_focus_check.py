@@ -52,6 +52,28 @@ PAGES = {
         " style='position:absolute;left:10px;top:10px'>"
         "<span id=s style='position:absolute;left:10px;top:100px'>not a field</span></form>"
     ),
+    "deep_shadow": (
+        "<div id=ed contenteditable style='position:absolute;left:0;top:0;width:500px;height:400px'>"
+        "<div id=host></div></div><script>let h=document.getElementById('host');"
+        "for(let i=0;i<18;i++){const r=h.attachShadow({mode:'open'});"
+        "r.innerHTML=(i<17)?'<div class=h></div>':\"<input id=deep onmousedown='event.preventDefault()'"
+        " style='position:absolute;left:10px;top:100px'>\";h=r.querySelector('.h')||h;}</script>"
+    ),
+    "iframe_editor": (
+        "<iframe id=f style='position:absolute;left:0;top:0;width:400px;height:300px;border:0'"
+        " srcdoc=\"<div id=ed contenteditable style='position:absolute;left:10px;top:10px;"
+        "width:200px;height:80px'>edit me</div>\"></iframe>"
+    ),
+    "textbox_span": (
+        "<div id=ed contenteditable style='position:absolute;left:0;top:0;width:400px;height:200px'>"
+        "<span role=textbox id=sp style='position:absolute;left:10px;top:50px'>inline</span></div>"
+    ),
+    "fractional_iframe": (
+        "<iframe id=f style='position:absolute;left:0;top:0;width:200.4px;height:100px;border:0'"
+        " srcdoc=\"<body style='margin:0'><input id=a style='position:absolute;left:0;top:10px;"
+        "width:100px;box-sizing:border-box'><input id=b style='position:absolute;left:100px;"
+        "top:10px;width:100px;box-sizing:border-box'></body>\"></iframe>"
+    ),
     "body_editor": "<body contenteditable><p id=p style='margin:20px'>hello world</p></body>",
     "label": (
         "<label id=l style='position:absolute;left:10px;top:100px'>Name"
@@ -156,3 +178,35 @@ def test_shadowed_dom_methods_never_throw(browser):
     assert _check(page, 20, 105) is False
     page.focus("#a")
     assert _check(page, 20, 20) is True
+
+
+def test_exhausted_shadow_descent_is_never_a_pass(browser):
+    page = _page(browser, "deep_shadow")
+    page.focus("#ed")
+    page.mouse.click(20, 110)   # the deep input cancels mousedown; editor keeps focus
+    assert _check(page, 20, 110) is False
+
+
+def test_contenteditable_inside_a_same_origin_frame_is_accepted(browser):
+    page = _page(browser, "iframe_editor")
+    page.wait_for_function("document.getElementById('f').contentDocument.getElementById('ed')")
+    page.mouse.click(40, 30)
+    assert page.evaluate(
+        "document.getElementById('f').contentDocument.activeElement.id") == "ed"
+    assert _check(page, 40, 30) is True
+
+
+def test_role_textbox_span_inside_an_editor_follows_the_focused_editor(browser):
+    page = _page(browser, "textbox_span")
+    page.mouse.click(20, 55)
+    assert page.evaluate("document.activeElement.id") == "ed"
+    assert _check(page, 20, 55) is True
+
+
+def test_fractional_frame_width_is_not_mistaken_for_a_transform(browser):
+    page = _page(browser, "fractional_iframe")
+    page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
+    page.mouse.click(179.2, 20)
+    assert page.evaluate(
+        "document.getElementById('f').contentDocument.activeElement.id") == "b"
+    assert _check(page, 179.2, 20) is True
