@@ -47,6 +47,7 @@ import json
 import logging
 import math
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from .upstream import PageChannel
@@ -72,16 +73,39 @@ KEY_WHITELIST: dict[str, tuple[str, int]] = {
     "Tab": ("Tab", 9),
 }
 KEY_MODIFIER_SHIFT = 8  # CDP's Input modifier bitmask
-STALE_INPUT_MESSAGE = "Tab changed, tap the field again"
+STALE_INPUT_MESSAGE = "Focus moved; tap the field again"
 INPUT_DRAIN_TIMEOUT_S = 2.0
 EDITABLES_MIN_RESCAN_S = 0.25
 
 
-def stale_input_payload(target_id: str, focus_gen: int) -> dict[str, Any]:
+def stale_input_payload(
+    target_id: Any, focus_gen: Any, binding_id: int | None = None, request_id: Any = None,
+) -> dict[str, Any]:
     return {
-        "type": "error", "code": "stale_input", "message": STALE_INPUT_MESSAGE,
+        "type": "error", "code": "focus_moved", "message": STALE_INPUT_MESSAGE,
         "targetId": target_id, "focusGen": focus_gen,
+        "bindingId": binding_id, "requestId": request_id,
     }
+
+
+@dataclass(frozen=True)
+class FocusBinding:
+    id: int
+    owner: Any
+    target_id: str
+    focus_gen: int
+
+
+@dataclass(frozen=True)
+class QueuedInput:
+    channel_gen: int
+    channel: PageChannel
+    binding: FocusBinding
+    kind: str
+    args: tuple[Any, ...] = ()
+    request_id: Any = None
+    predecessor_id: int | None = None
+    sequence: int = 0
 
 #: Collector evaluated in a main-frame isolated world through the page
 #: channel. Returns visible editable elements of the top document as
@@ -253,7 +277,7 @@ class HandoffLiveView:
         self._main_frame_id: str | None = None
         self._seq = 0
         self._last_frame: tuple[str, bytes] | None = None
-        self._incoming: asyncio.Queue[tuple[int, PageChannel, dict[str, Any]] | None] = (
+        self._incoming: asyncio.Queue[tuple[int, int, PageChannel, dict[str, Any]] | None] = (
             asyncio.Queue()
         )
         self._worker_task: asyncio.Task[None] | None = None
@@ -296,11 +320,16 @@ class HandoffLiveView:
         # worker: a tap's remote click must focus the remote field before the
         # text typed after it, without blocking the WebSocket reader on a click
         # that opens a JS dialog.
-        self._action_queue: asyncio.Queue[
-            tuple[int, int, PageChannel, str, tuple[Any, ...]]
-        ] = asyncio.Queue()
+        self._action_queue: asyncio.Queue[QueuedInput] = asyncio.Queue()
         self._action_worker: asyncio.Task[None] | None = None
-        self._active_input_binding: tuple[str, int] | None = None
+        self._active_input_action: QueuedInput | None = None
+        self._binding_counter = 0
+        self._current_binding: FocusBinding | None = None
+        self._bindings: dict[int, FocusBinding] = {}
+        self._accepted_input_seq = 0
+        self._undelivered_input = False
+        self._undelivered_warned = False
+        self._failure_cutoff = 0
         self._stopped = False
 
     @property
@@ -598,95 +627,167 @@ class HandoffLiveView:
                 return
             await self._refresh_tabs_locked()
 
-    def dispatch_tap(self, x: float, y: float, target_id: str, focus_gen: int) -> bool:
-        """Queue a left click at remote CSS coordinates ``(x, y)`` on ``target_id``.
+    def _notify_input(self, owner: Any, payload: dict[str, Any]) -> None:
+        encoded = json.dumps(payload)
+        if owner is None:
+            self._broadcast_control(encoded)
+        else:
+            for viewer in list(self._viewers):
+                if viewer.conn is owner:
+                    viewer.enqueue_control(encoded)
 
-        Ignores taps whose ``target_id`` is no longer the shown tab. The tap
-        joins the same FIFO worker as typed text so the click's remote focus
-        lands before the text typed after it, while a click that triggers
-        ``alert()`` / ``confirm()`` / ``prompt()`` never blocks the WebSocket
-        reader loop or ``self._lock``.
-        """
-        if self._stopped or not target_id or target_id != self._target_id:
+    def _mark_undelivered(self) -> None:
+        if self._stopped:
+            return
+        self._undelivered_input = True
+        self._undelivered_warned = False
+        # Already queued successes are continuation, not a deliberate re-type.
+        self._failure_cutoff = self._accepted_input_seq
+
+    def record_rejected_input(self, owner: Any, binding_id: Any) -> None:
+        if isinstance(binding_id, int) and not isinstance(binding_id, bool):
+            issued = self._bindings.get(binding_id)
+            if issued is not None and issued.owner is owner:
+                self._mark_undelivered()
+
+    def confirm_undelivered_handback(self) -> bool:
+        """False means refuse this press; a second explicit press acknowledges it."""
+        if not self._undelivered_input:
+            return True
+        if not self._undelivered_warned:
+            self._undelivered_warned = True
             return False
-        ch = self._channel
-        if ch is None:
-            return False
-        return self._enqueue_action(
-            ("tap", float(x), float(y)), target_id=target_id, focus_gen=focus_gen,
+        self._undelivered_input = False
+        self._undelivered_warned = False
+        return True
+
+    def _focus_moved(self, action: QueuedInput) -> None:
+        if action.kind in ("insert", "key"):
+            self._mark_undelivered()
+        binding = action.binding
+        self._notify_input(binding.owner, stale_input_payload(
+            binding.target_id, binding.focus_gen, binding.id, action.request_id,
+        ))
+
+    def _new_binding(self, owner: Any, target_id: str, focus_gen: int) -> FocusBinding:
+        self._binding_counter += 1
+        return FocusBinding(self._binding_counter, owner, target_id, focus_gen)
+
+    def _activate_binding(self, binding: FocusBinding) -> None:
+        self._current_binding = binding
+        self._bindings[binding.id] = binding
+
+    def _ack_binding(self, binding: FocusBinding, request_id: Any) -> None:
+        if binding.owner is not None:
+            self._notify_input(binding.owner, {
+                "type": "binding", "requestId": request_id, "bindingId": binding.id,
+                "targetId": binding.target_id, "focusGen": binding.focus_gen,
+            })
+
+    def matches_binding(
+        self, owner: Any, binding_id: Any, target_id: Any, focus_gen: Any,
+    ) -> bool:
+        binding = self._current_binding
+        return (
+            binding is not None and isinstance(binding_id, int)
+            and not isinstance(binding_id, bool) and binding.id == binding_id
+            and binding.owner is owner and binding.target_id == target_id
+            and binding.focus_gen == focus_gen and self.matches_input_focus(target_id, focus_gen)
         )
 
-    async def _run_tap(self, gen: int, focus_gen: int, ch: PageChannel, x: float, y: float) -> None:
-        if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
-            return
-        # Schedule a quick tab-poll poke in case the tap opens a popup (even if
-        # mouseReleased stalls behind a modal dialog).
+    def request_binding(
+        self, owner: Any, target_id: str, focus_gen: int, request_id: Any,
+    ) -> bool:
+        """Manual Keyboard claim is a barrier behind preceding focus clicks.
+
+        It cannot resurrect a failed preceding click, or win over a newer tap
+        received while the barrier was queued. No text is buffered here.
+        """
+        if not self._accepting_inputs or not self.matches_input_focus(target_id, focus_gen):
+            return False
+        binding = self._new_binding(owner, target_id, focus_gen)
+        predecessor = self._current_binding.id if self._current_binding is not None else None
+        channel = self._channel
+        assert channel is not None
+        self._action_queue.put_nowait(QueuedInput(
+            self._channel_gen, channel, binding, "bind", request_id=request_id,
+            predecessor_id=predecessor,
+        ))
+        self._ensure_action_worker()
+        return True
+
+    def dispatch_tap(
+        self, x: float, y: float, target_id: str, focus_gen: int,
+        *, owner: Any = None, request_id: Any = None,
+    ) -> bool:
+        """The last accepted focus tap wins across all viewers of this handoff."""
+        if not self._accepting_inputs or not self.matches_input_focus(target_id, focus_gen):
+            return False
+        binding = self._new_binding(owner, target_id, focus_gen)
+        self._retire_input_worker()
+        self._activate_binding(binding)
+        channel = self._channel
+        assert channel is not None
+        self._action_queue.put_nowait(QueuedInput(
+            self._channel_gen, channel, binding, "tap", (float(x), float(y)), request_id,
+        ))
+        self._ack_binding(binding, request_id)
+        self._ensure_action_worker()
+        return True
+
+    def _action_context_is_current(self, action: QueuedInput) -> bool:
+        return (
+            action.channel_gen == self._channel_gen
+            and self.matches_input_focus(action.binding.target_id, action.binding.focus_gen)
+        )
+
+    def _action_binding_is_current(self, action: QueuedInput) -> bool:
+        return self._action_context_is_current(action) and self._current_binding is action.binding
+
+    async def _run_tap(self, action: QueuedInput) -> None:
         self._schedule_tab_pokes()
-        try:
-            await ch.send(
-                "Input.dispatchMouseEvent",
-                {"type": "mouseMoved", "x": x, "y": y},
-                timeout=10.0,
-            )
-            if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
+        x, y = action.args
+        for phase in ("mouseMoved", "mousePressed", "mouseReleased"):
+            if not self._action_binding_is_current(action):
                 return
-            await ch.send(
-                "Input.dispatchMouseEvent",
-                {
-                    "type": "mousePressed",
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": 1,
-                },
-                timeout=10.0,
-            )
-            if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
-                return
-            await ch.send(
-                "Input.dispatchMouseEvent",
-                {
-                    "type": "mouseReleased",
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": 1,
-                },
-                timeout=10.0,
-            )
-        except Exception as e:  # noqa: BLE001 - e.g. timeout if blocked on JS dialog
-            logger.debug(
-                "live_view(%s): tap dispatch ended (%s)",
-                self.handoff_id,
-                type(e).__name__,
-            )
-        else:
-            self._tab_poll_wake.set()
+            params = {"type": phase, "x": x, "y": y}
+            if phase != "mouseMoved":
+                params.update({"button": "left", "clickCount": 1})
+            # Failure propagates to the input worker: a focus-establishing
+            # click is not successful merely because its queue item finished.
+            await action.channel.send("Input.dispatchMouseEvent", params, timeout=10.0)
+        self._tab_poll_wake.set()
 
     # ---- phone keyboard input (#155) --------------------------------------
 
-    def enqueue_insert(self, text: str, *, target_id: str, focus_gen: int) -> bool:
-        """Queue committed text only for the proxy's bound target/document."""
+    def enqueue_insert(
+        self, text: str, *, target_id: str, focus_gen: int, binding_id: int, owner: Any,
+    ) -> bool:
         if not isinstance(text, str) or not text:
             return False
-        return self._enqueue_action(("insert", text), target_id=target_id, focus_gen=focus_gen)
+        return self._enqueue_action("insert", (text,), owner, binding_id, target_id, focus_gen)
 
     def enqueue_key(
         self, key: str, shift: bool = False, *, target_id: str, focus_gen: int,
+        binding_id: int, owner: Any,
     ) -> bool:
-        """Queue one whitelisted key for the proxy's bound target/document."""
         if key not in KEY_WHITELIST:
             raise ValueError("key not in the takeover whitelist")
-        return self._enqueue_action(("key", key, bool(shift)), target_id=target_id, focus_gen=focus_gen)
+        return self._enqueue_action("key", (key, bool(shift)), owner, binding_id, target_id, focus_gen)
 
     def _enqueue_action(
-        self, action: tuple[Any, ...], *, target_id: str, focus_gen: int,
+        self, kind: str, args: tuple[Any, ...], owner: Any, binding_id: int,
+        target_id: str, focus_gen: int,
     ) -> bool:
-        if not self._accepting_inputs or not self.matches_input_focus(target_id, focus_gen):
+        if not self._accepting_inputs or not self.matches_binding(owner, binding_id, target_id, focus_gen):
             return False
         channel = self._channel
-        assert channel is not None
-        self._action_queue.put_nowait((self._channel_gen, focus_gen, channel, target_id, action))
+        binding = self._current_binding
+        assert channel is not None and binding is not None
+        self._accepted_input_seq += 1
+        self._action_queue.put_nowait(QueuedInput(
+            self._channel_gen, channel, binding, kind, args, sequence=self._accepted_input_seq,
+        ))
         self._ensure_action_worker()
         return True
 
@@ -712,59 +813,79 @@ class HandoffLiveView:
         task.add_done_callback(done)
 
     def _retire_input_worker(self) -> None:
-        """An old target/document must not hold newer input behind a CDP wait."""
-        if self._active_input_binding is not None and not self._stopped:
-            self._broadcast_control(json.dumps(stale_input_payload(*self._active_input_binding)))
+        """Retire a focus without letting its CDP wait hold the next focus."""
+        active = self._active_input_action
+        if active is not None and not self._stopped:
+            self._focus_moved(active)
+        self._current_binding = None
         task = self._action_worker
         if task is not None and not task.done():
             task.cancel()
         while not self._action_queue.empty():
             try:
-                _gen, focus_gen, _ch, target_id, _action = self._action_queue.get_nowait()
+                action = self._action_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
             if not self._stopped:
-                self._broadcast_control(json.dumps(stale_input_payload(target_id, focus_gen)))
+                self._focus_moved(action)
             self._action_queue.task_done()
 
     async def _action_worker_loop(self) -> None:
-        """Run queued taps/inserts/keys strictly in order (concurrency 1)."""
         try:
             while not self._stopped:
-                gen, focus_gen, ch, target_id, action = await self._action_queue.get()
+                action = await self._action_queue.get()
                 try:
                     if self._stopped:
                         continue
-                    if gen != self._channel_gen or focus_gen != self._focus_gen:
-                        self._broadcast_control(json.dumps(stale_input_payload(target_id, focus_gen)))
+                    if not self._action_context_is_current(action):
+                        self._focus_moved(action)
                         continue
-                    self._active_input_binding = (target_id, focus_gen)
-                    if action[0] == "tap":
-                        await self._run_tap(gen, focus_gen, ch, float(action[1]), float(action[2]))
-                    elif action[0] == "insert":
-                        await ch.send(
-                            "Input.insertText", {"text": action[1]}, timeout=10.0,
-                        )
+                    if action.kind == "bind":
+                        current_id = self._current_binding.id if self._current_binding else None
+                        if self._binding_counter != action.binding.id or current_id != action.predecessor_id:
+                            self._focus_moved(action)
+                            continue
+                        self._activate_binding(action.binding)
+                        self._ack_binding(action.binding, action.request_id)
+                        continue
+                    if not self._action_binding_is_current(action):
+                        self._focus_moved(action)
+                        continue
+                    self._active_input_action = action
+                    if action.kind == "tap":
+                        await self._run_tap(action)
+                    elif action.kind == "insert":
+                        await action.channel.send("Input.insertText", {"text": action.args[0]}, timeout=10.0)
+                        if action.sequence > self._failure_cutoff:
+                            self._undelivered_input = False
+                            self._undelivered_warned = False
                     else:
-                        await self._dispatch_key(gen, focus_gen, ch, str(action[1]), bool(action[2]))
+                        await self._dispatch_key(action)
                 except asyncio.CancelledError:
                     raise
-                except Exception as e:  # noqa: BLE001 - e.g. dialog blocks the send
-                    logger.debug(
-                        "live_view(%s): input %s ended (%s)",
-                        self.handoff_id,
-                        action[0],
-                        type(e).__name__,
-                    )
+                except Exception as error:  # noqa: BLE001 - input errors never log payloads
+                    if action.kind == "tap":
+                        if self._current_binding is action.binding:
+                            self._current_binding = None
+                        self._focus_moved(action)
+                    elif action.kind in ("insert", "key"):
+                        self._mark_undelivered()
+                        self._notify_input(action.binding.owner, {
+                            "type": "error", "code": "input_failed",
+                            "message": "Some typed text didn't reach the page; check the field",
+                            "bindingId": action.binding.id,
+                        })
+                    logger.debug("live_view(%s): input %s ended (%s)",
+                                 self.handoff_id, action.kind, type(error).__name__)
                 finally:
-                    self._active_input_binding = None
+                    self._active_input_action = None
                     self._action_queue.task_done()
         except asyncio.CancelledError:
             raise
 
-    async def _dispatch_key(
-        self, gen: int, focus_gen: int, ch: PageChannel, key: str, shift: bool,
-    ) -> None:
+    async def _dispatch_key(self, action: QueuedInput) -> None:
+        key, shift = action.args
+        ch = action.channel
         code, vk = KEY_WHITELIST[key]
         base: dict[str, Any] = {
             "key": key,
@@ -774,7 +895,7 @@ class HandoffLiveView:
             "modifiers": KEY_MODIFIER_SHIFT if shift else 0,
         }
         async def emit(event_type: str, **extra: Any) -> bool:
-            if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
+            if not self._action_binding_is_current(action):
                 return False
             await ch.send(
                 "Input.dispatchKeyEvent", {"type": event_type, **base, **extra}, timeout=10.0,
@@ -1695,6 +1816,9 @@ class HandoffLiveView:
                     await task
         self._editables_task = None
         self._action_worker = None
+        self._current_binding = None
+        self._active_input_action = None
+        self._bindings.clear()
         while not self._action_queue.empty():
             with contextlib.suppress(asyncio.QueueEmpty):
                 self._action_queue.get_nowait()
@@ -1757,7 +1881,7 @@ class HandoffLiveView:
         method = event.get("method")
         params = event.get("params") or {}
         if method == "Page.screencastFrame":
-            self._incoming.put_nowait((gen, ch, params))
+            self._incoming.put_nowait((gen, self._focus_gen, ch, params))
             return
         if method == "Page.frameNavigated":
             frame = params.get("frame") if isinstance(params, dict) else None
@@ -1842,8 +1966,13 @@ class HandoffLiveView:
                 item = await self._incoming.get()
                 if item is None:
                     return
-                gen, ch, params = item
-                if self._stopped or gen != self._channel_gen:
+                gen, focus_gen, ch, params = item
+                if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
+                    # A stale document's queued JPEG is not relabelled as the
+                    # new document. Still ack it so the current stream can advance.
+                    if not self._stopped and params.get("sessionId") is not None:
+                        with contextlib.suppress(Exception):
+                            await ch.send("Page.screencastFrameAck", {"sessionId": params["sessionId"]}, timeout=5.0)
                     continue
                 data_b64 = params.get("data")
                 frame_sid = params.get("sessionId")
@@ -1883,6 +2012,7 @@ class HandoffLiveView:
                     "seq": self._seq,
                     "metadata": metadata,
                     "targetId": self._target_id,
+                    "focusGen": focus_gen,
                 })
                 self._last_frame = (header_json, jpeg_bytes)
 

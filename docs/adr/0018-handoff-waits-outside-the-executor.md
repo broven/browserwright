@@ -327,7 +327,7 @@ answerable through their owner channel. Native browser UI other than JS dialogs
 (file chooser, permissions, HTTP Basic Auth, passkeys/WebAuthn, credential-save
 bubbles) is not represented in the live view.
 
-### 4d. Phone keyboard input (#155, slice 4)
+### 4e. Phone keyboard input (#155, slice 4)
 
 Everything below rides the same `PageChannel` and the same pending gate; the
 page and the daemon never branch on backend (ADR-0003).
@@ -357,14 +357,23 @@ page and the daemon never branch on backend (ADR-0003).
   "rects":[...]}` is broadcast only when the list changed (and replayed from
   the cached payload to a joining viewer). A stale-context `Runtime.evaluate`
   error just drops the context; the next tick recreates it.
-- **Input binding.** `tab` and `editables` messages carry `focusGen`, a
-  monotonically increasing generation of the shown target/document (attach,
-  switch, and main-frame navigation advance it). This is independent of the
-  registry's executor-guard `gen`. The proxy snapshots `{targetId, focusGen}`
-  when focused, and every `tap` / `insert` / `key` echoes it. The daemon rejects
-  stale input and tells the page *"Tab changed, tap the field again"*. Queued
-  and in-flight waits from a retired focus are cancelled so they cannot hold
-  up input in a new tab. There is no per-field or per-keystroke handshake.
+- **Input binding.** `tab`, `editables`, and each JPEG's `frame` header carry
+  `focusGen`, a monotonically increasing generation of the shown
+  target/document. It is independent of the executor-guard `gen`. Taps use the
+  target/generation of the JPEG actually displayed, never newer rects or tab
+  messages. Every accepted tap creates a per-viewer `bindingId` and returns
+  `{"type":"binding","requestId","bindingId","targetId","focusGen"}` only
+  to its owner connection. The last accepted focus tap wins across viewers;
+  inserts and keys require that current token **and** its owner. A focus-tap
+  CDP failure invalidates its token. Stale/superseded/failed-focus input is
+  rejected with *"Focus moved; tap the field again"*. Retired CDP waits cannot
+  hold up a new focus. The Keyboard fallback sends an explicit `bind` queue
+  barrier when it has no just-flushed tap; it cannot resurrect a failed click.
+- **Local ack buffer.** The proxy still focuses synchronously in the gesture,
+  but commits/keys remain in memory until the binding acknowledgement and are
+  then sent FIFO. A quick Hand back/Decline waits for that local flush. Nothing
+  in the buffer is logged or persisted. Superseding a local composition retains
+  its old binding identity, so its commit can never borrow the new focus.
 - **Proxy input.** One hidden-but-focusable `<input id="proxy-input">` sits on
   the takeover page: `opacity: 0.01`, `font-size: 16px` (iOS must not zoom),
   `pointer-events: none`, `position: fixed` over the mapped field. A tap is
@@ -377,7 +386,9 @@ page and the daemon never branch on backend (ADR-0003).
   events cannot blur the proxy again. A miss stays a plain click; any deferred
   plain tap is flushed before a following editable tap, never sent after it.
   A content-free focus ring marks the mapped field and follows local zoom/pan;
-  blur or a target/document change clears the binding and ring.
+  navigation/blur clears the ring. Ring mapping is the inverse of tap mapping:
+  JPEG row zero is remote y=0, both axes scale by rendered width/deviceWidth,
+  and `offsetTop` is not subtracted.
   - Attribute mapping: `password` stays password; email / tel / url
     stay themselves; number becomes `type=text` + `inputmode=numeric` unless
     the field declares its own `inputmode`; everything else is `type=text`.
@@ -396,9 +407,9 @@ page and the daemon never branch on backend (ADR-0003).
   inserted data and clears the proxy. Paste
   (`clipboardData.getData('text')`) sends the same way and is
   `preventDefault`ed. Each commit travels as
-  `{"type":"insert","text","targetId","focusGen"}`.
+  `{"type":"insert","text","targetId","focusGen","bindingId"}`.
 - **Keys.** The proxy's `keydown` sends
-  `{"type":"key","key","shift","targetId","focusGen"}` for a
+  `{"type":"key","key","shift","targetId","focusGen","bindingId"}` for a
   **whitelist of three keys**. Backspace also accepts `beforeinput
   deleteContentBackward` (some soft keyboards swallow the keydown) and de-dupes
   the pair. The daemon rejects anything outside the whitelist and dispatches
@@ -414,6 +425,13 @@ page and the daemon never branch on backend (ADR-0003).
   and both actions are re-enabled. Admission remains frozen through a
   successful final read so another viewer cannot race in new accepted input.
   Cancel and expiry still stop immediately.
+- **Delivery failure.** A failed insert/key is not delivery: the owner sees
+  *"Some typed text didn't reach the page; check the field"*. Accepted input
+  dropped by a failed/superseded focus also marks undelivered input. The next
+  Hand back is refused with *"Some input didn't reach the page — check it,
+  then hand back again"*; a second explicit press acknowledges it. A fresh
+  successful re-type clears the flag, but already-queued successes do not.
+  Decline is never blocked by this warning; the 2 s drain bound still applies.
 - **Logging.** The takeover ws handler logs the message **type only**. Typed
   text, key payloads and `Input.insertText` params never reach a log record at
   any level, and nothing is written to disk. The takeover socket, raw-CDP

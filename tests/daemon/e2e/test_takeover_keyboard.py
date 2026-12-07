@@ -689,7 +689,7 @@ def test_commit_from_old_tab_is_rejected_after_popup_switch(
             phone.send_input_message({"type": "insert", "text": "late-commit",
                 "targetId": old["targetId"], "focusGen": old.get("focusGen", 0)})
             phone.page.wait_for_function("""() => document.getElementById('status-note')
-                .textContent.includes('Tab changed, tap the field again')""")
+                .textContent.includes('Focus moved; tap the field again')""")
             deadline = time.monotonic() + 10.0
             values = []
             while time.monotonic() < deadline:
@@ -796,6 +796,119 @@ def test_keyboard_button_flushes_a_deferred_plain_tap_before_paste(
             phone.wait_for_ws_closed()
         finally:
             phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+def test_new_rects_do_not_relabel_an_old_displayed_jpeg_after_navigation(
+    e2e_cdp_daemon, kb_site, takeover_phone,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "kb-stale-jpeg")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Keyboard stale JPEG replay")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_editables_pipeline(phone, sid, e2e_cdp_daemon)
+            phone.capture_input_wire()
+            phone.tap_remote(500, 330)
+            phone.page.wait_for_function("() => Boolean(window.__bwTestSocket)")
+            old_generation = phone.current_tab()["focusGen"]
+            old_image = phone.page.locator("#live-frame").get_attribute("src")
+            # Keep the old pixels while allowing tab/editables/header updates.
+            phone.page.evaluate("""() => {
+                const socket = window.__bwTestSocket, receive = socket.onmessage;
+                socket.onmessage = function(event) {
+                    if (typeof event.data !== 'string') return;
+                    return receive.call(this, event);
+                };
+            }""")
+            phone.navigate(kb_site.base_url + "/next")
+            phone.page.wait_for_function("old => window.__bwTakeover.tab.focusGen > old && "
+                "window.__bwTakeover.tab.url.endsWith('/next')", arg=old_generation)
+            phone.wait_for_editables(lambda rects: any(r.get("autocomplete") == "username" for r in rects))
+            assert phone.page.locator("#live-frame").get_attribute("src") == old_image
+            phone.page.evaluate("""() => {
+                window.__bwTestWire = [];
+                document.getElementById('status-note').textContent = '';
+            }""")
+            phone.tap_editable(autocomplete="username")
+            phone.page.wait_for_function("() => window.__bwTestWire.some(m => m.type === 'tap')")
+            sent = [msg for msg in phone.input_wire() if msg["type"] == "tap"][-1]
+            assert sent["focusGen"] == old_generation
+            assert phone.proxy_state().get("active") is False
+            phone.page.wait_for_function("() => document.getElementById('status-note').textContent"
+                ".includes('Focus moved; tap the field again')")
+            phone.hand_back()
+            phone.wait_for_ws_closed()
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+def test_quick_handback_waits_for_locally_buffered_input_binding_ack(
+    e2e_cdp_daemon, kb_site, takeover_phone,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "kb-quick-handback")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Keyboard quick handback")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_editables_pipeline(phone, sid, e2e_cdp_daemon)
+            phone.capture_input_wire()
+            rect = phone.editable_matching(autocomplete="username")
+            point = phone.remote_to_client(rect["x"] + rect["w"] / 2, rect["y"] + rect["h"] / 2)
+            phone.page.evaluate("""([x, y]) => {
+                const stage = document.getElementById('live-stage');
+                for (const type of ['pointerdown', 'pointerup']) {
+                    stage.dispatchEvent(new PointerEvent(type, {bubbles: true, pointerId: 9,
+                        pointerType: 'touch', button: 0, clientX: x, clientY: y}));
+                }
+                const data = new DataTransfer(); data.setData('text/plain', 'before-handback');
+                document.getElementById('proxy-input').dispatchEvent(new ClipboardEvent('paste',
+                    {clipboardData: data, bubbles: true, cancelable: true}));
+                document.querySelector('button[data-action="handback"]').click();
+            }""", point)
+            phone.wait_for_ws_closed()
+            _wait_remote_value(sid, e2e_cdp_daemon, "#text-field", "before-handback")
+            assert [msg["type"] for msg in phone.input_wire() if msg["type"] in ("tap", "insert", "handback")] == ["tap", "insert", "handback"]
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+def test_two_phone_viewers_cannot_type_with_another_viewers_binding(
+    e2e_cdp_daemon, kb_site, takeover_phone,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "kb-two-phones")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Keyboard viewer isolation")
+        first, second = takeover_phone(h["url"]), takeover_phone(h["url"])
+        try:
+            _wait_editables_pipeline(first, sid, e2e_cdp_daemon)
+            _wait_editables_pipeline(second, sid, e2e_cdp_daemon)
+            first.capture_input_wire()
+            second.capture_input_wire()
+            first.tap_editable(autocomplete="username")
+            old = first.wait_for_proxy(lambda state: state.get("bindingId", 0) > 0)
+            second.tap_editable(type="password")
+            current = second.wait_for_proxy(lambda state: state.get("bindingId", 0) > 0)
+            assert old["bindingId"] != current["bindingId"]
+            first.send_input_message({"type": "insert", "text": "wrong-owner",
+                "targetId": old["targetId"], "focusGen": old["focusGen"], "bindingId": old["bindingId"]})
+            first.page.wait_for_function("() => document.getElementById('status-note').textContent"
+                ".includes('Focus moved; tap the field again')")
+            assert _read_value(sid, e2e_cdp_daemon, "#text-field") == ""
+            assert _read_value(sid, e2e_cdp_daemon, "#pass-field") == ""
+            second.type_text("right-owner")
+            _wait_remote_value(sid, e2e_cdp_daemon, "#pass-field", "right-owner")
+            second.hand_back()
+            second.wait_for_ws_closed()
+            first.wait_for_ws_closed()
+        finally:
+            first.close()
+            second.close()
     finally:
         _cli(["session", "end", sid], e2e_cdp_daemon)
 

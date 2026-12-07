@@ -558,6 +558,7 @@ class TakeoverPhone:
                     active: document.activeElement === el,
                     targetId: el.dataset.targetId || '',
                     focusGen: Number(el.dataset.focusGen) || 0,
+                    bindingId: Number(el.dataset.bindingId) || 0,
                     ringVisible: Boolean(document.getElementById('proxy-focus-ring') &&
                         !document.getElementById('proxy-focus-ring').hidden),
                     type: el.type,
@@ -643,7 +644,7 @@ class TakeoverPhone:
             WebSocket.prototype.send = function(data) {
                 if (typeof data === 'string') {
                     const msg = JSON.parse(data);
-                    if (['tap', 'insert', 'key'].includes(msg.type)) {
+                    if (['tap', 'bind', 'insert', 'key', 'handback', 'decline'].includes(msg.type)) {
                         window.__bwTestSocket = this;
                         window.__bwTestWire.push({type: msg.type, x: msg.x,
                             targetId: msg.targetId, focusGen: msg.focusGen});

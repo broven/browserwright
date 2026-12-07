@@ -18,3 +18,4 @@ reviewer 审本仓库的 diff 时逐条对照。每次返工或事故后，把�
 - When the shown tab is dead but membership is unknown, keep the other watchers but drop the dead tab's picture and hand-back metadata (tell the page `gone`); gap notices are one per gap. (#153 final review)
 - Ids that agents pass back on the command line (handoff ids) must never start with '-' (`secrets.token_urlsafe` can): the CLI parses them as flags. (#153 E2E)
 - Checking that sensitive input never reaches logs must cover every resident CDP bridge (the endpoint's websockets server/client log frame bodies at DEBUG) and browser events echoing the value, not only the direct send path. (#155 review rework)
+- Input-queue regressions must make the focus-establishing tap fail and the accepted text fail separately, and assert that text never lands in the previously focused field and that undelivered input can't be silently handed back; two viewers on one handoff must not share a focus binding. (#155 re-review)

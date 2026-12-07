@@ -27,6 +27,13 @@ class SlowPage:
         self.release = None
         self.inserted = asyncio.Event()
         self.insert_started = asyncio.Event()
+        self.fail_mouse = None
+        self.mouse_gate = None
+        self.mouse_entered = asyncio.Event()
+        self.fail_insert = False
+        self.fail_texts = set()
+        self.focused = "previous-field"
+        self.delivery_focus = []
 
     async def send(self, method, params=None, *, timeout=10):
         params = params or {}
@@ -34,7 +41,10 @@ class SlowPage:
             self.insert_started.set()
             if self.release is not None:
                 await self.release.wait()
+            if self.fail_insert or params["text"] in self.fail_texts:
+                raise RuntimeError("fake insert failure")
             await asyncio.sleep(0.02)
+            self.delivery_focus.append((params["text"], self.focused))
             self.delivered.append(params["text"])
             # Browser metadata changes are observed through the channel; hand
             # back snapshots the shown tab rather than the ledger's anchor.
@@ -43,6 +53,15 @@ class SlowPage:
                 "title": "".join(self.delivered),
             }})
             self.inserted.set()
+        elif method == "Input.dispatchMouseEvent":
+            if params["type"] == "mousePressed":
+                self.mouse_entered.set()
+                if self.mouse_gate is not None:
+                    await self.mouse_gate.wait()
+            if params["type"] == self.fail_mouse:
+                raise RuntimeError("fake focus failure")
+            if params["type"] == "mouseReleased":
+                self.focused = f"field-at-{params['x']}"
         elif method == "Input.dispatchKeyEvent":
             self.keys.append(params)
         elif method == "Page.getFrameTree":
@@ -102,7 +121,7 @@ async def takeover():
             f"ws://127.0.0.1:{server.port}/h/{handoff.id}/ws", proxy=None,
         ) as ws:
             tab = await receive(ws, lambda msg: msg.get("type") == "tab")
-            binding = {"targetId": tab["targetId"], "focusGen": tab.get("focusGen", 0)}
+            binding = await request_binding(ws, {"targetId": tab["targetId"], "focusGen": tab.get("focusGen", 0)}, 1)
             yield server, registry, handoff, ws, pages, tabs, binding
     finally:
         await server.stop()
@@ -115,6 +134,13 @@ async def receive(ws, predicate, timeout=5):
             msg = json.loads(await ws.recv())
             if predicate(msg):
                 return msg
+
+
+async def request_binding(ws, context, request_id):
+    await ws.send(json.dumps({"type": "bind", "requestId": request_id,
+        "targetId": context["targetId"], "focusGen": context["focusGen"]}))
+    result = await receive(ws, lambda msg: msg.get("type") == "binding" and msg.get("requestId") == request_id)
+    return {"targetId": result["targetId"], "focusGen": result["focusGen"], "bindingId": result["bindingId"]}
 
 
 @pytest.mark.parametrize("action,state", [("handback", "handed_back"), ("decline", "declined")])
@@ -164,7 +190,8 @@ async def test_old_proxy_binding_cannot_insert_or_press_keys_in_a_new_focus_gene
         assert shown.keys == []
         assert fresh["focusGen"] > binding["focusGen"]
         error = await receive(ws, lambda msg: msg.get("type") == "error")
-        assert error["message"] == "Tab changed, tap the field again"
+        assert error["message"] == "Focus moved; tap the field again"
+        fresh = await request_binding(ws, fresh, 2)
         await ws.send(json.dumps({"type": "insert", "text": "fresh", **fresh}))
         await asyncio.wait_for(shown.inserted.wait(), 1)
         assert shown.delivered == ["fresh"]
@@ -179,8 +206,8 @@ async def test_retired_focus_does_not_block_new_tab_input_or_handback():
         tabs.append({"targetId": "b", "url": "https://example.test/b", "title": "B"})
         await server.live_views.get(_handoff.id).refresh_tabs()
         tab = await receive(ws, lambda msg: msg.get("type") == "tab" and msg["targetId"] == "b")
-        await ws.send(json.dumps({"type": "insert", "text": "fresh",
-            "targetId": "b", "focusGen": tab["focusGen"]}))
+        fresh = await request_binding(ws, {"targetId": "b", "focusGen": tab["focusGen"]}, 2)
+        await ws.send(json.dumps({"type": "insert", "text": "fresh", **fresh}))
         await asyncio.wait_for(pages["b"].inserted.wait(), 1)
         assert old_page.delivered == []
         assert pages["b"].delivered == ["fresh"]
@@ -199,6 +226,9 @@ async def test_withdrawn_shown_tab_retires_its_input_without_waiting_for_a_heal(
         tabs.clear()
         with pytest.raises(ValueError):
             await live.switch_to_session_tab("a")
+        await ws.send(json.dumps({"type": "handback"}))
+        await receive(ws, lambda msg: msg.get("code") == "undelivered_input", timeout=1)
+        assert handoff.state == "pending"
         await ws.send(json.dumps({"type": "handback"}))
         await receive(ws, lambda msg: msg.get("state") == "handed_back", timeout=1)
         assert old_page.delivered == []

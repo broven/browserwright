@@ -517,7 +517,10 @@ async def test_takeover_ws_tap_navigate_switch_popup_dialog_and_gate(caplog):
                 # 1. Tap on current tab -> mouseMoved, mousePressed, mouseReleased
                 await ws.send(json.dumps({
                     "type": "tap", "x": 120.5, "y": 240.0, "targetId": "t-1", "focusGen": focus_gen,
+                    "requestId": 1,
                 }))
+                binding = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                assert binding["type"] == "binding" and binding["requestId"] == 1
                 await asyncio.sleep(0.08)
                 mouse_calls = [
                     p for m, p in ch1.sent if m == "Input.dispatchMouseEvent"
@@ -536,7 +539,7 @@ async def test_takeover_ws_tap_navigate_switch_popup_dialog_and_gate(caplog):
                     "type": "tap", "x": 50, "y": 50, "targetId": "t-stale", "focusGen": focus_gen,
                 }))
                 stale = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
-                assert stale["code"] == "stale_input"
+                assert stale["code"] == "focus_moved"
                 await asyncio.sleep(0.05)
                 assert len(ch1.sent) == before_len
 

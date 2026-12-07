@@ -308,6 +308,7 @@ class TakeoverServer:
         self.register_ws_handler("handback", self._on_ws_handback)
         self.register_ws_handler("decline", self._on_ws_decline)
         self.register_ws_handler("tap", self._on_ws_tap)
+        self.register_ws_handler("bind", self._on_ws_bind)
         self.register_ws_handler("insert", self._on_ws_insert)
         self.register_ws_handler("key", self._on_ws_key)
         self.register_ws_handler("switch", self._on_ws_switch)
@@ -974,6 +975,12 @@ class TakeoverServer:
             if not drained:
                 await self._input_busy(conn)
                 return
+            if not decline and not lv.confirm_undelivered_handback():
+                await conn.send(json.dumps({
+                    "type": "error", "code": "undelivered_input",
+                    "message": "Some input didn't reach the page — check it, then hand back again",
+                }))
+                return
             # Keep admission frozen through the registry's final URL/title read.
             await finish()
 
@@ -985,7 +992,7 @@ class TakeoverServer:
         }))
 
     async def _bound_input_view(
-        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection,
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection, *, require_binding: bool = False,
     ) -> HandoffLiveView | None:
         lv = self._live_views.get(h.id) if self._live_views is not None else None
         if lv is None:
@@ -995,10 +1002,26 @@ class TakeoverServer:
             }))
             return None
         target_id, focus_gen = msg.get("targetId"), msg.get("focusGen")
-        if not lv.matches_input_focus(target_id, focus_gen):
-            await conn.send(json.dumps(stale_input_payload(target_id, focus_gen)))
+        if (
+            not lv.matches_input_focus(target_id, focus_gen)
+            or (require_binding and not lv.matches_binding(conn, msg.get("bindingId"), target_id, focus_gen))
+        ):
+            if require_binding:
+                lv.record_rejected_input(conn, msg.get("bindingId"))
+            await conn.send(json.dumps(stale_input_payload(
+                target_id, focus_gen, msg.get("bindingId"), msg.get("requestId"),
+            )))
             return None
         return lv
+
+    async def _on_ws_bind(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection,
+    ) -> None:
+        lv = await self._bound_input_view(h, msg, conn)
+        if lv is None:
+            return
+        if not lv.request_binding(conn, msg["targetId"], msg["focusGen"], msg.get("requestId")):
+            await self._input_busy(conn)
 
     async def _on_ws_tap(
         self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
@@ -1025,7 +1048,8 @@ class TakeoverServer:
         lv = await self._bound_input_view(h, msg, conn)
         if lv is None:
             return
-        if not lv.dispatch_tap(float(x), float(y), target_id, msg["focusGen"]):
+        if not lv.dispatch_tap(float(x), float(y), target_id, msg["focusGen"],
+                               owner=conn, request_id=msg.get("requestId")):
             await self._input_busy(conn)
 
     async def _on_ws_insert(
@@ -1044,10 +1068,11 @@ class TakeoverServer:
                 "message": "insert requires non-empty text",
             }))
             return
-        lv = await self._bound_input_view(h, msg, conn)
+        lv = await self._bound_input_view(h, msg, conn, require_binding=True)
         if lv is None:
             return
-        if not lv.enqueue_insert(text, target_id=msg["targetId"], focus_gen=msg["focusGen"]):
+        if not lv.enqueue_insert(text, target_id=msg["targetId"], focus_gen=msg["focusGen"],
+                                 binding_id=msg["bindingId"], owner=conn):
             await self._input_busy(conn)
 
     async def _on_ws_key(
@@ -1069,10 +1094,11 @@ class TakeoverServer:
                 "message": "shift must be a boolean",
             }))
             return
-        lv = await self._bound_input_view(h, msg, conn)
+        lv = await self._bound_input_view(h, msg, conn, require_binding=True)
         if lv is None:
             return
-        if not lv.enqueue_key(key, shift, target_id=msg["targetId"], focus_gen=msg["focusGen"]):
+        if not lv.enqueue_key(key, shift, target_id=msg["targetId"], focus_gen=msg["focusGen"],
+                              binding_id=msg["bindingId"], owner=conn):
             await self._input_busy(conn)
 
     async def _on_ws_switch(
