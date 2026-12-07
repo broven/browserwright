@@ -203,6 +203,7 @@ class HandoffLiveView:
         self._dialog_seq = 0
         self._started = False
         self._streaming = False
+        self._gap_announced = False
         self._stopped = False
 
     @property
@@ -725,9 +726,20 @@ class HandoffLiveView:
                         self.handoff_id,
                         type(e).__name__,
                     )
-                    # Unknown is not "empty": closing watchers now would lose
-                    # their dialogs. Leave everything to the next poll.
+                    # Unknown is not "empty": keep other watchers (and their
+                    # dialogs) for the next poll, but the dead tab's picture
+                    # and metadata must go now (hand-back must not report it).
+                    self._target_id = ""
+                    self._tab_url = ""
+                    self._tab_title = ""
                     self._tab_poll_wake.set()
+                    self._broadcast_control(json.dumps({
+                        "type": "tab",
+                        "targetId": "",
+                        "url": "",
+                        "title": "",
+                        "gone": True,
+                    }))
                     return
                 raw_tabs = [t for t in raw_tabs if t["targetId"] != dead_tid]
                 self._tabs = list(raw_tabs)
@@ -1146,6 +1158,8 @@ class HandoffLiveView:
 
     def _set_streaming(self, active: bool) -> None:
         self._streaming = active
+        if active:
+            self._gap_announced = False
 
     def _revoke_shown_locked(self) -> None:
         """Withdraw input from the shown tab without awaiting anything.
@@ -1168,7 +1182,9 @@ class HandoffLiveView:
         no frames, so silence alone proves nothing. Normal switches don't
         need it (their `tab` message starts the countdown).
         """
-        if not self._stopped:
+        if not self._stopped and not self._gap_announced:
+            # One notice per gap; cleared when a stream starts again.
+            self._gap_announced = True
             # A frame still queued for a slow viewer predates the gap; sending
             # it after this notice would read as "the stream came back".
             for viewer in list(self._viewers):

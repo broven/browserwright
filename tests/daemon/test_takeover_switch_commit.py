@@ -730,3 +730,39 @@ async def test_failed_query_after_the_shown_tab_dies_keeps_other_watchers_and_di
         assert ("Page.handleJavaScriptDialog", {"accept": True, "promptText": "ok"}) in a.sent
     finally:
         await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_shown_tab_dying_with_a_failed_query_clears_it_and_tells_the_page():
+    workspace = await Workspace().start()
+    try:
+        live = workspace.live
+        live._tab_poll_task.cancel()
+
+        async def failing(session):
+            raise asyncio.TimeoutError()
+
+        live._list_tabs = failing
+        await live._handle_shown_target_gone(live._channel_gen)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert live.target_id == "" and live.tab_url == "", "dead tab kept as hand-back result"
+        assert any(m.get("type") == "tab" and m.get("gone") for m in workspace.viewer.messages)
+        assert not workspace.channels["b"].closed, "other watchers must survive"
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_one_gap_notice_per_gap():
+    workspace = await Workspace().start()
+    try:
+        live = workspace.live
+        live._announce_stream_gap()
+        live._revoke_shown_locked()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gaps = [m for m in workspace.viewer.messages if m.get("type") == "stream"]
+        assert len(gaps) == 1, gaps
+    finally:
+        await workspace.close()
