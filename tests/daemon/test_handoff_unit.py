@@ -233,6 +233,63 @@ def test_launchagent_carries_takeover_flags(tmp_path, monkeypatch):
     assert parsed["takeover_public_url"] == "https://bw.tail.ts.net"
 
 
+def test_systemd_unit_carries_takeover_flags(tmp_path, monkeypatch):
+    from browserwright.daemon import systemd_unit
+
+    monkeypatch.setattr(systemd_unit, "resolve_daemon_bin", lambda: "/usr/local/bin/browserwright-daemon")
+    monkeypatch.setattr(systemd_unit, "require_linux", lambda _verb: None)
+    monkeypatch.setattr(systemd_unit, "unit_dir", lambda: tmp_path)
+    monkeypatch.setattr(systemd_unit, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(systemd_unit, "systemctl", lambda *_args: (0, "", ""))
+
+    unit_text = systemd_unit.build_unit(
+        extension_port=19989,
+        facade_host="100.64.0.2",
+        facade_port=19990,
+        takeover_port=19991,
+        takeover_host="100.64.0.2",
+        takeover_public_url="https://bw.tail.ts.net",
+    )
+    unit_file = tmp_path / "sample.service"
+    unit_file.write_text(unit_text, encoding="utf-8")
+    parsed = systemd_unit.unit_serve_args(unit_file)
+    assert parsed["takeover_port"] == 19991
+    assert parsed["takeover_host"] == "100.64.0.2"
+    assert parsed["takeover_public_url"] == "https://bw.tail.ts.net"
+
+    # Initial install with takeover flags
+    first = systemd_unit.install(
+        extension_port=19989,
+        facade_port=19990,
+        takeover_port=20111,
+        takeover_host="100.64.0.9",
+        takeover_public_url="https://bw-dev.tail.ts.net",
+    )
+    assert first["takeover_port"] == 20111
+    assert first["takeover_host"] == "100.64.0.9"
+    assert first["takeover_public_url"] == "https://bw-dev.tail.ts.net"
+
+    # Re-install with --force and no takeover flags carries them forward
+    second = systemd_unit.install(extension_port=None, force=True)
+    assert second["takeover_port"] == 20111
+    assert second["takeover_host"] == "100.64.0.9"
+    assert second["takeover_public_url"] == "https://bw-dev.tail.ts.net"
+    assert second["carried_from_previous_unit"]["takeover_port"] == 20111
+    assert second["carried_from_previous_unit"]["takeover_host"] == "100.64.0.9"
+    assert second["carried_from_previous_unit"]["takeover_public_url"] == "https://bw-dev.tail.ts.net"
+
+    # Empty string resets takeover_host / takeover_public_url
+    third = systemd_unit.install(
+        extension_port=None,
+        takeover_host="",
+        takeover_public_url="",
+        force=True,
+    )
+    assert third["takeover_host"] is None
+    assert third["takeover_public_url"] is None
+    assert third["takeover_port"] == 20111
+
+
 # ---- 3. Errors & skill doc -------------------------------------------------
 
 
