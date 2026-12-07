@@ -16,6 +16,7 @@ drops, we mark CLOSING and signal up; the caller decides what comes next.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -133,6 +134,12 @@ class Upstream(Protocol):
         self, session_id: str, target_id: str,
     ) -> TargetOwnership: ...
 
+    #: Attribute a target created by a downstream CDP client (such as
+    #: Playwright's ``context.new_page()`` on the raw-CDP ``/cdp`` passthrough)
+    #: to this session's adapter. No-op on adapters whose membership lives in
+    #: Chrome (extension tab group) or spans the whole browser (cdp --create).
+    def note_owned_target(self, target_id: str) -> None: ...
+
     async def current_page(self, session_id: str | None = None) -> dict: ...
 
     async def attach_active(self, *, session_id: str | None = None,
@@ -219,6 +226,11 @@ class CdpUpstream:
         self._current_target_id: str | None = None
         self._target_sessions: dict[str, str] = {}
         self._target_info: dict[str, dict] = {}
+        # Attach-owned sessions share the external browser with the user and
+        # sibling sessions (ADR-0017), so they track the exact targets they
+        # created (and transitive popups opened from them) in memory. Unused
+        # for create-owned sessions, which own the entire browser instance.
+        self._owned_targets: set[str] = set()
         self._userscripts: dict[str, dict] = {}
         self._state = state
         # The endpoint this adapter resolves on open. For a per-session
@@ -271,6 +283,103 @@ class CdpUpstream:
     @property
     def is_open(self) -> bool:
         return self._ws is not None
+
+    @property
+    def _scopes_targets(self) -> bool:
+        """Whether this adapter scopes tabs to an in-memory owned set.
+
+        Attach-owned sessions share the external browser (ADR-0017) and own
+        only the targets they opened plus transitive popups. Create-owned
+        sessions own the entire browser instance.
+        """
+        return not self.owns_browser
+
+    def note_owned_target(self, target_id: str) -> None:
+        """Record a target created by this session (adapter or /cdp passthrough)."""
+        if self._scopes_targets and isinstance(target_id, str) and target_id:
+            self._owned_targets.add(target_id)
+
+    def _note_target_info_event(self, info: object) -> None:
+        """Adopt popups opened by any target already owned by this session."""
+        if not self._scopes_targets or not isinstance(info, dict):
+            return
+        tid = info.get("targetId")
+        opener = info.get("openerId")
+        if (isinstance(tid, str) and tid
+                and isinstance(opener, str) and opener in self._owned_targets):
+            self._owned_targets.add(tid)
+
+    def _absorb_owned_popups(self, target_infos: list[dict]) -> None:
+        """Transitively add live targets whose openerId chain leads to an
+        owned target. Handles missed/reordered events and daemon-restart
+        reseeding alike."""
+        if not self._scopes_targets or not self._owned_targets:
+            return
+        changed = True
+        while changed:
+            changed = False
+            for raw in target_infos:
+                if not isinstance(raw, dict):
+                    continue
+                tid = raw.get("targetId")
+                opener = raw.get("openerId")
+                if (isinstance(tid, str) and tid
+                        and tid not in self._owned_targets
+                        and isinstance(opener, str)
+                        and opener in self._owned_targets):
+                    self._owned_targets.add(tid)
+                    changed = True
+
+    def _ledger_seed_target_id(self) -> str | None:
+        """Read ``runtime.current_target_id`` from the ledger as a best-effort
+        reseed anchor after a daemon restart (ADR-0017)."""
+        if self.session_id is None:
+            return None
+        try:
+            from ... import session_registry
+            record = session_registry.get(self.session_id)
+            if isinstance(record, dict):
+                tid = (record.get("runtime") or {}).get("current_target_id")
+                if isinstance(tid, str) and tid:
+                    return tid
+        except Exception as e:  # noqa: BLE001 — best-effort reseed
+            logger.warning("reseed(%s): ledger read failed: %r",
+                           self.session_id, e)
+        return None
+
+    async def _reseed_owned_targets(self) -> None:
+        """Reconcile and reseed the in-memory owned set when opening an attach
+        upstream (ADR-0017).
+
+        The owned set lives in memory only — no new durable ledger list is
+        maintained. After a daemon restart, reseed from the ledger's
+        ``runtime.current_target_id`` if that target is still alive, and add
+        live targets whose ``openerId`` chain leads back to it.
+        """
+        if not self._scopes_targets:
+            return
+        seed = self._ledger_seed_target_id()
+        if seed is None and not self._owned_targets:
+            return
+        try:
+            result = self._result(
+                await self.send_command("Target.getTargets", {}))
+        except Exception as e:  # noqa: BLE001 — best-effort reseed
+            logger.warning("reseed(%s): Target.getTargets failed: %r",
+                           self.session_id, e)
+            return
+        raw_infos = [
+            raw for raw in result.get("targetInfos", [])
+            if isinstance(raw, dict)
+        ]
+        live_ids = {
+            raw["targetId"] for raw in raw_infos
+            if isinstance(raw.get("targetId"), str)
+        }
+        self._owned_targets &= live_ids
+        if seed is not None and seed in live_ids:
+            self._owned_targets.add(seed)
+        self._absorb_owned_popups(raw_infos)
 
     def attach(self, router: "Router") -> None:
         current = router.upstream
@@ -394,6 +503,8 @@ class CdpUpstream:
                     "Target.setDiscoverTargets", {"discover": True})
             except Exception as e:
                 logger.warning("setDiscoverTargets failed: %r", e)
+            if self._scopes_targets:
+                await self._reseed_owned_targets()
 
     async def _launch_browser(self) -> None:
         """Launch the Chrome a ``--create`` session owns: a dedicated process
@@ -528,6 +639,7 @@ class CdpUpstream:
         target_id = created.get("targetId")
         if not isinstance(target_id, str):
             raise RuntimeError(f"Target.createTarget returned {created!r}")
+        self.note_owned_target(target_id)
         attached = self._result(await self.send_command(
             "Target.attachToTarget", {"targetId": target_id, "flatten": True}))
         upstream_sid = attached.get("sessionId")
@@ -556,12 +668,19 @@ class CdpUpstream:
 
     async def list_tabs(self, session_id: str | None = None) -> list[dict]:
         result = self._result(await self.send_command("Target.getTargets", {}))
+        raw_infos = [
+            raw for raw in result.get("targetInfos", [])
+            if isinstance(raw, dict)
+        ]
+        self._absorb_owned_popups(raw_infos)
         tabs: list[dict] = []
-        for raw in result.get("targetInfos", []):
-            if not isinstance(raw, dict) or raw.get("type") != "page":
+        for raw in raw_infos:
+            if raw.get("type") != "page":
                 continue
             target_id = raw.get("targetId")
             if not isinstance(target_id, str):
+                continue
+            if self._scopes_targets and target_id not in self._owned_targets:
                 continue
             tab = dict(raw)
             tab.update({
@@ -578,27 +697,44 @@ class CdpUpstream:
 
     async def get_targets(self, params: dict,
                           session_id: str | None = None) -> dict:
-        """Return Chrome's native ``Target.getTargets`` response envelope.
+        """Return Chrome's native ``Target.getTargets`` response envelope,
+        scoped to owned targets for attach-owned sessions (ADR-0017).
 
-        Raw-CDP is a compatibility boundary: unlike the high-level
-        ``list_tabs`` helper, this path must preserve request filters, every
-        target type, and every response field exactly as Chrome returned it.
-        ``session_id`` is intentionally unused. CDP scopes each session at its
-        per-session browser connection. Env uses the daemon's shared browser
-        connection, but session creation admits only one env session per
-        daemon, so that connection is still the sole env session's workspace.
+        Create-owned sessions own the entire browser instance and preserve
+        every target type and field verbatim. Attach-owned sessions share the
+        external browser and filter ``targetInfos`` to targets in this
+        session's owned set (tabs it opened + transitive popups) so sibling
+        sessions and the user's tabs stay mutually invisible.
         """
-        return await self.send_command("Target.getTargets", params)
+        envelope = await self.send_command("Target.getTargets", params)
+        if not self._scopes_targets or not isinstance(envelope, dict):
+            return envelope
+        result = envelope.get("result")
+        if not isinstance(result, dict):
+            return envelope
+        raw_infos = result.get("targetInfos")
+        if not isinstance(raw_infos, list):
+            return envelope
+        dict_infos = [raw for raw in raw_infos if isinstance(raw, dict)]
+        self._absorb_owned_popups(dict_infos)
+        filtered = [
+            raw for raw in raw_infos
+            if isinstance(raw, dict)
+            and raw.get("targetId") in self._owned_targets
+        ]
+        return {**envelope, "result": {**result, "targetInfos": filtered}}
 
     async def target_belongs_to_session(
         self, session_id: str, target_id: str,
     ) -> bool:
-        """Authorize at the raw-CDP browser-instance boundary.
+        """Authorize a target against this session's workspace boundary.
 
-        CDP has a per-session connection. Env relies on the atomic
-        one-env-session-per-daemon creation invariant before using its shared
-        connection as the same boundary.
+        Create-owned sessions own the whole browser instance (always True).
+        Attach-owned sessions share the external browser and authorize only
+        targets in this adapter's owned set (ADR-0017).
         """
+        if self._scopes_targets:
+            return target_id in self._owned_targets
         return True
 
     async def current_page(self, session_id: str | None = None) -> dict:
@@ -622,7 +758,9 @@ class CdpUpstream:
                     "groupId": -1,
                 }
         if (self._current_target_id is not None
-                and self._current_target_id in self._target_sessions):
+                and self._current_target_id in self._target_sessions
+                and (not self._scopes_targets
+                     or self._current_target_id in self._owned_targets)):
             target_id = self._current_target_id
             meta = self._target_info.get(target_id) or {}
             return {
@@ -641,6 +779,11 @@ class CdpUpstream:
         # uncertainty rather than inventing a page, so let it propagate and
         # reserve open_tab for a *confirmed* empty browser.
         tabs = await self.list_tabs(session_id)
+        if self._scopes_targets:
+            # Explicit defense in depth (ADR-0017): an attach-owned session
+            # never adopts an unowned tab even if list_tabs is overridden.
+            tabs = [tab for tab in tabs
+                    if tab.get("targetId") in self._owned_targets]
         current = next((tab for tab in tabs
                         if tab["targetId"] == self._current_target_id), None)
         if current is None:
@@ -685,6 +828,7 @@ class CdpUpstream:
             raise RuntimeError(f"Target.closeTarget refused {target_id!r}")
         self._target_sessions.pop(target_id, None)
         self._target_info.pop(target_id, None)
+        self._owned_targets.discard(target_id)
         if self._current_target_id == target_id:
             self._current_target_id = None
         return {"ok": True, "tabId": None}
@@ -717,26 +861,212 @@ class CdpUpstream:
 
     async def end_session(self, session_id: str, *,
                           deadline: float | None = None) -> dict:
-        """Apply the owner rule to the browser: kill it only if we launched it.
+        """Apply the owner rule to the browser and session tabs (ADR-0017).
 
-        The workspace of a raw-CDP session is the browser instance, so there
-        are no tabs to close one by one. A create-owned adapter terminates its
-        Chrome here — before any cancellable await, so a budget miss further
-        up can lose notifications but never leak the process. An attach-owned
-        adapter owns no pid and this is a no-op: the external browser keeps
-        running. Closing the connection itself is the owning context's job
-        (``UpstreamContext.end_session``).
+        - Create-owned (``owns_browser=True``): the workspace is the browser
+          instance, so terminate our launched Chrome here — before any
+          cancellable await, so a budget miss further up can never leak the
+          process.
+        - Attach-owned (``owns_browser=False``): never kill or close the
+          external browser. Close only the targets owned by this session
+          (``Target.closeTarget``), bounded by ``deadline``, leaving the
+          browser, user tabs, and sibling sessions running. Closing our own
+          websocket is the owning context's job
+          (``UpstreamContext.end_session``).
         """
-        if not self._kill_browser():
-            raise RuntimeError(
-                f"could not terminate cdp Chrome for session {session_id!r}")
+        if self.owns_browser:
+            if not self._kill_browser():
+                raise RuntimeError(
+                    f"could not terminate cdp Chrome for session {session_id!r}")
+            return {
+                "ok": True,
+                "partial": False,
+                "timedOut": False,
+                "closed": [],
+                "failed": [],
+                "unknown": [],
+                "kept": [],
+                "backend": self.backend_name,
+            }
+
+        def budget_left() -> float | None:
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.monotonic())
+
+        seed = self._ledger_seed_target_id()
+        if not self._owned_targets and seed is None:
+            return {
+                "ok": True,
+                "partial": False,
+                "timedOut": False,
+                "closed": [],
+                "failed": [],
+                "unknown": [],
+                "kept": [],
+                "backend": self.backend_name,
+            }
+
+        opened_for_teardown = False
+        if self._ws is None and self._cfg is not None:
+            remaining = budget_left()
+            if remaining is not None and remaining <= 0:
+                pending = sorted(self._owned_targets | ({seed} if seed else set()))
+                return {
+                    "ok": False,
+                    "partial": True,
+                    "timedOut": True,
+                    "closed": [],
+                    "failed": pending,
+                    "unknown": pending,
+                    "kept": [],
+                    "backend": self.backend_name,
+                }
+            try:
+                open_timeout = (min(10.0, remaining)
+                                if remaining is not None else 10.0)
+                await self.open(timeout=open_timeout)
+                opened_for_teardown = True
+            except asyncio.TimeoutError:
+                pending = sorted(self._owned_targets | ({seed} if seed else set()))
+                return {
+                    "ok": False,
+                    "partial": True,
+                    "timedOut": True,
+                    "closed": [],
+                    "failed": pending,
+                    "unknown": pending,
+                    "kept": [],
+                    "backend": self.backend_name,
+                }
+            except Exception as e:  # noqa: BLE001 — external browser already gone
+                logger.info(
+                    "end_session(%s): external browser unreachable (%r); "
+                    "no attached tabs to close", session_id, e)
+                self._owned_targets.clear()
+                return {
+                    "ok": True,
+                    "partial": False,
+                    "timedOut": False,
+                    "closed": [],
+                    "failed": [],
+                    "unknown": [],
+                    "kept": [],
+                    "backend": self.backend_name,
+                }
+
+        closed: list[str] = []
+        failed: list[str] = []
+        unknown: list[str] = []
+        timed_out = False
+        try:
+            targets_to_close = sorted(self._owned_targets)
+            if targets_to_close:
+                remaining = budget_left()
+                if remaining is not None and remaining <= 0:
+                    return {
+                        "ok": False,
+                        "partial": True,
+                        "timedOut": True,
+                        "closed": [],
+                        "failed": targets_to_close,
+                        "unknown": targets_to_close,
+                        "kept": [],
+                        "backend": self.backend_name,
+                    }
+                # Absorb any last-instant popups and drop targets already closed.
+                try:
+                    enum_timeout = (5.0 if remaining is None
+                                    else min(5.0, remaining))
+                    enum_res = self._result(await self.send_command(
+                        "Target.getTargets", {}, timeout=enum_timeout))
+                    raw_infos = [
+                        raw for raw in enum_res.get("targetInfos", [])
+                        if isinstance(raw, dict)
+                    ]
+                    self._absorb_owned_popups(raw_infos)
+                    live_ids = {
+                        raw["targetId"] for raw in raw_infos
+                        if isinstance(raw.get("targetId"), str)
+                    }
+                    self._owned_targets &= live_ids
+                    targets_to_close = sorted(self._owned_targets)
+                except asyncio.TimeoutError:
+                    return {
+                        "ok": False,
+                        "partial": True,
+                        "timedOut": True,
+                        "closed": [],
+                        "failed": targets_to_close,
+                        "unknown": targets_to_close,
+                        "kept": [],
+                        "backend": self.backend_name,
+                    }
+                except Exception as e:  # noqa: BLE001 — fall back to known set
+                    logger.debug(
+                        "end_session(%s): popup refresh skipped: %r",
+                        session_id, e)
+
+            for idx, target_id in enumerate(targets_to_close):
+                remaining = budget_left()
+                if remaining is not None and remaining <= 0:
+                    timed_out = True
+                    leftover = targets_to_close[idx:]
+                    failed.extend(leftover)
+                    unknown.extend(leftover)
+                    break
+                close_timeout = (5.0 if remaining is None
+                                 else min(5.0, remaining))
+                try:
+                    envelope = await self.send_command(
+                        "Target.closeTarget",
+                        {"targetId": target_id},
+                        timeout=close_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    leftover = targets_to_close[idx:]
+                    failed.extend(leftover)
+                    unknown.extend(leftover)
+                    break
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        "end_session(%s): closeTarget %s failed: %r",
+                        session_id, target_id, e)
+                    leftover = targets_to_close[idx:]
+                    failed.extend(leftover)
+                    unknown.extend(leftover)
+                    break
+                if isinstance(envelope, dict) and envelope.get("error"):
+                    err = envelope["error"]
+                    msg = (err.get("message", "")
+                           if isinstance(err, dict) else str(err))
+                    if "No target with given id" in msg:
+                        self._forget_target(target_id)
+                        continue
+                    failed.append(target_id)
+                    unknown.append(target_id)
+                    continue
+                res = (envelope.get("result")
+                       if isinstance(envelope, dict) else None)
+                if isinstance(res, dict) and res.get("success") is False:
+                    failed.append(target_id)
+                    continue
+                closed.append(target_id)
+                self._forget_target(target_id)
+        finally:
+            if opened_for_teardown:
+                with contextlib.suppress(Exception):
+                    await self.close(reason="end_session")
+
+        ok = not failed and not timed_out
         return {
-            "ok": True,
-            "partial": False,
-            "timedOut": False,
-            "closed": [],
-            "failed": [],
-            "unknown": [],
+            "ok": ok,
+            "partial": not ok,
+            "timedOut": timed_out,
+            "closed": closed,
+            "failed": failed,
+            "unknown": unknown,
             "kept": [],
             "backend": self.backend_name,
         }
@@ -785,6 +1115,7 @@ class CdpUpstream:
         """
         upstream_sid = self._target_sessions.pop(target_id, None)
         self._target_info.pop(target_id, None)
+        self._owned_targets.discard(target_id)
         if self._current_target_id == target_id:
             self._current_target_id = None
         if upstream_sid is None:
@@ -1044,8 +1375,14 @@ class CdpUpstream:
                     # go away without passing through close_tab — the user
                     # closes it, or Playwright calls page.close() — and these
                     # caches would otherwise keep answering with a target that
-                    # is gone.
-                    if parsed.get("method") == "Target.targetDestroyed":
+                    # is gone. For attach-owned sessions we also track popups
+                    # whose openerId is already owned by this session.
+                    method = parsed.get("method")
+                    if method in ("Target.targetCreated",
+                                  "Target.targetInfoChanged"):
+                        self._note_target_info_event(
+                            (parsed.get("params") or {}).get("targetInfo"))
+                    elif method == "Target.targetDestroyed":
                         tid = (parsed.get("params") or {}).get("targetId")
                         if isinstance(tid, str):
                             self._forget_target(tid)

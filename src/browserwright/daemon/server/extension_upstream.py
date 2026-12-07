@@ -1281,6 +1281,10 @@ class ExtensionUpstream:
         _group_id, members = await self._group_member_tabs(session_id)
         return tab_id in set(members)
 
+    def note_owned_target(self, target_id: str) -> None:
+        """Extension ownership is Chrome's live tab group, not an adapter set."""
+        return None
+
     async def current_page(self, session_id: str | None = None) -> dict:
         infos = await self.scoped_target_infos(session_id)
         if not infos:

@@ -36,8 +36,9 @@ def _ctx(backend, *, cfg=None, session_id=None):
 
     return UpstreamContext(
         backend=backend, state=DaemonState(backend), router=_Router(),
-        holder=SimpleNamespace(upstream=SimpleNamespace(cfg=cfg),
-                               ensure_open=_ensure_open),
+        holder=SimpleNamespace(
+            upstream=SimpleNamespace(cfg=cfg, note_owned_target=lambda _tid: None),
+            ensure_open=_ensure_open),
         session_id=session_id)
 
 

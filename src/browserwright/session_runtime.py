@@ -200,9 +200,11 @@ def session_tabs(sess, *, include_internal: bool = True) -> list[dict]:
     """The session's page targets ``[{targetId, url, title, attached}]``.
 
     Unified across backends: the daemon scopes ``Target.getTargets`` to the
-    session's browser (extension = the session's tab group; cdp/env = the
-    daemon-owned Chrome). ``[]`` when the session has no tabs — a legitimate
-    state, not an error. ``include_internal=False`` filters chrome:// et al.
+    session's workspace (extension = the session's tab group; cdp --create =
+    the daemon-owned Chrome; cdp --attach = targets this session opened plus
+    their transitive popups, ADR-0017). ``[]`` when the session has no tabs —
+    a legitimate state, not an error. ``include_internal=False`` filters
+    chrome:// et al.
     """
     res = sess.cdp.send("Target.getTargets")
     out: list[dict] = []
@@ -381,7 +383,11 @@ def resolve_current_target(sess) -> dict:
             if t["targetId"] == recovered:
                 return {**t, "accuracy": "exact"}
         return {"targetId": recovered, "accuracy": "exact"}
-    # 3. Any existing real tab of the session.
+    # 3. Any existing real tab already owned by this session.
+    # The daemon scopes `Target.getTargets` to tabs this session owns (tab
+    # group on extension, browser instance on cdp --create, owned-target set on
+    # cdp --attach — ADR-0017), so `session_tabs` never returns unowned tabs
+    # from the user or a sibling session.
     tabs = session_tabs(sess, include_internal=False)
     if tabs:
         bind_target(sess, tabs[0]["targetId"])
