@@ -1044,4 +1044,3 @@ def takeover_phone(cft_binary):
         yield pool
     finally:
         pool.close()
-
