@@ -272,7 +272,9 @@ class HandoffRegistry:
             return existing, False, self._session_gen.get(session_id, 0)
 
         now = time.time()
-        hid = secrets.token_urlsafe(16)
+        # The id is a CLI positional (`handoff wait <id>`): a leading '-'
+        # would be parsed as a flag, so it always starts with a letter.
+        hid = "h" + secrets.token_urlsafe(16)
         h = Handoff(
             id=hid,
             session_id=session_id,

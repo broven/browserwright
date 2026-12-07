@@ -16,3 +16,4 @@ reviewer 审本仓库的 diff 时逐条对照。每次返工或事故后，把�
 - E2E daemons must not inherit the user's `XDG_CONFIG_HOME`: it holds the real Bark endpoint (`notifyuser/endpoint`), so every test handoff pushed to the user's phone. (#153 incident)
 - Test a same-tab re-select through the phone's public entry (`switch_to_session_tab`), not only the internal attach; after rejecting a tab, check both that it gets no input and that the healed tab really receives `Page.startScreencast`. Withdrawing the shown tab goes through one helper (`_revoke_shown_locked`) that also clears the stream flag. (#153 final review)
 - When the shown tab is dead but membership is unknown, keep the other watchers but drop the dead tab's picture and hand-back metadata (tell the page `gone`); gap notices are one per gap. (#153 final review)
+- Ids that agents pass back on the command line (handoff ids) must never start with '-' (`secrets.token_urlsafe` can): the CLI parses them as flags. (#153 E2E)
