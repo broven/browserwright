@@ -103,6 +103,49 @@ the port and fix, and never silently falls back to another port.
   to `>= INFO` so DEBUG frame dumps never log message payloads; control frame
   logging records `type` only.
 
+### 4b. Live screencast view and `Upstream.open_page_channel` (#159, slice 2b)
+
+- **Backend-agnostic page channel (ADR-0003):** `Upstream.open_page_channel(session_id, target_id) -> PageChannel`
+  is the single way the takeover subsystem speaks CDP to a session tab
+  (`send(method, params)`, `subscribe(callback) -> unsubscribe`, `close()`).
+  - `CdpUpstream` opens its own daemon-owned `Target.attachToTarget{flatten:true}`
+    session (separate from Playwright's), dispatches frames bearing that
+    `sessionId` exclusively to channel subscribers in `_reader_loop` (never
+    forwarding them to `Router` or downstream clients), and sends best-effort
+    `Page.stopScreencast` + `Target.detachFromTarget` on `close()`.
+  - `ExtensionUpstream` maps `target_id` to Chrome `tabId`, routes `send()` via
+    `relay.send_cdp(tab_id, ...)`, and subscribes via `relay.add_event_listener`
+    filtered to `tabId`.
+- **Screencast fan-out & backpressure (`daemon/server/live_view.py`):** one
+  `HandoffLiveView` runs per pending handoff with ≥ 1 connected viewer. On
+  first viewer connect (and on every `switch_to(target_id)`), it opens a
+  `PageChannel`, calls `Page.enable`, `Page.bringToFront` (so background tabs
+  produce compositor frames), and `Page.startScreencast{format:"jpeg", quality:60, maxWidth:1280, maxHeight:1280, everyNthFrame:1}`.
+  It **never** calls any `Emulation.*` method on the remote page. Each
+  `Page.screencastFrame` is handed to every viewer's single-slot send queue
+  (slow viewers drop older unsent frames rather than buffering) and acked with
+  `Page.screencastFrameAck{sessionId}` **after** queue hand-off. The screencast
+  stops and the channel closes when the last viewer leaves or the handoff
+  leaves `pending`.
+- **Live-view WebSocket wire contract (reused by #153 / #155):**
+  - Before each binary frame, the server sends one text JSON header:
+    `{"type":"frame","seq":n,"metadata":{"deviceWidth":…,"deviceHeight":…,"offsetTop":…,"pageScaleFactor":…,"scrollOffsetX":…,"scrollOffsetY":…,"timestamp":…},"targetId":"…"}`,
+    immediately followed by a **binary** WebSocket message containing the raw
+    JPEG bytes. Binary WebSocket messages are exclusively screencast frames.
+  - Whenever the shown tab is attached, switched, or navigates/changes title
+    (`Page.frameNavigated` main frame, `Page.navigatedWithinDocument`,
+    `Target.targetInfoChanged`), the server sends text JSON
+    `{"type":"tab","targetId":"…","url":"…","title":"…"}`; the page updates its
+    prominent domain banner from it.
+  - If a connected pending takeover page receives no frame for 5 s, it shows an
+    explicit hint (*"No picture from the browser. If this is your own Chrome,
+    unlock the Mac / bring Chrome to the front."*, revision E4) instead of a
+    blank area and hides it once frames resume.
+  - `GET /api/handoffs` reports `active_screencasts` and `active_screencast_ids`
+    alongside pending `handoffs` for diagnostics.
+  - Frame payloads and WebSocket message bodies are never logged; DEBUG logging
+    on the takeover logger records counts/sequence numbers/types only.
+
 ### 5. `HandoffActive` read-allowlist enforced in the executor
 
 - While a session has a pending handoff, mutating browser calls, JavaScript

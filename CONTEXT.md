@@ -200,8 +200,9 @@ Members, grouped:
   `attach_active`
 - **teardown** — `end_session(session, deadline=None)`: the adapter applies
   the owner rule to the browser
-- **wire / misc** — `send_cdp` · `wait_session_announce` ·
-  `userscript_request` · `reload_extensions`
+- **wire / misc** — `send_cdp` · `open_page_channel` (`PageChannel` for
+  daemon-owned CDP access to one tab, e.g. takeover live view) ·
+  `wait_session_announce` · `userscript_request` · `reload_extensions`
 
 **Trap:** the adapter object is long-lived — built with its context, opened
 and closed many times (lazy open, idle close). Browser ownership therefore sits
@@ -530,8 +531,10 @@ The mobile-friendly HTTP+WebSocket UI served by the daemon's separate
 **takeover listener** (`daemon/server/takeover.py`, default port **19991**,
 dev port **21992**, configurable via `--takeover-port` / `--takeover-host` /
 `--takeover-public-url`). `GET /` lists pending handoffs; `GET /h/<id>` shows
-one handoff's reason, session name, current domain, remaining time, and action
-buttons driven over `GET /h/<id>/ws`.
+one handoff's reason, session name, current domain, remaining time, a live
+view-only JPEG screencast of the session's front tab (`daemon/server/live_view.py`
+over `Upstream.open_page_channel`), and action buttons driven over
+`GET /h/<id>/ws`.
 
 **Trap:** the takeover listener is deliberately **separate from the endpoint**
 (19990) and never serves `/cdp`, `/control`, or `/exec`. Exposing the takeover
