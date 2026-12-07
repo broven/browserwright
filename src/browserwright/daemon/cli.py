@@ -159,6 +159,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help=("public base URL for handoff links (e.g. https://bw.tail.ts.net). "
               "Defaults to http://<takeover-host>:<bound-port>. Equivalent to "
               "BD_TAKEOVER_PUBLIC_URL env or `takeover_public_url` in config.toml."))
+    p_serve.add_argument(
+        "--secretary-bin", type=str, default=None, metavar="PATH",
+        help=("absolute path to secretary's approved-secret binary for vault "
+              "fills. Defaults to PATH lookup, then ~/.local/bin/approved-secret. "
+              "Equivalent to BD_SECRETARY_BIN env or `secretary_bin` in config.toml."))
 
     # stop (v0.2)
     p_stop = sub.add_parser("stop", help="stop the running daemon")
@@ -396,6 +401,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help=("public base URL for takeover links. With --force and no flag, "
               "the installed plist's value is kept; pass --takeover-public-url '' "
               "to clear it."))
+    p_inst.add_argument(
+        "--secretary-bin", type=str, default=None, metavar="PATH",
+        help=("absolute path to approved-secret stored in the service argv. "
+              "With --force and no flag the installed value is kept."))
     p_inst.add_argument("--force", action="store_true",
                         help="replace an existing service unit (LaunchAgent "
                              "plist / systemd unit) with the same name")
@@ -467,6 +476,7 @@ def _cfg_from_args(args) -> Config:
         cli_takeover_port=getattr(args, "takeover_port", None),
         cli_takeover_host=getattr(args, "takeover_host", None),
         cli_takeover_public_url=getattr(args, "takeover_public_url", None),
+        cli_secretary_bin=getattr(args, "secretary_bin", None),
     )
 
 
@@ -1283,6 +1293,17 @@ def _is_systemd(svc) -> bool:
 
 def _cmd_install(args, cfg: Config) -> int:
     svc = _service_module()
+    secretary_bin = getattr(args, "secretary_bin", None)
+    if secretary_bin:
+        # Store an absolute path: the service PATH does not include
+        # ~/.local/bin, and a future daemon start must not re-derive it.
+        from .server.vault import resolve_secretary_bin
+        resolved = resolve_secretary_bin(secretary_bin)
+        if resolved is None:
+            print(f"error: approved-secret not found or not executable: {secretary_bin}",
+                  file=sys.stderr)
+            return 1
+        secretary_bin = resolved
 
     def op() -> dict:
         # Platform first: on Linux the `--backend` warning would be noise on top
@@ -1302,6 +1323,7 @@ def _cmd_install(args, cfg: Config) -> int:
             takeover_port=getattr(args, "takeover_port", None),
             takeover_host=getattr(args, "takeover_host", None),
             takeover_public_url=getattr(args, "takeover_public_url", None),
+            secretary_bin=secretary_bin,
             force=args.force,
         )
 

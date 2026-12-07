@@ -43,6 +43,10 @@ class TakeoverPhone:
         self._owns_browser = owns_browser
         self._closed = False
         self._cdp_session: Any = None
+        self._text_frames: list[str] = []
+        self.page.on("websocket", lambda socket: socket.on(
+            "framereceived", lambda data: self._text_frames.append(data) if isinstance(data, str) else None,
+        ))
 
     @classmethod
     def launch(
@@ -663,6 +667,43 @@ class TakeoverPhone:
             if (!window.__bwTestSocket) throw new Error('no captured takeover socket');
             window.__bwTestSocket.send(JSON.stringify(payload));
         }""", payload)
+
+    def open_vault(self) -> None:
+        self.page.locator("#vault-btn").tap(timeout=3000)
+        self.page.locator("#vault-panel").wait_for(state="visible")
+        self.page.wait_for_function("() => document.getElementById('vault-status').textContent !== 'Searching…'")
+
+    def vault_query(self, query: str | None = None) -> str:
+        field = self.page.locator("#vault-query")
+        if query is not None:
+            field.fill(query)
+            self.page.locator("#vault-search").tap()
+        return field.input_value()
+
+    def vault_results(self) -> list[dict[str, Any]]:
+        return self.page.locator(".vault-item").evaluate_all("""nodes => nodes.map(n => ({
+            name: n.querySelector('h3').textContent,
+            description: n.querySelector('p').textContent,
+            fields: Array.from(n.querySelectorAll('[data-field]')).map(b => b.dataset.field),
+        }))""")
+
+    def vault_fill(self, item: str, field: str) -> None:
+        result = self.page.locator(".vault-item").filter(
+            has=self.page.get_by_role("heading", name=item, exact=True),
+        )
+        result.get_by_role("button", name="Fill " + field, exact=True).tap()
+
+    def vault_status(self, state: str | None = None) -> dict[str, str]:
+        note = self.page.locator("#vault-status")
+        if state is not None:
+            self.page.wait_for_function("s => document.getElementById('vault-status').dataset.state === s", arg=state)
+        return {"state": note.get_attribute("data-state") or "", "message": note.inner_text()}
+
+    def vault_retry(self) -> None:
+        self.page.locator("#vault-retry").tap()
+
+    def text_frames(self) -> list[str]:
+        return list(self._text_frames)
 
     def keyboard_button(self) -> None:
         """Tap the always-available keyboard button (summons the proxy input)."""

@@ -65,6 +65,7 @@ def _clean_env(monkeypatch):
         # gap that only shows up as "works on my machine".
         "BD_CDP_PORT", "BD_PORT", "BD_PORT_QUIET",
         "BD_EXTENSION_PORT", "BD_FACADE_PORT", "BD_FACADE_HOST",
+        "BD_SECRETARY_BIN",
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "all_proxy", "no_proxy",
     ]:

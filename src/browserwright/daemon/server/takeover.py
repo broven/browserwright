@@ -61,6 +61,8 @@ from .live_view import (
     stale_input_payload,
 )
 
+from .vault import MISSING_MESSAGE, VaultClient, VaultError, domain_keywords, exit_status
+
 logger = logging.getLogger(__name__)
 
 #: Dedicated logger for websockets' own server machinery, clamped >= INFO so
@@ -289,6 +291,10 @@ class TakeoverServer:
         self._allowed_hosts: frozenset[str] = frozenset()
         self._sockets: dict[str, set[ServerConnection]] = {}
         self._ws_handlers: dict[str, WsMessageHandler] = {}
+        self._vault = VaultClient(cfg.secretary_bin)
+        self._vault_tasks: dict[str, set[asyncio.Task]] = {}
+        self._vault_fills: dict[str, asyncio.Task] = {}
+        self._vault_items: dict[str, dict[str, list[str]]] = {}
 
         open_ch = getattr(daemon, "open_session_page_channel", None)
         resolve_tab = getattr(daemon, "resolve_session_front_tab", None)
@@ -314,6 +320,8 @@ class TakeoverServer:
         self.register_ws_handler("switch", self._on_ws_switch)
         self.register_ws_handler("navigate", self._on_ws_navigate)
         self.register_ws_handler("dialog-answer", self._on_ws_dialog_answer)
+        self.register_ws_handler("vault-search", self._on_ws_vault_search)
+        self.register_ws_handler("vault-fill", self._on_ws_vault_fill)
         self._registry.set_start_barrier(self._on_handoff_created)
         self._registry.on_state_change(self._on_handoff_state_change)
 
@@ -507,6 +515,8 @@ class TakeoverServer:
         return self._port
 
     async def stop(self) -> None:
+        for hid in list(self._vault_tasks):
+            await self._cancel_vault(hid)
         if self._live_views is not None:
             await self._live_views.stop_all()
         for hid, conns in list(self._sockets.items()):
@@ -738,6 +748,7 @@ class TakeoverServer:
             '<button type="button" data-action="handback">Hand back</button>'
             '<button type="button" data-action="decline">Decline</button>'
             "</div>\n"
+            '<button type="button" id="vault-btn" class="btn-secondary">Vault</button>\n'
             '<div id="status-note" class="status-note"></div>\n'
             "</div></div>\n"
             '<div id="js-dialog-backdrop" class="dialog-backdrop" hidden>\n'
@@ -754,6 +765,22 @@ class TakeoverServer:
             '<button type="button" id="js-dialog-ok" class="btn-primary">OK</button>\n'
             '</div>\n'
             '</div></div>\n'
+            '<div id="vault-backdrop" class="dialog-backdrop" hidden>\n'
+            '<section id="vault-panel" class="dialog-modal vault-panel" role="dialog" '
+            'aria-modal="true" aria-labelledby="vault-title">\n'
+            '<div class="vault-header"><h2 id="vault-title">Vault</h2>'
+            '<button type="button" id="vault-close" class="btn-secondary">Close</button></div>\n'
+            '<div id="vault-domain" class="domain-banner"></div>\n'
+            '<p class="vault-note">Approvals aren\'t tied to this site: an approved item can be '
+            'filled on any site during its approval window.</p>\n'
+            '<form id="vault-form" class="address-bar">'
+            '<input id="vault-query" class="address-input" type="search" autocomplete="off" '
+            'aria-label="Search vault" placeholder="Search names and descriptions">'
+            '<button id="vault-search" type="submit" class="btn-go">Search</button></form>\n'
+            '<div id="vault-status" class="status-note" role="status" data-state=""></div>\n'
+            '<button id="vault-retry" type="button" class="btn-primary" hidden>Retry</button>\n'
+            '<div id="vault-results"></div>\n'
+            '</section></div>\n'
             '<script src="/static/takeover_geom.js" defer></script>\n'
             '<script src="/static/takeover.js" defer></script>\n'
             "</body></html>\n"
@@ -992,7 +1019,8 @@ class TakeoverServer:
         }))
 
     async def _bound_input_view(
-        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection, *, require_binding: bool = False,
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection, *,
+        require_binding: bool = False, record_rejection: bool = True,
     ) -> HandoffLiveView | None:
         lv = self._live_views.get(h.id) if self._live_views is not None else None
         if lv is None:
@@ -1006,7 +1034,7 @@ class TakeoverServer:
             not lv.matches_input_focus(target_id, focus_gen)
             or (require_binding and not lv.matches_binding(conn, msg.get("bindingId"), target_id, focus_gen))
         ):
-            if require_binding:
+            if require_binding and record_rejection:
                 lv.record_rejected_input(conn, msg.get("bindingId"))
             await conn.send(json.dumps(stale_input_payload(
                 target_id, focus_gen, msg.get("bindingId"), msg.get("requestId"),
@@ -1085,6 +1113,130 @@ class TakeoverServer:
         if not lv.enqueue_insert(text, target_id=msg["targetId"], focus_gen=msg["focusGen"],
                                  binding_id=msg["bindingId"], owner=conn):
             await self._input_busy(conn)
+
+    def _start_vault_task(self, h: Handoff, coro, *, fill: bool = False) -> None:
+        task = asyncio.create_task(coro)
+        tasks = self._vault_tasks.setdefault(h.id, set())
+        tasks.add(task)
+        if fill:
+            self._vault_fills[h.id] = task
+
+        def done(t: asyncio.Task) -> None:
+            tasks.discard(t)
+            if not tasks:
+                self._vault_tasks.pop(h.id, None)
+            if self._vault_fills.get(h.id) is t:
+                self._vault_fills.pop(h.id, None)
+            if not t.cancelled():
+                t.exception()  # retrieve; never log exception contents
+
+        task.add_done_callback(done)
+
+    async def _cancel_vault(self, hid: str) -> None:
+        tasks = list(self._vault_tasks.pop(hid, ()))
+        self._vault_fills.pop(hid, None)
+        self._vault_items.pop(hid, None)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _vault_status(self, h: Handoff, conn: ServerConnection, state: str, message: str) -> None:
+        if h.is_pending:
+            with contextlib.suppress(websockets.exceptions.ConnectionClosed):
+                await conn.send(json.dumps({"type": "vault-status", "state": state, "message": message}))
+
+    async def _on_ws_vault_search(self, h: Handoff, msg: dict[str, Any], conn: ServerConnection) -> None:
+        query = msg.get("query", "")
+        if not isinstance(query, str):
+            await self._vault_status(h, conn, "error", "Search requires text")
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        domain = _domain_from_url(lv.tab_url) if lv is not None else ""
+        if msg.get("prefill") is True:
+            query = domain_keywords(lv.tab_url) if lv is not None else ""
+
+        async def search() -> None:
+            try:
+                items = await self._vault.search(query)
+                if h.is_pending:
+                    self._vault_items.setdefault(h.id, {}).update({i["name"]: i["fields"] for i in items})
+                    await conn.send(json.dumps({"type": "vault-results", "items": items,
+                                               "domain": domain, "query": query}))
+            except VaultError as error:
+                await self._vault_status(h, conn, "error", str(error))
+            except Exception:  # noqa: BLE001 - stdout/errors may contain values
+                await self._vault_status(h, conn, "error", "Vault search failed")
+
+        self._start_vault_task(h, search())
+
+    async def _on_ws_vault_fill(self, h: Handoff, msg: dict[str, Any], conn: ServerConnection) -> None:
+        # Reject stale/non-owned bindings before creating ANY approval card.
+        # Nothing was accepted, so this must not raise #155's lost-input warning.
+        lv = await self._bound_input_view(
+            h, msg, conn, require_binding=True, record_rejection=False,
+        )
+        if lv is None:
+            await self._vault_status(h, conn, "error", "Focus moved; tap the field again")
+            return
+        if self._vault.binary is None:
+            await self._vault_status(h, conn, "error", MISSING_MESSAGE)
+            return
+        if h.id in self._vault_fills:
+            await self._vault_status(h, conn, "error", "A vault fill is already waiting")
+            return
+        item, field = msg.get("item"), msg.get("field")
+        if (not isinstance(item, str) or not isinstance(field, str)
+                or field not in self._vault_items.get(h.id, {}).get(item, [])):
+            await self._vault_status(h, conn, "error", "Choose a field from the vault results")
+            return
+        binding_id, target_id, focus_gen = msg["bindingId"], msg["targetId"], msg["focusGen"]
+        domain = _domain_from_url(lv.tab_url)
+
+        def still_bound() -> bool:
+            return h.is_pending and lv.matches_binding(conn, binding_id, target_id, focus_gen)
+
+        async def fill() -> None:
+            value = bytearray()
+            text = ""
+            try:
+                if not still_bound():
+                    await self._vault_status(h, conn, "error", "Focus moved; tap the field again")
+                    return
+                await self._vault_status(h, conn, "waiting", "Waiting for your approval in Telegram…")
+                code, value = await self._vault.fill(item, field, domain)
+                if not still_bound():
+                    await self._vault_status(h, conn, "error", "Focus moved while waiting; tap the field and fill again")
+                    return
+                if code:
+                    status = exit_status(code, field)
+                    await self._vault_status(h, conn, status["state"], status["message"])
+                    return
+                if not value:
+                    await self._vault_status(h, conn, "error", "secretary returned no value")
+                    return
+                text = value.decode("utf-8")
+                value[:] = b"\0" * len(value)
+                receipt = asyncio.create_task(lv.insert_and_wait(
+                    text, target_id=target_id, focus_gen=focus_gen, binding_id=binding_id, owner=conn,
+                ))
+                text = ""
+                result = await receipt
+                if result == "filled":
+                    await self._vault_status(h, conn, "filled", f"Filled {field}")
+                else:
+                    message = ("Focus moved while waiting; tap the field and fill again" if result == "focus-moved"
+                               else "Some input didn't reach the page; check the field")
+                    await self._vault_status(h, conn, "error", message)
+            except VaultError as error:
+                await self._vault_status(h, conn, "error", str(error))
+            except Exception:  # noqa: BLE001 - no payload or diagnostic text leaks
+                await self._vault_status(h, conn, "error", "Vault fill failed")
+            finally:
+                text = ""
+                del text
+                value[:] = b"\0" * len(value)
+
+        self._start_vault_task(h, fill(), fill=True)
 
     async def _on_ws_key(
         self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
@@ -1250,6 +1402,7 @@ class TakeoverServer:
 
     async def _on_handoff_state_change(self, h: Handoff) -> None:
         """Stop live screencast, broadcast final state, and close all sockets for ``h``."""
+        await self._cancel_vault(h.id)
         if self._live_views is not None:
             with contextlib.suppress(Exception):
                 await self._live_views.stop(h.id)

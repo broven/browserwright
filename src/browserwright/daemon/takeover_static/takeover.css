@@ -1,3 +1,13 @@
+.vault-panel { max-height: 90dvh; overflow-y: auto; }
+.vault-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.vault-header h2 { margin: 0 0 8px; }
+.vault-note { color: var(--muted); font-size: 0.85rem; }
+.vault-item { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.vault-item h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
+.vault-item p { color: var(--muted); font-size: 0.85rem; margin: 6px 0; }
+.vault-item button { margin: 4px 6px 0 0; min-height: 44px; overflow-wrap: anywhere; }
+#vault-btn { width: 100%; margin-top: 8px; min-height: 44px; }
+
 :root {
   --bg: #0f1117;
   --surface: #181c25;

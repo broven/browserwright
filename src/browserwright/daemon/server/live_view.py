@@ -291,6 +291,7 @@ class QueuedInput:
     request_id: Any = None
     predecessor_id: int | None = None
     sequence: int = 0
+    completion: asyncio.Future[str] | None = None
 
 #: Collector evaluated in a main-frame isolated world through the page
 #: channel. Returns visible editable elements of the top document as
@@ -859,6 +860,8 @@ class HandoffLiveView:
         return True
 
     def _focus_moved(self, action: QueuedInput) -> None:
+        if action.completion is not None and not action.completion.done():
+            action.completion.set_result("focus-moved")
         if action.kind in ("insert", "key"):
             self._mark_undelivered()
         binding = action.binding
@@ -1059,6 +1062,16 @@ class HandoffLiveView:
             return False
         return self._enqueue_action("insert", (text,), owner, binding_id, target_id, focus_gen)
 
+    async def insert_and_wait(
+        self, text: str, *, target_id: str, focus_gen: int, binding_id: int, owner: Any,
+    ) -> str:
+        """Vault delivery receipt on the same FIFO and never-logged insert path."""
+        completion = asyncio.get_running_loop().create_future()
+        if not self._enqueue_action("insert", (text,), owner, binding_id, target_id, focus_gen, completion):
+            return "focus-moved"
+        del text
+        return await completion
+
     def enqueue_key(
         self, key: str, shift: bool = False, *, target_id: str, focus_gen: int,
         binding_id: int, owner: Any,
@@ -1069,7 +1082,7 @@ class HandoffLiveView:
 
     def _enqueue_action(
         self, kind: str, args: tuple[Any, ...], owner: Any, binding_id: int,
-        target_id: str, focus_gen: int,
+        target_id: str, focus_gen: int, completion: asyncio.Future[str] | None = None,
     ) -> bool:
         if not self._accepting_inputs or not self.matches_binding(owner, binding_id, target_id, focus_gen):
             return False
@@ -1079,6 +1092,7 @@ class HandoffLiveView:
         self._accepted_input_seq += 1
         self._action_queue.put_nowait(QueuedInput(
             self._channel_gen, channel, binding, kind, args, sequence=self._accepted_input_seq,
+            completion=completion,
         ))
         self._ensure_action_worker()
         return True
@@ -1126,6 +1140,7 @@ class HandoffLiveView:
         try:
             while not self._stopped:
                 action = await self._action_queue.get()
+                delivered = False
                 try:
                     if self._stopped:
                         continue
@@ -1179,6 +1194,7 @@ class HandoffLiveView:
                             await action.channel.send("Input.insertText", {"text": action.args[0]}, timeout=10.0)
                     else:
                         await self._dispatch_key(action)
+                    delivered = True
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:  # noqa: BLE001 - input errors never log payloads
@@ -1215,6 +1231,11 @@ class HandoffLiveView:
                     logger.debug("live_view(%s): input %s ended (%s)",
                                  self.handoff_id, action.kind, type(error).__name__)
                 finally:
+                    if action.completion is not None and not action.completion.done():
+                        action.completion.set_result("filled" if delivered else "error")
+                    # Don't keep the last insert's plaintext in the worker local
+                    # while it idles waiting for the next queue item.
+                    object.__setattr__(action, "args", ())
                     self._active_input_action = None
                     self._action_queue.task_done()
         except asyncio.CancelledError:
@@ -2208,7 +2229,9 @@ class HandoffLiveView:
         self._bindings.clear()
         while not self._action_queue.empty():
             with contextlib.suppress(asyncio.QueueEmpty):
-                self._action_queue.get_nowait()
+                action = self._action_queue.get_nowait()
+                if action.completion is not None and not action.completion.done():
+                    action.completion.set_result("error")
                 self._action_queue.task_done()
         for task in list(self._bg_tasks):
             if not task.done():
