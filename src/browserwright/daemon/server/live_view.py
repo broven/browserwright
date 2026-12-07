@@ -1031,37 +1031,50 @@ class HandoffLiveView:
         """
         if self._stopped:
             return False
-        ch = await self._ensure_channel_locked(target_id)
-        if still_wanted is not None and not still_wanted():
-            return False
         previous_shown = self._target_id
-        if ch is not self._channel:
-            # Both channels and their subscriptions stay registered throughout
-            # every await, so cancellation at any point remains reclaimable.
-            # The old channel stops accepting taps/navigation *before* the
-            # await: a tab that is being switched away from (e.g. it just left
-            # the session) must not receive input meanwhile.
-            previous_channel = self._channel
-            previous_url, previous_title = self._tab_url, self._tab_title
+        previous_channel = self._channel
+        previous_url, previous_title = self._tab_url, self._tab_title
+        switching = previous_shown != target_id or previous_channel is None
+        if switching:
+            # The old tab stops accepting taps/navigation *before the first
+            # await* (opening the new channel, Page.enable, stopping the old
+            # stream): it may be a tab that just left the session.
             self._channel = None
             self._channel_gen += 1
             self._last_frame = None
-            if previous_channel is not None:
+        committed = False
+        try:
+            ch = await self._ensure_channel_locked(target_id)
+            if previous_channel is not None and previous_channel is not ch:
                 await self._stop_screencast_locked(previous_channel)
             if (still_wanted is not None and not still_wanted()) or self._stopped:
-                # Abandon: show the previous tab again (if it still has a channel).
-                if previous_channel is not None and self._channels.get(previous_shown) is previous_channel:
+                return False
+            self._channel = ch
+            if switching:
+                self._channel_gen += 1
+                self._main_frame_id = None
+            self._target_id = target_id
+            if previous_shown and previous_shown != target_id:
+                self._previous_target_id = previous_shown
+            committed = True
+        finally:
+            if not committed and switching:
+                # Abandoned, failed or cancelled: show the previous tab again,
+                # but only if it is still ours: still a session member and
+                # still holding its own channel. No await here, so this runs
+                # even under cancellation; the tab poll restarts its stream.
+                if (
+                    not self._stopped
+                    and previous_channel is not None
+                    and self._channels.get(previous_shown) is previous_channel
+                    and self._is_session_member(previous_shown)
+                ):
                     self._channel = previous_channel
                     self._channel_gen += 1
                     self._tab_url, self._tab_title = previous_url, previous_title
-                    await self._restart_screencast_best_effort_locked()
-                return False
-            self._channel = ch
-            self._channel_gen += 1
-            self._main_frame_id = None
-            self._target_id = target_id
-            if previous_shown:
-                self._previous_target_id = previous_shown
+                self._tab_poll_wake.set()
+        if not committed:
+            return False
         if previous_shown != target_id:
             self._tab_url = url
             self._tab_title = title
@@ -1080,6 +1093,14 @@ class HandoffLiveView:
             self._broadcast_control(json.dumps(record))
         await self._restart_screencast_best_effort_locked()
         return True
+
+    def _is_session_member(self, target_id: str) -> bool:
+        """Whether ``target_id`` is in the last known session tab set."""
+        if not target_id:
+            return False
+        if self._list_tabs is None:
+            return True
+        return target_id in self._known_tab_ids
 
     async def _restart_screencast_best_effort_locked(self) -> None:
         """Start the stream on the shown channel if viewers are waiting.

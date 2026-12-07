@@ -142,7 +142,150 @@ async def test_start_reply_carries_the_stamp_after_arming_not_before():
         harness.registry.cancel(hid)
         result = await task
         stamp = harness.registry.stamp_for_session("session")
-        assert result["gen"] == stamp["gen"]
         assert result["guard_id"] is None, "reply would lock the executor on an ended handoff"
+        # Reported gen is the post-cancel one; the daemon then advances once
+        # more so an executor that ignores guard_id unlocks on its next call.
+        assert result["gen"] + 1 == stamp["gen"]
     finally:
+        await harness.close()
+
+
+def _gate_enable(workspace, target_id):
+    """Make `Page.enable` on ``target_id``'s *future* channel block."""
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    open_real = workspace.open_channel
+
+    async def open_channel(session, tid):
+        channel = await open_real(session, tid)
+        if tid == target_id:
+            send_real = channel.send
+
+            async def send(method, params=None, *, timeout=10.0):
+                if method == "Page.enable":
+                    entered.set()
+                    await gate.wait()
+                return await send_real(method, params, timeout=timeout)
+
+            channel.send = send
+        return channel
+
+    workspace.manager._open_channel = open_channel
+    workspace.live._open_channel = open_channel
+    return gate, entered
+
+
+@pytest.mark.asyncio
+async def test_old_tab_takes_no_tap_while_the_new_tab_channel_is_still_opening():
+    workspace = await Workspace().start()
+    try:
+        gate, entered = _gate_enable(workspace, "c")
+        workspace.tabs.append({"targetId": "c", "url": "https://c.example/", "title": "C"})
+        switch = asyncio.create_task(workspace.live.switch_to_session_tab("c"))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        await workspace.drain()
+        gate.set()
+        await switch
+        assert _clicks(workspace.channels["a"]) == []
+        assert workspace.live.target_id == "c"
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_abandoned_auto_switch_never_restores_a_tab_that_left_the_session():
+    workspace = await Workspace().start()
+    try:
+        shown = workspace.channels["a"]
+        background = workspace.channels["b"]
+        shown.resume_stop = asyncio.Event()
+        # B's prompt triggers a membership query that already says "only B".
+        workspace.tabs = [tab for tab in workspace.tabs if tab["targetId"] == "b"]
+        opening(background, "closes during stop; A is gone")
+        await asyncio.wait_for(shown.stop_entered.wait(), timeout=2)
+        background.emit("Page.javascriptDialogClosed", {"result": False})
+        shown.resume_stop.set()
+        await workspace.drain()
+        assert workspace.live._channel is not shown, "restored a tab that left the session"
+        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert _clicks(shown) == []
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_switch_restores_the_healthy_previous_tab():
+    workspace = await Workspace().start()
+    try:
+        old = workspace.channels["a"]
+        old.resume_stop = asyncio.Event()
+        switch = asyncio.create_task(workspace.live.switch_to_session_tab("b"))
+        await asyncio.wait_for(old.stop_entered.wait(), timeout=2)
+        switch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await switch
+        old.resume_stop.set()
+        # The handoff continues: A is still shown and still drivable.
+        assert workspace.live.target_id == "a"
+        assert workspace.live._channel is old
+        assert workspace.live.dispatch_tap(10, 10, "a") is True
+        await workspace.drain()
+        await workspace.live.refresh_tabs()
+        assert workspace.live._streaming, "poll did not restart the restored stream"
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_arming_retries_when_the_armed_instance_was_retired_concurrently():
+    harness = Harness()
+    manager = harness.takeover.live_views
+    real_start = manager.start
+    calls = {"n": 0}
+
+    async def start_then_retired(handoff_id, session_id):
+        calls["n"] += 1
+        await real_start(handoff_id, session_id)
+        if calls["n"] == 1:
+            # A failing first viewer retires the instance right after arming.
+            lv = manager._views.pop(handoff_id)
+            await lv.stop()
+
+    manager.start = start_then_retired
+    try:
+        result = await harness.start()
+        for _ in range(40):
+            if result["id"] in manager.watching_handoff_ids():
+                break
+            await asyncio.sleep(0.1)
+        assert calls["n"] >= 2, "treated a retired instance as armed"
+        assert result["id"] in manager.watching_handoff_ids()
+    finally:
+        await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_ended_while_arming_never_locks_an_older_executor():
+    from browserwright.repl import handoff_guard
+
+    harness = Harness(blocked=True)
+    try:
+        task = asyncio.create_task(harness.start())
+        for _ in range(50):
+            if harness.channel is not None:
+                break
+            await asyncio.sleep(0.01)
+        hid = next(iter(harness.registry._by_id))
+        harness.registry.cancel(hid)
+        result = await task
+        # An older primitive ignores guard_id and locks on (id, gen).
+        handoff_guard._active_handoff_id, handoff_guard._active_gen = None, 0
+        handoff_guard.apply_stamp(result["id"], result["gen"])
+        assert handoff_guard._active_handoff_id == hid
+        nxt = harness.registry.stamp_for_session("session")
+        assert handoff_guard.apply_stamp(nxt["id"], nxt["gen"]), "next request can't unlock it"
+        assert handoff_guard._active_handoff_id is None
+    finally:
+        handoff_guard._active_handoff_id, handoff_guard._active_gen = None, 0
         await harness.close()

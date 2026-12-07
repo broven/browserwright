@@ -322,12 +322,17 @@ class TakeoverServer:
                 break
             try:
                 await self._live_views.start(h.id, h.session_id)
-                break
             except Exception as exc:  # noqa: BLE001 - never leak message payloads
                 logger.warning(
                     "takeover: watcher startup failed (%s), attempt %d",
                     type(exc).__name__, attempt + 1,
                 )
+            else:
+                # `start()` returning is not enough: a concurrently failing
+                # first viewer can retire the very instance it armed. Only an
+                # instance the manager still holds counts as watching.
+                if h.id in self._live_views.watching_handoff_ids():
+                    break
             await asyncio.sleep(delay)
             delay = min(delay * 2, _ARMING_RETRY_MAX_S)
         if not h.is_pending:

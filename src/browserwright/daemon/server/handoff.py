@@ -406,6 +406,10 @@ class HandoffRegistry:
             await asyncio.wait(tasks, timeout=timeout)
         self._hook_tasks.clear()
 
+    def advance_gen(self, session_id: str) -> int:
+        """Bump the session's stamp generation without a state change."""
+        return self._bump_gen(session_id)
+
     def _bump_gen(self, session_id: str) -> int:
         gen = self._session_gen.get(session_id, 0) + 1
         self._session_gen[session_id] = gen
