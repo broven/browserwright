@@ -118,6 +118,7 @@ def cdp_autofacade_daemon(e2e_chrome_cdp, e2e_artifacts_dir):
     runtime_dir = _isolated_runtime_dir()
     env = os.environ.copy()
     env["XDG_RUNTIME_DIR"] = runtime_dir
+    env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
     env["TMPDIR"] = runtime_dir
     env["BD_CDP_PORT"] = str(TEST_CDP_PORT)
     env["BD_FACADE_PORT"] = str(TEST_AUTOFACADE_PORT)

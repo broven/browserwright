@@ -528,7 +528,7 @@ async def run_serve(cfg: Config) -> int:
             with contextlib.suppress(Exception):
                 await ctx.stop()
         with contextlib.suppress(Exception):
-            daemon.handoffs.close()
+            await daemon.handoffs.aclose()
         if takeover is not None:
             with contextlib.suppress(Exception):
                 await takeover.stop()

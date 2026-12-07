@@ -335,6 +335,8 @@ def page_is_dead(page: Any) -> bool:
     double without the method, a probe that raises differently — is reported
     ALIVE, and the reactive path is the backstop.
     """
+    from ..errors import HandoffActive
+
     if page is None:
         return True
     is_closed = getattr(page, "is_closed", None)
@@ -342,6 +344,8 @@ def page_is_dead(page: Any) -> bool:
         return False
     try:
         return bool(is_closed())
+    except HandoffActive:
+        return False
     except Exception:  # noqa: BLE001 - a probe that raises means gone
         return True
 

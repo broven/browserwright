@@ -596,3 +596,109 @@ async def test_handoff_start_verb_surfaces_takeover_bind_error():
     assert "19991" in err["message"]
     assert "--takeover-port" in err["message"]
 
+
+# ---- 6. Reproducer tests for blocker #1 & hook task tracking #2 ------------
+
+
+def test_reconcile_reconnects_instead_of_crashing_when_facade_dies_during_drain(monkeypatch):
+    """Reproducer for TabRebindFailed('AttributeError: NoneType has no attribute new_page'):
+    when `_on_facade_dead` fires during `_live_page_is_dead()`'s `drain_page_events`,
+    `self._context` becomes None; `_reconcile_page_binding` must reconnect via
+    `_ensure_cold_started()` instead of calling `rebind_dead_page(None, sess)`."""
+    from browserwright._executor.process import _Worker
+    from browserwright.repl import playwright_handle as ph
+
+    worker = _Worker("s1", executor_id="e1")
+    fake_browser = object()
+    fake_context = object()
+    fake_page = SimpleNamespace(is_closed=lambda: False)
+    worker._connected = True
+    worker._browser = fake_browser
+    worker._context = fake_context
+    worker._page = fake_page
+    worker._page_target_id = "t1"
+
+    reconnected: list[str] = []
+
+    def fake_drain(_ctx, **_kw):
+        # Simulate Playwright dispatching browser 'disconnected' mid-pump
+        worker._on_facade_dead(fake_browser)
+
+    def fake_ensure_cold_started():
+        reconnected.append("reconnected")
+        worker._connected = True
+        worker._browser = object()
+        worker._context = object()
+        worker._page = SimpleNamespace(is_closed=lambda: False)
+
+    monkeypatch.setattr(ph, "drain_page_events", fake_drain)
+    monkeypatch.setattr(worker, "_ensure_cold_started", fake_ensure_cold_started)
+    monkeypatch.setattr(
+        "browserwright.session.current_session",
+        lambda: SimpleNamespace(current_target_id="t1", session_record={"id": "s1"}),
+    )
+
+    # Before the fix, this raises TabRebindFailed("AttributeError: 'NoneType' object has no attribute 'new_page'")
+    worker._reconcile_page_binding()
+    assert reconnected == ["reconnected"]
+    assert worker._connected is True
+    assert worker._context is not None
+
+
+def test_handoff_active_never_treated_as_tab_gone():
+    from browserwright._executor.process import _is_target_closed_family
+    from browserwright.errors import HandoffActive
+    from browserwright.repl.playwright_handle import page_is_dead
+
+    # Even if action/message mentions 'page closed' or 'target closed'
+    exc = HandoffActive(handoff_id="h1", action="page closed / target closed")
+    assert _is_target_closed_family(exc) is False
+
+    class _GuardedPage:
+        def is_closed(self):
+            raise HandoffActive(handoff_id="h1", action="Page.is_closed")
+
+    assert page_is_dead(_GuardedPage()) is False
+
+
+@pytest.mark.asyncio
+async def test_registry_async_hook_tasks_tracked_logged_and_cancelled_on_aclose(caplog):
+    import logging
+
+    from browserwright.daemon.server.handoff import HandoffRegistry
+
+    reg = HandoffRegistry()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow_hook(_h):
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def failing_hook(_h):
+        raise RuntimeError("SUPER_SECRET_BODY_DO_NOT_LOG")
+
+    reg.on_created(slow_hook)
+    reg.on_created(failing_hook)
+
+    with caplog.at_level(logging.WARNING, logger="browserwright.daemon.server.handoff"):
+        reg.start("s1", "demo", "Sign in", timeout_s=60)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        # Allow failing_hook to finish and hit its done-callback
+        await asyncio.sleep(0.05)
+        # Slow hook task must still be strongly referenced in _hook_tasks
+        assert len(reg._hook_tasks) == 1
+        # Failing hook logged at WARNING with type only (no secret body)
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("RuntimeError" in m for m in warnings), warnings
+        assert all("SUPER_SECRET_BODY_DO_NOT_LOG" not in m for m in warnings), warnings
+
+        await reg.aclose(timeout=2.0)
+        assert cancelled.is_set()
+        assert len(reg._hook_tasks) == 0
+
+

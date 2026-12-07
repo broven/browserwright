@@ -108,23 +108,6 @@ class Handoff:
         return out
 
 
-def _fire_hooks(hooks: list[HandoffHook], handoff: Handoff) -> None:
-    """Invoke registered hooks; schedule async hooks on the running loop."""
-    for hook in list(hooks):
-        try:
-            res = hook(handoff)
-            if inspect.isawaitable(res):
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(res)
-                except RuntimeError:
-                    # No running loop — close coroutine cleanly to avoid warning.
-                    if hasattr(res, "close"):
-                        res.close()
-        except Exception:  # noqa: BLE001 - hooks must not break registry state
-            logger.warning("handoff hook %r failed", hook, exc_info=True)
-
-
 class HandoffRegistry:
     """In-memory handoff state machine owned by ``Daemon``."""
 
@@ -141,6 +124,39 @@ class HandoffRegistry:
         self._session_gen: dict[str, int] = {}
         self._on_created_hooks: list[HandoffHook] = []
         self._on_state_change_hooks: list[HandoffHook] = []
+        self._hook_tasks: set[asyncio.Task[Any]] = set()
+
+    def _on_hook_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._hook_tasks.discard(task)
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return
+        if exc is not None:
+            # Log exception type only — never payload/args that might carry
+            # takeover URLs, tokens, or secrets.
+            logger.warning("handoff async hook failed: %s", type(exc).__name__)
+
+    def _fire_hooks(self, hooks: list[HandoffHook], handoff: Handoff) -> None:
+        """Invoke registered hooks; track async hook tasks strongly so they
+        cannot be garbage-collected mid-flight and retrieve their exceptions."""
+        for hook in list(hooks):
+            try:
+                res = hook(handoff)
+                if inspect.isawaitable(res):
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        if hasattr(res, "close"):
+                            res.close()
+                        continue
+                    task = loop.create_task(res)
+                    self._hook_tasks.add(task)
+                    task.add_done_callback(self._on_hook_task_done)
+            except Exception as exc:  # noqa: BLE001 - hooks must not break registry state
+                logger.warning("handoff hook failed: %s", type(exc).__name__)
 
     def on_created(self, callback: HandoffHook) -> None:
         """Register a creation-only hook, fired once when a new handoff is created.
@@ -236,7 +252,7 @@ class HandoffRegistry:
         except RuntimeError:
             h._timer = None
 
-        _fire_hooks(self._on_created_hooks, h)
+        self._fire_hooks(self._on_created_hooks, h)
         return h, True, gen
 
     async def hand_back(self, handoff_id: str) -> Handoff | None:
@@ -317,11 +333,24 @@ class HandoffRegistry:
         return len(stale)
 
     def close(self) -> None:
-        """Cancel all active expiry timers (daemon shutdown)."""
+        """Cancel all active expiry timers (sync cleanup)."""
         for h in self._by_id.values():
             if h._timer is not None:
                 h._timer.cancel()
                 h._timer = None
+
+    async def aclose(self, *, timeout: float = 2.0) -> None:
+        """Cancel all active expiry timers and briefly drain pending hook tasks."""
+        self.close()
+        tasks = list(self._hook_tasks)
+        if not tasks:
+            return
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        with contextlib.suppress(Exception):
+            await asyncio.wait(tasks, timeout=timeout)
+        self._hook_tasks.clear()
 
     def _bump_gen(self, session_id: str) -> int:
         gen = self._session_gen.get(session_id, 0) + 1
@@ -352,4 +381,4 @@ class HandoffRegistry:
             self._pending_by_session.pop(h.session_id, None)
         self._bump_gen(h.session_id)
         h._event.set()
-        _fire_hooks(self._on_state_change_hooks, h)
+        self._fire_hooks(self._on_state_change_hooks, h)

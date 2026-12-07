@@ -231,6 +231,20 @@ def test_handoff_lifecycle_cdp_create(e2e_cdp_daemon, handoff_site):
         assert read_payload["shot_len"] > 0
         assert read_payload["tabs_len"] >= 1
 
+        # Another blocked call followed by one more read to prove binding stays intact
+        blocked_again = _cli(["-s", sid, "-e", "page.click('#go')"], e2e_cdp_daemon)
+        assert blocked_again.returncode == 9, (
+            f"expected exit 9 on second click, got {blocked_again.returncode}\n"
+            f"OUT:{blocked_again.stdout}\nERR:{blocked_again.stderr}"
+        )
+        read_after_blocked = _cli(
+            ["-s", sid, "-e", "print(page.title()); print(page.url); print(len(snapshot()))"],
+            e2e_cdp_daemon,
+        )
+        assert read_after_blocked.returncode == 0, read_after_blocked.stderr
+        assert "Example Login" in read_after_blocked.stdout
+        assert "/login" in read_after_blocked.stdout
+
         # 6a. HTTP checks while pending: GET /, GET /h/<id>, foreign Origin, DNS-rebinding Host
         with httpx.Client(trust_env=False) as http_client:
             r_root = http_client.get(f"{takeover_base}/")
@@ -448,16 +462,28 @@ def test_handoff_active_guard_on_cdp_attach(e2e_cdp_daemon, e2e_chrome_cdp, hand
         hid = hdata["id"]
         assert dt < 1.0
 
-        # Blocked while pending
-        blocked = _cli(["-s", sid, "-e", "page.click('#go')"], e2e_cdp_daemon)
-        assert blocked.returncode == 9
-        assert "HandoffActive" in (blocked.stdout + blocked.stderr)
-        assert hid in (blocked.stdout + blocked.stderr)
+        # Multiple blocked calls back to back while pending
+        for snippet in (
+            "page.click('#go')",
+            f"page.goto({handoff_site + '/after'!r})",
+            "page.evaluate('1 + 1')",
+        ):
+            blocked = _cli(["-s", sid, "-e", snippet], e2e_cdp_daemon)
+            assert blocked.returncode == 9, (
+                f"expected exit 9 for {snippet!r}, got {blocked.returncode}\n"
+                f"OUT:{blocked.stdout}\nERR:{blocked.stderr}"
+            )
+            assert "HandoffActive" in (blocked.stdout + blocked.stderr)
+            assert hid in (blocked.stdout + blocked.stderr)
 
-        # Read succeeds while pending
-        read_ok = _cli(["-s", sid, "-e", "print(page.title()); print(len(snapshot()))"], e2e_cdp_daemon)
+        # Read succeeds after the blocked calls, proving binding stays intact
+        read_ok = _cli(
+            ["-s", sid, "-e", "print(page.title()); print(page.url); print(len(snapshot()))"],
+            e2e_cdp_daemon,
+        )
         assert read_ok.returncode == 0, read_ok.stderr
         assert "Example Login" in read_ok.stdout
+        assert "/login" in read_ok.stdout
 
         # Hand back → wait exits 0 with URL + title, input works again
         _ws_action(hdata["url"], "handback")

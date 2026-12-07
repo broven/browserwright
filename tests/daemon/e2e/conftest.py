@@ -263,6 +263,7 @@ def e2e_daemon(e2e_artifacts_dir, tmp_path_factory):
     # and log; the derived endpoint/relay ports below are what actually keep
     # this daemon clear of the developer's real one.
     env["XDG_RUNTIME_DIR"] = runtime_dir
+    env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
     # ADR-0011: pin every client in this subtree to THIS daemon's endpoint.
     env["BW_DAEMON_URL"] = endpoint_url(TEST_EXT_FACADE_PORT)
     env["TMPDIR"] = runtime_dir
@@ -923,6 +924,7 @@ def e2e_cdp_daemon(e2e_chrome_cdp, e2e_artifacts_dir):
     runtime_dir = _isolated_runtime_dir()
     env = os.environ.copy()
     env["XDG_RUNTIME_DIR"] = runtime_dir
+    env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
     env["TMPDIR"] = runtime_dir
     # ADR-0011: pin every client in this subtree to THIS daemon's endpoint.
     env["BW_DAEMON_URL"] = endpoint_url(TEST_CDP_FACADE_PORT)
