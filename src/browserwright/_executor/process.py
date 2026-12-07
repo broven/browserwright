@@ -313,6 +313,17 @@ class _Worker:
         self._inflight: dict[str, Any] | None = None
         self._inflight_lock = threading.Lock()
 
+        # Windowed handoff guard: while a handoff is pending, Playwright's
+        # client auto-dismisses a JS dialog when it believes no "dialog"
+        # listener exists. Keep no-op handlers armed on the context + every page
+        # so the executor's own guarded reads (page.title(), etc.) and event
+        # pumping never dismiss the user's dialog. Removed when the guard lifts.
+        self._dialog_guard_armed = False
+        self._dialog_guard_ctx: Any = None
+        self._dialog_guard_handler: Any = None
+        self._dialog_page_handler: Any = None
+        self._dialog_guard_pages: list[Any] = []
+
         self._thread = threading.Thread(
             target=self._run, name="bw-executor-worker", daemon=True)
 
@@ -626,6 +637,12 @@ class _Worker:
         # cold-start bind so the hook never fires mid-bind.
         from ..session_runtime import set_target_changed_hook
         set_target_changed_hook(self._on_target_changed)
+        # If a handoff is already pending (guard armed before/while this cold
+        # start runs), arm dialog handlers and flush the subscription messages
+        # before returning to the caller.
+        from ..repl.handoff_guard import set_guard_change_hook
+        set_guard_change_hook(self._on_handoff_guard_change)
+        self._sync_dialog_guard()
 
     # ---- issue #21: live page follows the session's current target ---------
 
@@ -762,6 +779,117 @@ class _Worker:
         outcome in the same call supersedes an earlier one."""
         self._call_recovery_event = {"kind": kind, "detail": detail}
 
+    # ---- handoff dialog auto-dismiss guard (ADR-0018, #153) ----------------
+
+    def _on_handoff_guard_change(self, _guarded: bool) -> None:
+        self._sync_dialog_guard()
+
+    def _sync_dialog_guard(self) -> None:
+        """Keep no-op "dialog" listeners armed exactly while a handoff is pending.
+
+        Playwright's client dismisses a dialog as soon as it believes nobody
+        listens (``BrowserContext._on_dialog`` / server ``dialogDidOpen``).
+        Guarded reads through the executor must never do that to the human's
+        dialog. Both the context and every page carry a handler because
+        Playwright's server-side subscription check looks at both.
+        """
+        from ..repl.handoff_guard import current_handoff_id
+
+        guarded = current_handoff_id() is not None
+        ctx = self._context
+        if guarded and self._dialog_guard_armed and self._dialog_guard_ctx is not ctx:
+            # The context was replaced (reconnect) under an armed guard.
+            self._dialog_guard_armed = False
+            self._dialog_guard_ctx = None
+            self._dialog_guard_handler = None
+            self._dialog_page_handler = None
+            self._dialog_guard_pages = []
+        if guarded and not self._dialog_guard_armed and ctx is not None:
+            def _noop_dialog(_dialog: Any) -> None:
+                return None
+
+            def _on_new_page(page: Any) -> None:
+                self._arm_dialog_handler(page)
+                self._flush_playwright_events(ctx)
+
+            self._dialog_guard_armed = True
+            self._dialog_guard_ctx = ctx
+            self._dialog_guard_handler = _noop_dialog
+            self._dialog_page_handler = _on_new_page
+            try:
+                ctx.on("dialog", _noop_dialog)
+                ctx.on("page", _on_new_page)
+            except Exception as e:  # noqa: BLE001 - never break a call over this
+                self._call_warnings.append(
+                    f"could not arm handoff dialog guard: {e}")
+                self._dialog_guard_armed = False
+                return
+            for page in list(getattr(ctx, "pages", []) or []):
+                self._arm_dialog_handler(page)
+            self._arm_dialog_handler(self._page)
+            self._flush_playwright_events(ctx)
+            return
+
+        if not guarded and self._dialog_guard_armed:
+            self._disarm_dialog_guard()
+            self._flush_playwright_events(self._dialog_guard_ctx or ctx)
+
+    def _arm_dialog_handler(self, page: Any) -> None:
+        handler = self._dialog_guard_handler
+        if page is None or handler is None:
+            return
+        if page in self._dialog_guard_pages:
+            return
+        try:
+            page.on("dialog", handler)
+            self._dialog_guard_pages.append(page)
+        except Exception:  # noqa: BLE001 - page may be closing
+            pass
+
+    def _disarm_dialog_guard(self) -> None:
+        ctx = self._dialog_guard_ctx
+        handler = self._dialog_guard_handler
+        page_handler = self._dialog_page_handler
+        pages = list(self._dialog_guard_pages)
+        self._dialog_guard_armed = False
+        self._dialog_guard_ctx = None
+        self._dialog_guard_handler = None
+        self._dialog_page_handler = None
+        self._dialog_guard_pages = []
+        if handler is not None:
+            for page in pages:
+                try:
+                    page.remove_listener("dialog", handler)
+                except Exception:  # noqa: BLE001
+                    pass
+        if ctx is not None:
+            try:
+                if page_handler is not None:
+                    ctx.remove_listener("page", page_handler)
+                if handler is not None:
+                    ctx.remove_listener("dialog", handler)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _flush_playwright_events(self, context: Any | None) -> None:
+        """Pump Playwright's sync dispatcher so listener subscription changes
+        reach the driver and any pending dialog events are delivered now rather
+        than at the next unrelated sync call (e.g. ``page.title()``).
+
+        This is internal plumbing: suspend the handoff guard (``expect_page``
+        is blocked for agent code) so arming mid-call flushes too.
+        """
+        if context is None:
+            return
+        try:
+            from ..repl.handoff_guard import suspend_handoff_guard
+            from ..repl.playwright_handle import drain_page_events
+
+            with suspend_handoff_guard():
+                drain_page_events(context, timeout=0.01)
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+
     def _reconcile_page_binding(self) -> None:
         """Before each execute, rebind the live page if the session's DURABLE
         current target (ledger) moved — e.g. an in-process CLI heredoc called
@@ -878,6 +1006,13 @@ class _Worker:
         self._context = None
         self._page = None
         self._live_page_holder.page = None
+        # #153: the armed dialog handlers (and their pages) died with the old
+        # context; forget them so the next cold start re-arms cleanly.
+        self._dialog_guard_armed = False
+        self._dialog_guard_ctx = None
+        self._dialog_guard_handler = None
+        self._dialog_page_handler = None
+        self._dialog_guard_pages = []
         # The session's control-plane socket to the old daemon is dead too;
         # drop it so the rebind dials the replacement instead of a corpse.
         try:
@@ -937,6 +1072,12 @@ class _Worker:
                     "traceback": traceback.format_exc(),
                 },
                 exit_code=3)
+        # #153: an already-connected executor must arm/disarm the dialog guard
+        # for this request's stamp before running user code or pumping events.
+        try:
+            self._sync_dialog_guard()
+        except Exception as e:  # noqa: BLE001 - the call itself must still run
+            self._call_warnings.append(f"handoff dialog guard sync failed: {e}")
         # Issue #21: a mid-call target change (switch_tab) must swap the
         # running heredoc's `page` name too, not just the next call's.
         # Also reconcile the live page against the session's DURABLE current
@@ -1054,6 +1195,13 @@ class _Worker:
                     return self._finish(buf, error=error, exit_code=3)
         finally:
             self._active_globals = None
+            # #153: apply the guard state after user code. handoff() raises the
+            # guard mid-call; arming here (plus flushing events) means the very
+            # next call cannot auto-dismiss a dialog the human is about to see.
+            try:
+                self._sync_dialog_guard()
+            except Exception:  # noqa: BLE001 - never fail the response over this
+                pass
         return self._finish(
             buf,
             return_value=return_value,
