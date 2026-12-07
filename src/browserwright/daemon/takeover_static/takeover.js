@@ -206,7 +206,11 @@
   // legitimately sends no frames, so only this signal (or waiting for a
   // first frame) starts the no-frames countdown; the next frame clears it.
   function applyStreamUpdate(msg) {
-    if (!msg.active) scheduleNoFramesHint();
+    if (msg.active) return;
+    // One countdown per gap: repeated notices while the stream stays down
+    // (a restart failing on every poll) must not keep pushing the hint out.
+    const hintShown = noFramesHintEl && !noFramesHintEl.hidden;
+    if (noFramesTimer === null && !hintShown) scheduleNoFramesHint();
   }
 
   function applyTabUpdate(msg) {

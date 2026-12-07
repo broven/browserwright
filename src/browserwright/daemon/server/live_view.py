@@ -95,6 +95,10 @@ class LiveViewViewer:
         self._pending_frame = (header_json, jpeg_bytes)
         self._wake.set()
 
+    def drop_pending_frame(self) -> None:
+        """Forget a queued, not yet sent frame (the stream it came from stopped)."""
+        self._pending_frame = None
+
     async def stop(self) -> None:
         if self._closed:
             return
@@ -587,6 +591,13 @@ class HandoffLiveView:
         self._spawn_bg(_poke())
 
     async def stop(self) -> None:
+        # Mark stopped and cancel the poll *before* waiting for the lock: a
+        # poll may hold it through slow attach attempts (each bounded by its
+        # own CDP timeout), and ending the handoff must not queue behind them.
+        self._stopped = True
+        poll = self._tab_poll_task
+        if poll is not None and not poll.done():
+            poll.cancel()
         async with self._lock:
             await self._stop_locked()
 
@@ -858,7 +869,9 @@ class HandoffLiveView:
             )
             return
         self._tabs = list(raw_tabs)
-        self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+        # Only forget tabs that left; a tab first seen here stays "new" so the
+        # next poll still auto-follows it (e.g. a popup opened meanwhile).
+        self._known_tab_ids &= {t["targetId"] for t in raw_tabs}
         candidates = sorted(raw_tabs, key=lambda t: t["targetId"] != self._target_id)
         for tab in candidates:
             if self._stopped or self._channel is not None:
@@ -1056,6 +1069,14 @@ class HandoffLiveView:
                 if previous_channel is not None:
                     await self._stop_screencast_locked(previous_channel)
             ch = await self._ensure_channel_locked(target_id)
+            # Membership is re-checked by the *last* await before the switch
+            # is published, so no caller can grant input from a tab set that
+            # was queried before its own awaits (stop, open, Page.enable).
+            if self._list_tabs is not None and not self._stopped:
+                members = await self._fetch_tabs_locked()
+                if not any(t["targetId"] == target_id for t in members):
+                    self._known_tab_ids.discard(target_id)
+                    return False
             if (still_wanted is not None and not still_wanted()) or self._stopped:
                 return False
             self._channel = ch
@@ -1106,6 +1127,10 @@ class HandoffLiveView:
         need it (their `tab` message starts the countdown).
         """
         if not self._stopped:
+            # A frame still queued for a slow viewer predates the gap; sending
+            # it after this notice would read as "the stream came back".
+            for viewer in list(self._viewers):
+                viewer.drop_pending_frame()
             self._broadcast_control(json.dumps({"type": "stream", "active": False}))
 
     async def _restart_screencast_best_effort_locked(self) -> None:

@@ -449,3 +449,123 @@ async def test_abandoned_switch_tells_the_page_the_picture_stopped():
         assert {"type": "stream", "active": False} in workspace.viewer.messages
     finally:
         await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_switch_target_leaving_during_the_stop_is_not_published():
+    workspace = await Workspace().start()
+    try:
+        workspace.live._tab_poll_task.cancel()
+        a = workspace.channels["a"]
+        a.resume_stop = asyncio.Event()
+        switch = asyncio.create_task(workspace.live.switch_to_session_tab("b"))
+        try:
+            await asyncio.wait_for(a.stop_entered.wait(), timeout=2)
+            # B leaves the session while A's stream is stopping.
+            workspace.tabs = [t for t in workspace.tabs if t["targetId"] != "b"]
+        finally:
+            a.resume_stop.set()
+            await switch
+        assert workspace.live.target_id != "b"
+        assert workspace.live._channel is not workspace.channels["b"]
+        assert workspace.live.dispatch_tap(10, 10, "b") is False
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_heal_skips_a_candidate_that_left_while_an_earlier_one_was_failing():
+    workspace = await Workspace().start()
+    try:
+        workspace.live._tab_poll_task.cancel()
+        workspace.live._channel = None
+        workspace.live._channel_gen += 1
+        open_real = workspace.open_channel
+
+        async def open_channel(session, tid):
+            if tid == "c":
+                # While C fails, B leaves the session.
+                workspace.tabs = [t for t in workspace.tabs if t["targetId"] != "b"]
+                raise RuntimeError("never attachable")
+            return await open_real(session, tid)
+
+        workspace.manager._open_channel = open_channel
+        workspace.live._open_channel = open_channel
+        workspace.tabs = [
+            {"targetId": "c", "url": "https://c.example/", "title": "C"},
+            {"targetId": "b", "url": "https://b.example/", "title": "B"},
+            {"targetId": "a", "url": "https://a.example/", "title": "A"},
+        ]
+        workspace.live._target_id = "c"
+        await workspace.live._heal_shown_channel_locked()
+        assert workspace.live._channel is not workspace.channels["b"]
+        assert workspace.live.target_id != "b"
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_heal_leaves_a_newly_seen_popup_for_the_next_poll_to_follow():
+    workspace = await Workspace().start()
+    try:
+        workspace.live._tab_poll_task.cancel()
+        workspace.live._channel = None
+        workspace.live._channel_gen += 1
+        workspace.tabs.append(
+            {"targetId": "p", "url": "https://a.example/popup", "title": "P", "openerId": "a"}
+        )
+        await workspace.live._heal_shown_channel_locked()
+        assert workspace.live.target_id == "a"
+        await workspace.live.refresh_tabs()
+        assert workspace.live.target_id == "p", "popup seen during heal was never followed"
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_gap_drops_a_frame_still_queued_for_a_slow_viewer():
+    workspace = await Workspace().start()
+    try:
+        live = workspace.live
+        viewer = next(iter(live._viewers))
+        viewer.enqueue_frame('{"type":"frame","seq":99}', b"old-jpeg")
+        live._announce_stream_gap()
+        assert viewer._pending_frame is None
+    finally:
+        await workspace.close()
+
+
+@pytest.mark.asyncio
+async def test_ending_the_view_does_not_wait_for_a_slow_heal():
+    workspace = await Workspace().start()
+    try:
+        live = workspace.live
+        live._channel = None
+        live._channel_gen += 1
+        slow = asyncio.Event()
+
+        async def open_channel(session, tid):
+            await slow.wait()  # an attach that would take its full CDP timeout
+            raise RuntimeError("timeout")
+
+        workspace.manager._open_channel = open_channel
+        live._open_channel = open_channel
+        # Only C is left, and attaching it hangs.
+        workspace.tabs = [{"targetId": "c", "url": "https://c.example/", "title": "C"}]
+        live._known_tab_ids = {"c"}
+        live._tabs = [{"targetId": "c", "url": "https://c.example/", "title": "C", "openerId": ""}]
+        live._target_id = "c"
+        # Drive the real poll task (the one `stop()` must not queue behind).
+        live._tab_poll_interval_s = 0.05
+        if live._tab_poll_task is None or live._tab_poll_task.done():
+            live._tab_poll_task = asyncio.create_task(live._tab_poll_loop())
+        live._tab_poll_wake.set()
+        for _ in range(100):  # wait until the poll is inside the hanging attach
+            if live._lock.locked():
+                break
+            await asyncio.sleep(0.01)
+        assert live._lock.locked(), "poll never reached the hanging attach"
+        await asyncio.wait_for(workspace.manager.stop("handoff"), timeout=1.0)
+        assert live._stopped
+    finally:
+        await workspace.close()
