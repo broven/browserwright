@@ -73,6 +73,7 @@ class Handoff:
     _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     _timer: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
     _handback_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    _arming_task: asyncio.Task[Any] | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_pending(self) -> bool:
@@ -125,6 +126,7 @@ class HandoffRegistry:
         self._on_created_hooks: list[HandoffHook] = []
         self._on_state_change_hooks: list[HandoffHook] = []
         self._hook_tasks: set[asyncio.Task[Any]] = set()
+        self._start_barrier: Callable[[Handoff], Awaitable[None]] | None = None
 
     def _on_hook_task_done(self, task: asyncio.Task[Any]) -> None:
         self._hook_tasks.discard(task)
@@ -157,6 +159,45 @@ class HandoffRegistry:
                     task.add_done_callback(self._on_hook_task_done)
             except Exception as exc:  # noqa: BLE001 - hooks must not break registry state
                 logger.warning("handoff hook failed: %s", type(exc).__name__)
+
+    def set_start_barrier(self, callback: Callable[[Handoff], Awaitable[None]]) -> None:
+        """Install the takeover watcher-arming callback (separate from notifiers).
+
+        The verb bounds its wait; timing out the RPC must not cancel arming.
+        The task itself belongs to the pending handoff and is retained here.
+        """
+        self._start_barrier = callback
+
+    def _begin_arming(self, handoff: Handoff) -> None:
+        if self._start_barrier is None or handoff._arming_task is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        barrier = self._start_barrier
+
+        async def run_barrier() -> None:
+            await barrier(handoff)
+
+        task = loop.create_task(run_barrier())
+        handoff._arming_task = task
+        self._hook_tasks.add(task)
+        task.add_done_callback(self._on_hook_task_done)
+
+    async def wait_armed(self, handoff_id: str) -> None:
+        handoff = self._by_id.get(handoff_id)
+        if handoff is None or not handoff.is_pending:
+            return
+        self._begin_arming(handoff)
+        task = handoff._arming_task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not handoff.is_pending and task.cancelled():
+                    return
+                raise
 
     def on_created(self, callback: HandoffHook) -> None:
         """Register a creation-only hook, fired once when a new handoff is created.
@@ -252,6 +293,7 @@ class HandoffRegistry:
         except RuntimeError:
             h._timer = None
 
+        self._begin_arming(h)
         self._fire_hooks(self._on_created_hooks, h)
         return h, True, gen
 
@@ -387,6 +429,8 @@ class HandoffRegistry:
             h._timer = None
         h.state = new_state
         h.ended_at = time.time()
+        if h._arming_task is not None and not h._arming_task.done():
+            h._arming_task.cancel()
         if final is not None:
             h.final = final
         if self._pending_by_session.get(h.session_id) == h.id:

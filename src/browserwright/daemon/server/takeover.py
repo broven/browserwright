@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import idna
 import websockets
 from websockets.asyncio.server import ServerConnection, serve
 
@@ -73,9 +74,11 @@ _IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 
 def _idna_host(host: str) -> str:
     """ASCII (punycode) form of a host, accepting IDN labels."""
+    if host.startswith("[") and host.endswith("]"):
+        return host.lower()
     try:
-        return host.encode("idna").decode("ascii").lower()
-    except UnicodeError as exc:
+        return idna.encode(host, uts46=True, transitional=False).decode("ascii").lower()
+    except idna.IDNAError as exc:
         raise ValueError("Invalid domain") from exc
 
 
@@ -293,7 +296,7 @@ class TakeoverServer:
         self.register_ws_handler("switch", self._on_ws_switch)
         self.register_ws_handler("navigate", self._on_ws_navigate)
         self.register_ws_handler("dialog-answer", self._on_ws_dialog_answer)
-        self._registry.on_created(self._on_handoff_created)
+        self._registry.set_start_barrier(self._on_handoff_created)
         self._registry.on_state_change(self._on_handoff_state_change)
 
     async def _on_handoff_created(self, h: Handoff) -> None:

@@ -911,6 +911,8 @@ class SessionVerbsMixin:
         self, client: ClientState, params: dict, req_id: int | None,
     ) -> None:
         """Start (or idempotently return) the session's pending handoff."""
+        import asyncio
+
         from .handoff import (
             DEFAULT_HANDOFF_TIMEOUT_S,
             MAX_HANDOFF_TIMEOUT_S,
@@ -976,6 +978,14 @@ class SessionVerbsMixin:
             reason.strip(),
             timeout_s=float(raw_timeout),
         )
+        try:
+            # Watchers start with the registry record. Wait for Page.enable on
+            # the current tab set before exposing the returned URL, but spend
+            # at most 0.5s total so the handoff primitive remains non-blocking.
+            # The registry shields its retained task; timeout is not teardown.
+            await asyncio.wait_for(registry.wait_armed(h.id), timeout=0.5)
+        except asyncio.TimeoutError:
+            logger.warning("handoff watcher arming timed out: count=%d", 1)
         await self._send_to_client(client.client_id, _result_response(req_id, {
             "id": h.id,
             "url": f"{base_url.rstrip('/')}/h/{h.id}",

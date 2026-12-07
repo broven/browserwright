@@ -49,7 +49,7 @@ constrain `handoff wait`):
 
 | exit | state / condition | output |
 |---|---|---|
-| **0** | `handed_back` | final URL and title of the session's front tab (read via `Upstream.list_tabs` / `current_page` before transitioning) |
+| **0** | `handed_back` | final URL and title of the shown tab (else the session's front tab), captured before transitioning |
 | **75** | `pending` | `"still pending, run the same command again"` (agent re-runs the same `wait` command) |
 | **4** | `declined` | user declined the handoff |
 | **3** | `expired` or `cancelled` | message explicitly names `expired` or `cancelled` |
@@ -119,7 +119,12 @@ the port and fix, and never silently falls back to another port.
 - **Screencast fan-out & backpressure (`daemon/server/live_view.py`):** one
   `HandoffLiveView` belongs to each pending handoff. Since #153 it enables
   `Page` on session tabs at handoff start, before any viewer, so dialogs opened
-  before the phone connects are observed (see 4c). The shown tab's screencast
+  before the phone connects are observed (see 4c). The start verb awaits the
+  registry's arming barrier for at most **0.5 s total** before replying. A
+  timeout returns anyway, logs a WARNING containing only a count, and leaves
+  the retained arming task running; ending the handoff cancels it and reclaims
+  its channels. Creation notifications are independent of this barrier.
+  The shown tab's screencast
   starts only with ≥ 1 viewer, reusing that tab's watcher channel: it calls
   `Page.bringToFront` (so background tabs produce compositor frames) and
   `Page.startScreencast{format:"jpeg", quality:60, maxWidth:1280, maxHeight:1280, everyNthFrame:1}`.
@@ -216,8 +221,9 @@ page and the daemon never branch on backend (ADR-0003).
   session's live tab set before switching (rejects anything else with an
   error). `{"type":"navigate","url"}` normalizes and validates the URL
   (`normalize_navigation_url`): only `http(s)`, bare domains become
-  `https://…` (IDNs use IDNA/punycode). Schemes are parsed only at the start of
-  an address, so `example.com/?next=https://other.example` remains a bare host.
+  `https://…` (IDNs use non-transitional UTS46/punycode, matching browser URL
+  parsing, including `faß.de` → `xn--fa-hia.de`). Schemes are parsed only at
+  the start of an address, so `example.com/?next=https://other.example` remains a bare host.
   `javascript:`, `file:`, `chrome:`, `data:`, `about:`, `blob:`, `ftp:`,
   protocol-relative, whitespace/control-character URLs are rejected.
   Navigation itself runs off the reader loop (`Page.navigate`) so a
@@ -235,11 +241,17 @@ page and the daemon never branch on backend (ADR-0003).
   channel receives `Page.handleJavaScriptDialog` (never the channel that
   happens to be shown after an await). A dialog on a non-shown tab first
   revalidates live session membership, then auto-switches to that tab.
-  Switches promote/demote **the same PageChannel**: on extension the stream
-  is per-tab and closing a second channel would stop it; on raw CDP only a
-  session enabled when the dialog opened can answer it. Never close a pending
-  dialog's owner while it is open. Switching away hides its modal but keeps
-  its record and channel, and switching back re-shows the same dialog id.
+  Switches change only the shown pointer and stream: a per-target cleanup
+  registry and **one stable event subscription** retain both channels across
+  every stop/start await, including cancellation. On extension the stream is
+  per-tab and closing a second channel would stop it; on raw CDP only a session
+  enabled when the dialog opened can answer it. Switching away hides its modal
+  but keeps its record and channel, and switching back re-shows the same id.
+  **Session membership overrides a pending dialog:** if a tab leaves the set,
+  close its watcher, drop its record and reject answers (freshly revalidate
+  membership before writing). A background dialog's identity is recorded
+  before membership queries, then rechecked after every query/switch await;
+  closed/replaced dialogs must never be followed or re-shown.
   Answers bypass the view lock so they cannot queue behind a blocked click.
   `Page.enable` does **not** replay existing dialogs in Chromium (PageHandler
   `Enable` vs `DidRunJavaScriptDialog`); see the limitation below.
@@ -282,7 +294,9 @@ page and the daemon never branch on backend (ADR-0003).
   registered immediately on open, before `Page.enable` or any other await,
   covering first-viewer cancellation during initialization.
 - **Logging.** Only message types and counts at DEBUG; tap coordinates, URLs,
-  dialog text, prompt answers, and frames never reach the log.
+  dialog text, prompt answers, and frames never reach the log. Both raw-CDP
+  client and extension relay websocket loggers have independent INFO floors,
+  so raising application/root logging to DEBUG cannot dump `promptText`.
 
 ### 4d. Accepted takeover limitations (readiness revision Q30/Q32)
 

@@ -381,6 +381,8 @@ def test_geom_pinch_and_double_tap_zoom():
         ("bücher.example", "https://xn--bcher-kva.example"),
         ("bücher.example/path?q=1", "https://xn--bcher-kva.example/path?q=1"),
         ("BÜCHER.Example", "https://xn--bcher-kva.example"),
+        ("faß.de", "https://xn--fa-hia.de"),
+        ("faß.de:8443/path", "https://xn--fa-hia.de:8443/path"),
     ],
 )
 def test_normalize_navigation_url_valid(raw: str, expected: str):

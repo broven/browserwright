@@ -163,7 +163,6 @@ class HandoffLiveView:
         self._lock = asyncio.Lock()
         self._viewers: set[LiveViewViewer] = set()
         self._channel: PageChannel | None = None
-        self._unsubscribe: Callable[[], None] | None = None
         self._channel_gen = 0
         self._target_id = ""
         self._tab_url = ""
@@ -183,7 +182,10 @@ class HandoffLiveView:
         self._known_tab_ids: set[str] = set()
         self._previous_target_id: str = ""
         self._last_tabs_json: str | None = None
-        self._bg_channels: dict[str, tuple[PageChannel, Callable[[], None]]] = {}
+        # One cleanup owner and one stable subscription per target throughout
+        # the handoff. Changing shown/watcher roles never removes either.
+        self._channels: dict[str, PageChannel] = {}
+        self._channel_subscriptions: dict[str, Callable[[], None]] = {}
         # Open JS dialogs keyed by target: a dialog stays open in its tab even
         # when the user switches the live view away, so switching back must
         # re-show its modal (CDP never re-emits javascriptDialogOpening).
@@ -540,13 +542,20 @@ class HandoffLiveView:
             raise ValueError("dialog is no longer open")
         if self._stopped:
             raise RuntimeError("live view is stopped")
-        if target_id == self._target_id and self._channel is not None:
-            ch: PageChannel | None = self._channel
-        else:
-            entry = self._bg_channels.get(target_id)
-            ch = entry[0] if entry is not None else None
+        ch = self._channels.get(target_id)
         if ch is None:
-            raise RuntimeError("dialog channel is gone")
+            raise ValueError("dialog is no longer open")
+        if self._list_tabs is not None:
+            tabs = await self._fetch_tabs_locked()
+            if not any(tab["targetId"] == target_id for tab in tabs):
+                self._known_tab_ids.discard(target_id)
+                self._tabs = [tab for tab in self._tabs if tab["targetId"] != target_id]
+                self._broadcast_dialog_closed(target_id)
+                self._spawn_bg(self._retire_removed_target(target_id, ch))
+                raise ValueError("dialog target is no longer in this session")
+        # It may have closed/reopened while membership was being queried.
+        if self._open_dialogs.get(target_id) is not record or self._channels.get(target_id) is not ch:
+            raise ValueError("dialog is no longer open")
         params: dict[str, Any] = {"accept": bool(accept)}
         if prompt_text is not None:
             params["promptText"] = prompt_text
@@ -556,6 +565,11 @@ class HandoffLiveView:
         # immediately have opened the next dialog. Never clear the newer one.
         if self._open_dialogs.get(target_id) is record:
             self._broadcast_dialog_closed(target_id)
+
+    async def _retire_removed_target(self, target_id: str, channel: PageChannel) -> None:
+        async with self._lock:
+            if self._channels.get(target_id) is channel:
+                await self._close_target_locked(target_id)
 
     def _schedule_tab_pokes(self) -> None:
         if self._list_tabs is None or self._stopped:
@@ -865,244 +879,185 @@ class HandoffLiveView:
         except asyncio.CancelledError:
             raise
 
+    async def _ensure_channel_locked(self, target_id: str) -> PageChannel:
+        existing = self._channels.get(target_id)
+        if existing is not None:
+            return existing
+        ch = await self._open_channel(self.session_id, target_id)
+        # Publish cleanup ownership immediately after open, before any await
+        # or subscription work. The subscription remains stable across roles.
+        self._channels[target_id] = ch
+        try:
+            self._channel_subscriptions[target_id] = ch.subscribe(
+                lambda event, _tid=target_id, _ch=ch: self._on_page_event(_tid, _ch, event)
+            )
+            await ch.send("Page.enable", {})
+        except BaseException:
+            await self._close_target_locked(target_id)
+            raise
+        return ch
+
+    async def _close_target_locked(self, target_id: str) -> None:
+        ch = self._channels.get(target_id)
+        if ch is None:
+            return
+        if target_id in self._open_dialogs:
+            self._broadcast_dialog_closed(target_id)
+        unsubscribe = self._channel_subscriptions.pop(target_id, None)
+        if unsubscribe is not None:
+            unsubscribe()
+        if self._channel is ch:
+            self._channel = None
+            self._channel_gen += 1
+            self._streaming = False
+            self._last_frame = None
+            self._main_frame_id = None
+        # Retain cleanup ownership if this await is cancelled. Handoff end can
+        # still find and close every channel, even an interrupted retirement.
+        await ch.close()
+        if self._channels.get(target_id) is ch:
+            self._channels.pop(target_id, None)
+
     async def _sync_bg_channels_locked(self) -> None:
-        """Maintain lightweight ``Page.enable`` channels on non-shown session
-        tabs so JS dialogs opened in background tabs are caught immediately."""
+        """Keep Page-enabled channels exactly for the session's live tab set.
+
+        A pending dialog never overrides ownership: leaving the session closes
+        the watcher and drops the record, even if the dialog remains open.
+        """
         if self._list_tabs is None or self._stopped:
             return
-        wanted = {t["targetId"] for t in self._tabs if t["targetId"] != self._target_id}
-        live_ids = {t["targetId"] for t in self._tabs}
-
-        # Close channels for tabs that became shown or were closed. A watcher
-        # that owns a still-open dialog is kept until the dialog closes (it is
-        # the session that must answer it, F3), unless its tab is gone.
-        for tid in list(self._bg_channels):
-            if tid in wanted:
-                continue
-            if tid in self._open_dialogs:
-                continue
-            ch, unsub = self._bg_channels.pop(tid)
-            if tid not in live_ids and tid in self._open_dialogs:
-                self._broadcast_dialog_closed(tid)
-            with contextlib.suppress(Exception):
-                unsub()
-            with contextlib.suppress(Exception):
-                await ch.close()
-
-        # Open lightweight watchers for newly discovered non-shown session tabs.
-        for tid in sorted(wanted):
-            if tid in self._bg_channels:
-                continue
+        wanted = {tab["targetId"] for tab in self._tabs}
+        for target_id in list(self._channels):
+            if target_id not in wanted:
+                await self._close_target_locked(target_id)
+        for target_id in sorted(wanted):
             try:
-                ch = await self._open_channel(self.session_id, tid)
-            except Exception:  # noqa: BLE001 - best-effort bg dialog watcher
-                continue
-            if self._stopped or tid == self._target_id:
-                with contextlib.suppress(Exception):
-                    await ch.close()
-                continue
-            # Own the opened channel before subscription or any await, so
-            # every exception/cancellation path has a reclaimable resource.
-            self._bg_channels[tid] = (ch, lambda: None)
-            try:
-                unsub = ch.subscribe(
-                    lambda ev, _tid=tid: self._on_bg_channel_event(_tid, ev)
+                await self._ensure_channel_locked(target_id)
+            except Exception as exc:  # noqa: BLE001 - a later poll can retry
+                logger.debug(
+                    "live_view(%s): watcher unavailable (%s)",
+                    self.handoff_id, type(exc).__name__,
                 )
-                self._bg_channels[tid] = (ch, unsub)
-                with contextlib.suppress(Exception):
-                    await ch.send("Page.enable", {})
-            except BaseException:
-                _channel, unsubscribe = self._bg_channels.pop(tid)
-                unsubscribe()
-                with contextlib.suppress(Exception):
-                    await ch.close()
-                raise
 
     async def _close_bg_channels_locked(self) -> None:
-        for _tid, (ch, unsub) in list(self._bg_channels.items()):
+        # Despite the historical name this is the complete cleanup registry,
+        # including the shown tab and channels in an interrupted role switch.
+        for target_id in list(self._channels):
             with contextlib.suppress(Exception):
-                unsub()
-            with contextlib.suppress(Exception):
-                await ch.close()
-        self._bg_channels.clear()
+                await self._close_target_locked(target_id)
 
-    def _on_bg_channel_event(self, target_id: str, event: dict[str, Any]) -> None:
-        if self._stopped or target_id == self._target_id:
+    def _on_page_event(
+        self, target_id: str, ch: PageChannel, event: dict[str, Any],
+    ) -> None:
+        """Stable per-target listener: role changes never create an event gap."""
+        if self._stopped or self._channels.get(target_id) is not ch:
             return
         method = event.get("method")
         params = event.get("params") or {}
         if method == "Page.javascriptDialogOpening" and isinstance(params, dict):
-            self._spawn_bg(self._handle_bg_dialog_opening(target_id, dict(params)))
-        elif method == "Page.javascriptDialogClosed":
-            self._broadcast_dialog_closed(target_id)
-
-    async def _handle_bg_dialog_opening(
-        self, target_id: str, params: dict[str, Any],
-    ) -> None:
-        async with self._lock:
-            if self._stopped:
+            if self._started and self._list_tabs is not None and target_id not in self._known_tab_ids:
                 return
-            # Re-validate membership under the lock before attaching (F6): a
-            # stale watcher whose tab left the session's set must never be
-            # brought on screen. Any doubt also means "do not attach".
+            # Store identity synchronously before any membership query. A
+            # subsequent Closed event can invalidate this exact dialog while
+            # that query is in flight.
+            record = self._dialog_payload(target_id, params)
+            self._open_dialogs[target_id] = record
+            if target_id == self._target_id:
+                self._broadcast_dialog(record)
+            else:
+                self._spawn_bg(self._handle_bg_dialog_opening(target_id, record["dialogId"]))
+            return
+        if method == "Page.javascriptDialogClosed":
+            self._broadcast_dialog_closed(target_id)
+            return
+        if target_id == self._target_id and ch is self._channel:
+            self._on_channel_event(self._channel_gen, ch, event)
+        elif method in ("Target.targetDestroyed", "Target.detachedFromTarget"):
+            self._tab_poll_wake.set()
+
+    async def _handle_bg_dialog_opening(self, target_id: str, dialog_id: str) -> None:
+        async with self._lock:
+            record = self._open_dialogs.get(target_id)
+            if self._stopped or record is None or record["dialogId"] != dialog_id:
+                return
             if self._list_tabs is not None:
                 try:
                     raw_tabs = await self._fetch_tabs_locked()
-                except Exception:  # noqa: BLE001 - doubt -> do not attach
+                except Exception:  # noqa: BLE001 - uncertainty never grants access
                     return
-                if not any(t["targetId"] == target_id for t in raw_tabs):
-                    logger.debug(
-                        "live_view(%s): ignoring dialog for non-member target=%s",
-                        self.handoff_id,
-                        target_id,
-                    )
+                # Closed/replaced while the membership query awaited? Do not
+                # switch to it, and never re-create a record from a stale event.
+                if self._open_dialogs.get(target_id) is not record:
                     return
-                self._tabs = [
-                    {
-                        "targetId": t["targetId"],
-                        "url": t["url"],
-                        "title": t["title"],
-                        "openerId": t.get("openerId", ""),
-                    }
-                    for t in raw_tabs
-                ]
-                self._known_tab_ids = {t["targetId"] for t in raw_tabs}
+                self._tabs = raw_tabs
+                self._known_tab_ids = {tab["targetId"] for tab in raw_tabs}
+                if target_id not in self._known_tab_ids:
+                    await self._close_target_locked(target_id)
+                    return
+            if self._open_dialogs.get(target_id) is not record:
+                return
             if self._target_id != target_id:
-                tab_info = next(
-                    (t for t in self._tabs if t["targetId"] == target_id), None
-                )
-                url = tab_info["url"] if tab_info else ""
-                title = tab_info["title"] if tab_info else ""
+                tab = next((t for t in self._tabs if t["targetId"] == target_id), {})
                 await self._attach_target_locked(
-                    target_id,
-                    url=url,
-                    title=title,
+                    target_id, url=tab.get("url", ""), title=tab.get("title", ""),
                 )
                 await self._sync_bg_channels_locked()
                 self._broadcast_tabs_if_changed(force=True)
-            self._broadcast_dialog(self._dialog_payload(target_id, params))
+            # Another event may have closed/replaced it during stop/start too.
+            if self._open_dialogs.get(target_id) is record:
+                self._broadcast_control(json.dumps(record))
 
     async def _close_channel_locked(self) -> None:
-        unsub = self._unsubscribe
-        self._unsubscribe = None
-        if unsub is not None:
-            with contextlib.suppress(Exception):
-                unsub()
-        ch = self._channel
-        self._channel = None
-        self._channel_gen += 1
-        self._last_frame = None
-        self._main_frame_id = None
-        if ch is None:
-            return
-        if not self._stopped and self._list_tabs is not None and any(
-            t["targetId"] == self._target_id for t in self._tabs
-        ):
-            # A pending handoff keeps Page enabled on all session tabs even
-            # without viewers. Switch only the screencast, not the CDP owner.
-            await self._demote_channel_to_watcher_locked(self._target_id, ch)
-            return
-        self._streaming = False
-        with contextlib.suppress(Exception):
-            await ch.close()
-
-    async def _demote_channel_to_watcher_locked(
-        self, target_id: str, ch: PageChannel,
-    ) -> None:
-        """Turn the streaming channel into a dialog watcher without closing its
-        underlying CDP session (the pending dialog belongs to that session)."""
-        await self._stop_screencast_locked(ch)
-        unsub = ch.subscribe(
-            lambda ev, _tid=target_id: self._on_bg_channel_event(_tid, ev)
-        )
-        self._bg_channels[target_id] = (ch, unsub)
+        if self._channel is not None:
+            await self._close_target_locked(self._target_id)
 
     async def _attach_target_locked(
-        self,
-        target_id: str,
-        *,
-        url: str = "",
-        title: str = "",
+        self, target_id: str, *, url: str = "", title: str = "",
     ) -> None:
-        if target_id == self._target_id and self._channel is not None:
-            # Re-selecting the shown tab must not demote it and then open a
-            # second channel for the same underlying extension tab/dialog.
+        if self._stopped:
+            return
+        ch = await self._ensure_channel_locked(target_id)
+        previous_shown = self._target_id
+        if ch is not self._channel:
+            # Both channels and their subscriptions stay registered throughout
+            # every await. Only commit the shown pointer after stopping the old
+            # stream; cancellation at any point remains fully reclaimable.
+            previous_channel = self._channel
+            committed = False
+            try:
+                if previous_channel is not None:
+                    await self._stop_screencast_locked(previous_channel)
+                self._channel = ch
+                self._channel_gen += 1
+                self._last_frame = None
+                self._main_frame_id = None
+                self._target_id = target_id
+                if previous_shown:
+                    self._previous_target_id = previous_shown
+                committed = True
+            finally:
+                # Cleanup ownership and event subscriptions never moved out of
+                # _channels/_channel_subscriptions, even on cancellation.
+                if not committed:
+                    self._last_frame = None
+        if previous_shown != target_id:
+            self._tab_url = url
+            self._tab_title = title
+        else:
             if url:
                 self._tab_url = url
             if title:
                 self._tab_title = title
-            self._broadcast_tab()
-            if self._viewers and not self._streaming:
-                await self._start_screencast_locked(self._channel)
-            return
-        # Reuse a watcher as the shown channel when one exists for this target:
-        # transfer ownership BEFORE starting a new screencast, so no stale
-        # watcher is ever closed under a live stream (F2: on extension both
-        # channels share the tab, and closing one stops the screencast).
-        promoted: PageChannel | None = None
-        if target_id in self._bg_channels:
-            promoted_ch, promoted_unsub = self._bg_channels.pop(target_id)
-            with contextlib.suppress(Exception):
-                promoted_unsub()
-            promoted = promoted_ch
-
-        await self._close_channel_locked()
-        if self._stopped:
-            if promoted is not None:
-                with contextlib.suppress(Exception):
-                    await promoted.close()
-            return
-
-        ch = promoted if promoted is not None else await self._open_channel(self.session_id, target_id)
-        try:
-            if self._stopped:
-                await ch.close()
-                return
-            gen = self._channel_gen + 1
-            self._channel_gen = gen
-            self._channel = ch
-            previous_shown = self._target_id
-            if previous_shown and previous_shown != target_id:
-                self._previous_target_id = previous_shown
-            self._target_id = target_id
-            self._tab_url = url
-            self._tab_title = title
-            self._main_frame_id = None
-
-            if self._worker_task is None or self._worker_task.done():
-                self._worker_task = asyncio.create_task(self._frame_worker())
-
-            self._unsubscribe = ch.subscribe(
-                lambda ev, _g=gen, _c=ch: self._on_channel_event(_g, _c, ev)
-            )
-            self._broadcast_tab()
-            # A JS dialog stays open in its tab while the user browses other
-            # tabs. Hide the old tab's modal (remembering it), and re-show the
-            # target's dialog if switching back to a tab that still has one.
-            if (
-                previous_shown
-                and previous_shown != target_id
-                and previous_shown in self._open_dialogs
-            ):
-                self._hide_dialog_modal_for(previous_shown)
-            stored_dialog = self._open_dialogs.get(target_id)
-            if stored_dialog is not None:
-                self._broadcast_control(json.dumps(stored_dialog))
-
-            # Enable Page events for navigation & JS dialog updates (best-effort).
-            if promoted is None:
-                with contextlib.suppress(Exception):
-                    await ch.send("Page.enable", {})
-            if self._viewers:
-                await self._start_screencast_locked(ch)
-        except BaseException:
-            # Close immediately on any error/cancellation so no channel leaks.
-            if self._channel is ch:
-                await self._close_channel_locked()
-            else:
-                with contextlib.suppress(Exception):
-                    await ch.close()
-            raise
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(self._frame_worker())
+        self._broadcast_tab()
+        if previous_shown != target_id and previous_shown in self._open_dialogs:
+            self._hide_dialog_modal_for(previous_shown)
+        record = self._open_dialogs.get(target_id)
+        if record is not None:
+            self._broadcast_control(json.dumps(record))
+        if self._viewers and not self._streaming:
+            await self._start_screencast_locked(ch)
 
     async def _start_screencast_locked(self, ch: PageChannel) -> None:
         with contextlib.suppress(Exception):
@@ -1189,18 +1144,6 @@ class HandoffLiveView:
         params = event.get("params") or {}
         if method == "Page.screencastFrame":
             self._incoming.put_nowait((gen, ch, params))
-            return
-        if method == "Page.javascriptDialogOpening" and isinstance(params, dict):
-            logger.debug(
-                "live_view(%s): dialog opening type=%s",
-                self.handoff_id,
-                params.get("type"),
-            )
-            self._broadcast_dialog(self._dialog_payload(self._target_id, params))
-            return
-        if method == "Page.javascriptDialogClosed":
-            logger.debug("live_view(%s): dialog closed", self.handoff_id)
-            self._broadcast_dialog_closed(self._target_id)
             return
         if method == "Page.frameNavigated":
             frame = params.get("frame") if isinstance(params, dict) else None

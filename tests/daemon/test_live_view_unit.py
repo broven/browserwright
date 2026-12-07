@@ -559,11 +559,13 @@ async def test_live_view_fanout_switch_to_last_viewer_and_nav_events():
     assert mgr.active_count() == 1
     assert not channels[0].closed
 
-    # switch_to closes old channel, opens new channel, calls bringToFront + startScreencast
+    # Switching changes the screencast, never the pending handoff's cleanup
+    # ownership/subscription for the old tab (it may open a dialog later).
     lv = mgr.get("h-2")
     assert lv is not None
     await lv.switch_to("t-2", url="https://two.example/", title="Two")
-    assert channels[0].closed
+    assert not channels[0].closed
+    assert "Page.stopScreencast" in [m for m, _ in channels[0].sent]
     assert len(channels) == 2
     assert channels[1].target_id == "t-2"
     assert "Page.bringToFront" in [m for m, _ in channels[1].sent]
@@ -584,6 +586,7 @@ async def test_live_view_fanout_switch_to_last_viewer_and_nav_events():
     assert not channels[1].closed
     assert "Page.stopScreencast" in [m for m, _ in channels[1].sent]
     await mgr.stop("h-2")
+    assert channels[0].closed
     assert channels[1].closed
 
 

@@ -31,6 +31,11 @@ from .._net import proxy_hint, proxy_toward, redact_url
 from .ws_liveness import connect_kwargs as liveness_kwargs, keep_alive
 
 logger = logging.getLogger(__name__)
+# CDP frames may contain prompt answers or other typed secrets. Never inherit
+# root DEBUG for websockets' own frame-body logging.
+_WS_LOGGER = logging.getLogger(__name__ + ".ws")
+if _WS_LOGGER.level < logging.INFO:
+    _WS_LOGGER.setLevel(logging.INFO)
 
 # Target-membership answers are deliberately three-valued. ``True`` and
 # ``False`` are authoritative answers; ``None`` means this adapter does not
@@ -504,7 +509,10 @@ class CdpUpstream:
             timeout = 30.0
         assert ws_url is not None
         proxy = proxy_toward(ws_url, self.session_proxy)
+        if _WS_LOGGER.level < logging.INFO:
+            _WS_LOGGER.setLevel(logging.INFO)
         connect_kwargs: dict[str, Any] = {
+            "logger": _WS_LOGGER,
             # Big max_size: CDP `Page.captureScreenshot` returns base64
             # blobs that comfortably exceed the websockets default 1MiB.
             "max_size": 100 * 1024 * 1024,
