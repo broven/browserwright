@@ -400,7 +400,7 @@ async def test_heal_never_regrants_a_tab_that_left_while_another_watcher_was_syn
             await poll
         assert workspace.live.target_id != "a"
         assert workspace.live._channel is not a
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
     finally:
         await workspace.close()
 
@@ -468,7 +468,7 @@ async def test_manual_switch_target_leaving_during_the_stop_is_not_published():
             await switch
         assert workspace.live.target_id != "b"
         assert workspace.live._channel is not workspace.channels["b"]
-        assert workspace.live.dispatch_tap(10, 10, "b") is False
+        assert workspace.live.dispatch_tap(10, 10, "b", workspace.live.focus_generation) is False
     finally:
         await workspace.close()
 
@@ -581,7 +581,7 @@ async def test_reselecting_a_shown_tab_that_left_revokes_its_input():
         async with workspace.live._lock:
             published = await workspace.live._attach_target_locked("a")
         assert published is False
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         await workspace.drain()
         assert _clicks(a) == []
     finally:
@@ -653,7 +653,7 @@ async def test_phone_reselecting_a_shown_tab_that_left_revokes_it():
         workspace.tabs = [t for t in workspace.tabs if t["targetId"] != "a"]
         with pytest.raises(ValueError):
             await workspace.live.switch_to_session_tab("a")
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         await workspace.drain()
         assert _clicks(a) == []
     finally:
@@ -677,7 +677,7 @@ async def test_first_attach_withdraws_a_front_tab_the_tab_list_says_left():
     try:
         live = workspace.live
         assert "a" not in live._known_tab_ids
-        assert live.dispatch_tap(10, 10, "a") is False
+        assert live.dispatch_tap(10, 10, "a", live.focus_generation) is False
     finally:
         await workspace.close()
 

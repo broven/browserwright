@@ -1616,6 +1616,8 @@ class HandoffLiveView:
         self._channel = None
         self._channel_gen += 1
         self._last_frame = None
+        self._reset_editables_for_target()
+        self._retire_input_worker()
         self._set_streaming(False)
         self._announce_stream_gap()
         self._tab_poll_wake.set()

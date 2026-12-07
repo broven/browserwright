@@ -186,3 +186,19 @@ async def test_retired_focus_does_not_block_new_tab_input_or_handback():
         assert pages["b"].delivered == ["fresh"]
         await ws.send(json.dumps({"type": "handback"}))
         await receive(ws, lambda msg: msg.get("state") == "handed_back", timeout=1)
+
+
+async def test_withdrawn_shown_tab_retires_its_input_without_waiting_for_a_heal():
+    async with takeover() as (server, _registry, handoff, ws, pages, tabs, binding):
+        live = server.live_views.get(handoff.id)
+        live._tab_poll_task.cancel()  # this test owns membership refresh/healing
+        old_page = pages["a"]
+        old_page.release = asyncio.Event()
+        await ws.send(json.dumps({"type": "insert", "text": "old", **binding}))
+        await asyncio.wait_for(old_page.insert_started.wait(), 1)
+        tabs.clear()
+        with pytest.raises(ValueError):
+            await live.switch_to_session_tab("a")
+        await ws.send(json.dumps({"type": "handback"}))
+        await receive(ws, lambda msg: msg.get("state") == "handed_back", timeout=1)
+        assert old_page.delivered == []
