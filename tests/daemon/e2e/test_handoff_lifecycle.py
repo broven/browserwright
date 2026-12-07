@@ -125,12 +125,23 @@ def _ws_action(takeover_url: str, action: str) -> list[dict]:
     ws_url = f"ws://{parsed.netloc}{parsed.path}/ws"
     origin = f"http://{parsed.netloc}"
 
+    async def _recv_state(ws, *, timeout: float = 5.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = max(0.05, deadline - time.monotonic())
+            raw = await asyncio.wait_for(ws.recv(), timeout=rem)
+            if not isinstance(raw, str):
+                continue
+            msg = json.loads(raw)
+            if msg.get("type") == "state":
+                return msg
+
     async def _run() -> list[dict]:
         msgs: list[dict] = []
         async with websockets.connect(ws_url, origin=origin, proxy=None) as ws:
-            msgs.append(json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0)))
+            msgs.append(await _recv_state(ws, timeout=5.0))
             await ws.send(json.dumps({"type": action}))
-            msgs.append(json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0)))
+            msgs.append(await _recv_state(ws, timeout=5.0))
         return msgs
 
     return asyncio.run(_run())
@@ -366,6 +377,8 @@ def test_handoff_lifecycle_cdp_create(e2e_cdp_daemon, handoff_site):
                 try:
                     while True:
                         raw = await asyncio.wait_for(ws.recv(), timeout=3.0)
+                        if not isinstance(raw, str):
+                            continue
                         msg = json.loads(raw)
                         if msg.get("state") == "cancelled":
                             saw_cancelled = True

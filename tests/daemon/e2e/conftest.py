@@ -1025,3 +1025,23 @@ def e2e_cdp_daemon(e2e_chrome_cdp, e2e_artifacts_dir, daemon_extra_env):
     _LIVE_DAEMON_LOGS.pop("daemon-cdp", None)
     _harvest_daemon_log(runtime_dir, log_path, "cdp daemon")
     shutil.rmtree(runtime_dir, ignore_errors=True)
+
+
+@pytest.fixture
+def takeover_phone(cft_binary):
+    """Seam-B fixture: separate mobile-emulated (iPhone 13) CfT browser for
+    driving takeover pages without sharing a profile or port with the remote
+    session Chrome.
+
+    Call ``phone = takeover_phone(url)`` to open a takeover URL in a fresh
+    iPhone 13 context; all contexts and the phone browser are cleaned up on
+    fixture teardown.
+    """
+    from ._takeover_phone import TakeoverPhonePool
+
+    pool = TakeoverPhonePool(executable_path=cft_binary, device="iPhone 13", headless=True)
+    try:
+        yield pool
+    finally:
+        pool.close()
+
