@@ -278,6 +278,17 @@
   }
 
   function showDialogModal(msg) {
+    // The same dialog can be announced again (tab switch, viewer replay).
+    // Re-rendering would reset the prompt text the user is typing.
+    if (
+      activeDialog &&
+      msg.dialogId &&
+      activeDialog.dialogId === msg.dialogId &&
+      dialogBackdrop &&
+      !dialogBackdrop.hidden
+    ) {
+      return;
+    }
     activeDialog = {
       dialogType: msg.dialogType || "alert",
       message: msg.message || "",

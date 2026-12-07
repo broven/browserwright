@@ -61,6 +61,13 @@ if _WS_LOGGER.level == logging.NOTSET or _WS_LOGGER.level < logging.INFO:
     _WS_LOGGER.setLevel(logging.INFO)
 
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "takeover_static"
+
+#: Watcher arming retries after a failed first attempt (front tab not yet
+#: resolvable, upstream reconnecting). Backoff 0.5 s → 4 s, about a minute
+#: in total; the first viewer arms watchers on its own after that.
+_ARMING_RETRY_ATTEMPTS = 18
+_ARMING_RETRY_FIRST_S = 0.5
+_ARMING_RETRY_MAX_S = 4.0
 _STATIC_ASSETS: dict[str, str] = {
     "takeover.css": "text/css; charset=utf-8",
     "takeover_geom.js": "application/javascript; charset=utf-8",
@@ -300,14 +307,29 @@ class TakeoverServer:
         self._registry.on_state_change(self._on_handoff_state_change)
 
     async def _on_handoff_created(self, h: Handoff) -> None:
-        if self._live_views is None or not h.is_pending:
+        """Arm the handoff's dialog watchers; keep retrying while it is pending.
+
+        The first attempt is what `handoff.start` waits for (bounded). A
+        transient failure (front tab not resolvable yet, upstream reconnecting)
+        must not leave the handoff unwatched until the first viewer arrives,
+        so later attempts continue in this same retained task.
+        """
+        if self._live_views is None:
             return
-        try:
-            await self._live_views.start(h.id, h.session_id)
-        except Exception as exc:  # noqa: BLE001 - never leak message payloads
-            logger.warning(
-                "takeover: watcher startup failed (%s)", type(exc).__name__,
-            )
+        delay = _ARMING_RETRY_FIRST_S
+        for attempt in range(_ARMING_RETRY_ATTEMPTS):
+            if not h.is_pending:
+                break
+            try:
+                await self._live_views.start(h.id, h.session_id)
+                break
+            except Exception as exc:  # noqa: BLE001 - never leak message payloads
+                logger.warning(
+                    "takeover: watcher startup failed (%s), attempt %d",
+                    type(exc).__name__, attempt + 1,
+                )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _ARMING_RETRY_MAX_S)
         if not h.is_pending:
             await self._live_views.stop(h.id)
 

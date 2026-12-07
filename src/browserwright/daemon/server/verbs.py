@@ -986,6 +986,10 @@ class SessionVerbsMixin:
             await asyncio.wait_for(registry.wait_armed(h.id), timeout=0.5)
         except asyncio.TimeoutError:
             logger.warning("handoff watcher arming timed out: count=%d", 1)
+        # The handoff may have ended (cancel, session end) while arming was
+        # awaited. Report the authority stamp as it is *now*, so the caller's
+        # executor never locks itself on a handoff that is already over.
+        stamp = registry.stamp_for_session(session_id)
         await self._send_to_client(client.client_id, _result_response(req_id, {
             "id": h.id,
             "url": f"{base_url.rstrip('/')}/h/{h.id}",
@@ -994,7 +998,8 @@ class SessionVerbsMixin:
             "expires_at": h.expires_at,
             "timeout_s": h.timeout_s,
             "created": created,
-            "gen": gen,
+            "gen": stamp["gen"],
+            "guard_id": stamp["id"],
         }))
 
     async def _handle_handoff_wait(

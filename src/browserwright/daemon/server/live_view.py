@@ -420,10 +420,12 @@ class HandoffLiveView:
                     )
                     await self._sync_bg_channels_locked()
                 else:
-                    # Bring to front again if already selected
+                    # Bring to front again if already selected, and restart a
+                    # stream that failed to start.
                     if self._channel is not None:
                         with contextlib.suppress(Exception):
                             await self._channel.send("Page.bringToFront", {})
+                    await self._restart_screencast_best_effort_locked()
                 self._broadcast_tabs_if_changed(force=True)
             else:
                 await self._attach_target_locked(target_id)
@@ -854,6 +856,8 @@ class HandoffLiveView:
                         self.handoff_id,
                         type(e).__name__,
                     )
+        # Self-heal a stream whose start failed during a switch.
+        await self._restart_screencast_best_effort_locked()
 
     async def _tab_poll_loop(self) -> None:
         try:
@@ -998,14 +1002,18 @@ class HandoffLiveView:
                 return
             if self._target_id != target_id:
                 tab = next((t for t in self._tabs if t["targetId"] == target_id), {})
-                await self._attach_target_locked(
+                switched = await self._attach_target_locked(
                     target_id, url=tab.get("url", ""), title=tab.get("title", ""),
+                    # The dialog may close while the old stream is stopping.
+                    still_wanted=lambda: self._open_dialogs.get(target_id) is record,
                 )
-                await self._sync_bg_channels_locked()
-                self._broadcast_tabs_if_changed(force=True)
-            # Another event may have closed/replaced it during stop/start too.
-            if self._open_dialogs.get(target_id) is record:
-                self._broadcast_control(json.dumps(record))
+                if switched:
+                    await self._sync_bg_channels_locked()
+                    self._broadcast_tabs_if_changed(force=True)
+            # No broadcast here: `_attach_target_locked` already announced the
+            # record when the switch committed (and a manual switch made while
+            # this handler waited for the lock did the same). A second
+            # announcement would reset the prompt text the user is typing.
 
     async def _close_channel_locked(self) -> None:
         if self._channel is not None:
@@ -1013,33 +1021,47 @@ class HandoffLiveView:
 
     async def _attach_target_locked(
         self, target_id: str, *, url: str = "", title: str = "",
-    ) -> None:
+        still_wanted: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Make ``target_id`` the shown tab. Returns False if it was abandoned.
+
+        ``still_wanted`` is re-checked after every await, right before the
+        switch commits: an auto-switch for a dialog must not land on a tab
+        whose dialog closed meanwhile.
+        """
         if self._stopped:
-            return
+            return False
         ch = await self._ensure_channel_locked(target_id)
+        if still_wanted is not None and not still_wanted():
+            return False
         previous_shown = self._target_id
         if ch is not self._channel:
             # Both channels and their subscriptions stay registered throughout
-            # every await. Only commit the shown pointer after stopping the old
-            # stream; cancellation at any point remains fully reclaimable.
+            # every await, so cancellation at any point remains reclaimable.
+            # The old channel stops accepting taps/navigation *before* the
+            # await: a tab that is being switched away from (e.g. it just left
+            # the session) must not receive input meanwhile.
             previous_channel = self._channel
-            committed = False
-            try:
-                if previous_channel is not None:
-                    await self._stop_screencast_locked(previous_channel)
-                self._channel = ch
-                self._channel_gen += 1
-                self._last_frame = None
-                self._main_frame_id = None
-                self._target_id = target_id
-                if previous_shown:
-                    self._previous_target_id = previous_shown
-                committed = True
-            finally:
-                # Cleanup ownership and event subscriptions never moved out of
-                # _channels/_channel_subscriptions, even on cancellation.
-                if not committed:
-                    self._last_frame = None
+            previous_url, previous_title = self._tab_url, self._tab_title
+            self._channel = None
+            self._channel_gen += 1
+            self._last_frame = None
+            if previous_channel is not None:
+                await self._stop_screencast_locked(previous_channel)
+            if (still_wanted is not None and not still_wanted()) or self._stopped:
+                # Abandon: show the previous tab again (if it still has a channel).
+                if previous_channel is not None and self._channels.get(previous_shown) is previous_channel:
+                    self._channel = previous_channel
+                    self._channel_gen += 1
+                    self._tab_url, self._tab_title = previous_url, previous_title
+                    await self._restart_screencast_best_effort_locked()
+                return False
+            self._channel = ch
+            self._channel_gen += 1
+            self._main_frame_id = None
+            self._target_id = target_id
+            if previous_shown:
+                self._previous_target_id = previous_shown
         if previous_shown != target_id:
             self._tab_url = url
             self._tab_title = title
@@ -1056,8 +1078,25 @@ class HandoffLiveView:
         record = self._open_dialogs.get(target_id)
         if record is not None:
             self._broadcast_control(json.dumps(record))
-        if self._viewers and not self._streaming:
+        await self._restart_screencast_best_effort_locked()
+        return True
+
+    async def _restart_screencast_best_effort_locked(self) -> None:
+        """Start the stream on the shown channel if viewers are waiting.
+
+        A failure is not fatal: the tab poll calls this again, so a transient
+        ``startScreencast`` error never leaves viewers without a picture.
+        """
+        ch = self._channel
+        if ch is None or not self._viewers or self._streaming or self._stopped:
+            return
+        try:
             await self._start_screencast_locked(ch)
+        except Exception as exc:  # noqa: BLE001 - retried by the next poll
+            logger.debug(
+                "live_view(%s): startScreencast failed (%s)",
+                self.handoff_id, type(exc).__name__,
+            )
 
     async def _start_screencast_locked(self, ch: PageChannel) -> None:
         with contextlib.suppress(Exception):
