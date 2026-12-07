@@ -905,6 +905,187 @@ class SessionVerbsMixin:
             "tabId": result.get("tabId"),
         }))
 
+    # ---- Handoff control verbs (ADR-0018) -----------------------------------
+
+    async def _handle_handoff_start(
+        self, client: ClientState, params: dict, req_id: int | None,
+    ) -> None:
+        """Start (or idempotently return) the session's pending handoff."""
+        from .handoff import (
+            DEFAULT_HANDOFF_TIMEOUT_S,
+            MAX_HANDOFF_TIMEOUT_S,
+            MIN_HANDOFF_TIMEOUT_S,
+        )
+
+        # Param validation runs FIRST (schema lock: never -32601 on empty params).
+        reason = params.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, -32602,
+                "BrowserwrightDaemon.handoff.start requires non-empty params.reason"))
+            return
+        raw_timeout = params.get("timeout_s", DEFAULT_HANDOFF_TIMEOUT_S)
+        if (isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, (int, float))
+                or raw_timeout < MIN_HANDOFF_TIMEOUT_S
+                or raw_timeout > MAX_HANDOFF_TIMEOUT_S):
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, -32602,
+                f"BrowserwrightDaemon.handoff.start params.timeout_s must be "
+                f"between {MIN_HANDOFF_TIMEOUT_S} and {MAX_HANDOFF_TIMEOUT_S}"))
+            return
+
+        session_id = await self._require_browser_session(
+            client, req_id, "BrowserwrightDaemon.handoff.start", params)
+        if session_id is None:
+            return
+        daemon = self.daemon
+        registry = getattr(daemon, "handoffs", None) if daemon is not None else None
+        if registry is None:
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, -32603,
+                "handoff.start unavailable: router is not attached to a daemon"))
+            return
+        base_url = getattr(daemon, "takeover_base_url", None)
+        if not base_url:
+            bind_err = getattr(daemon, "takeover_bind_error", None)
+            port = getattr(daemon, "takeover_configured_port", None)
+            detail = (
+                bind_err
+                or f"takeover listener is not running on port {port}"
+            )
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, -32603,
+                f"handoff.start unavailable: {detail}. Configure a free port "
+                "with --takeover-port / BD_TAKEOVER_PORT / takeover_port in "
+                "config.toml and restart the daemon."))
+            return
+
+        session_name = client.session_name
+        if not session_name:
+            try:
+                from ... import session_registry
+                rec = session_registry.get(session_id)
+                if isinstance(rec, dict) and rec.get("name"):
+                    session_name = str(rec["name"])
+            except Exception:  # noqa: BLE001
+                session_name = None
+        h, created, gen = registry.start(
+            session_id,
+            session_name or session_id,
+            reason.strip(),
+            timeout_s=float(raw_timeout),
+        )
+        await self._send_to_client(client.client_id, _result_response(req_id, {
+            "id": h.id,
+            "url": f"{base_url.rstrip('/')}/h/{h.id}",
+            "state": h.state,
+            "reason": h.reason,
+            "expires_at": h.expires_at,
+            "timeout_s": h.timeout_s,
+            "created": created,
+            "gen": gen,
+        }))
+
+    async def _handle_handoff_wait(
+        self, client: ClientState, params: dict, req_id: int | None,
+    ) -> None:
+        """Block up to timeout_s (<=100) waiting for a handoff to leave pending.
+
+        Works on a sessionless control connection (CLI only has the handoff id).
+        """
+        from .handoff import HANDOFF_UNKNOWN_ERROR_CODE
+
+        hid = params.get("id")
+        if not isinstance(hid, str) or not hid.strip():
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, -32602,
+                "BrowserwrightDaemon.handoff.wait requires params.id"))
+            return
+        raw_timeout = params.get("timeout_s", 100)
+        if (isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, (int, float))
+                or raw_timeout < 0
+                or raw_timeout > 100):
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, -32602,
+                "BrowserwrightDaemon.handoff.wait params.timeout_s must be "
+                "between 0 and 100"))
+            return
+        daemon = self.daemon
+        registry = getattr(daemon, "handoffs", None) if daemon is not None else None
+        if registry is None:
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, -32603,
+                "handoff.wait unavailable: router is not attached to a daemon"))
+            return
+        h = await registry.wait(hid.strip(), float(raw_timeout))
+        if h is None:
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, HANDOFF_UNKNOWN_ERROR_CODE,
+                f"unknown handoff id: {hid.strip()}"))
+            return
+        payload: dict[str, Any] = {
+            "id": h.id,
+            "state": h.state,
+            "reason": h.reason,
+            "expires_at": h.expires_at,
+        }
+        if h.final is not None:
+            payload["final"] = h.final
+        await self._send_to_client(
+            client.client_id, _result_response(req_id, payload))
+
+    async def _handle_handoff_cancel(
+        self, client: ClientState, params: dict, req_id: int | None,
+    ) -> None:
+        """Cancel a pending handoff (no-op returning state if already ended).
+
+        Works on a sessionless control connection.
+        """
+        from .handoff import HANDOFF_UNKNOWN_ERROR_CODE
+
+        hid = params.get("id")
+        if not isinstance(hid, str) or not hid.strip():
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, -32602,
+                "BrowserwrightDaemon.handoff.cancel requires params.id"))
+            return
+        daemon = self.daemon
+        registry = getattr(daemon, "handoffs", None) if daemon is not None else None
+        if registry is None:
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, -32603,
+                "handoff.cancel unavailable: router is not attached to a daemon"))
+            return
+        h = registry.cancel(hid.strip())
+        if h is None:
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, HANDOFF_UNKNOWN_ERROR_CODE,
+                f"unknown handoff id: {hid.strip()}"))
+            return
+        await self._send_to_client(client.client_id, _result_response(req_id, {
+            "id": h.id,
+            "state": h.state,
+        }))
+
+    async def _handle_handoff_list(
+        self, client: ClientState, params: dict, req_id: int | None,
+    ) -> None:
+        """List all pending handoffs. Works on a sessionless control connection."""
+        daemon = self.daemon
+        registry = getattr(daemon, "handoffs", None) if daemon is not None else None
+        if registry is None:
+            await self._send_to_client(client.client_id, _error_response(
+                req_id, -32603,
+                "handoff.list unavailable: router is not attached to a daemon"))
+            return
+        base_url = getattr(daemon, "takeover_base_url", None)
+        items = [h.to_dict(base_url=base_url) for h in registry.list_pending()]
+        await self._send_to_client(client.client_id, _result_response(req_id, {
+            "handoffs": items,
+        }))
+
 
 # The complete declared daemon-verb surface. Keep this explicit: recognition is
 # data, while each handler shares the same four-argument skeleton above.
@@ -920,6 +1101,10 @@ VERBS: dict[str, Handler] = {
     "BrowserwrightDaemon.killExecutor": SessionVerbsMixin._handle_kill_executor,
     "BrowserwrightDaemon.recoverSession": SessionVerbsMixin._handle_recover_session,
     "BrowserwrightDaemon.recover": SessionVerbsMixin._handle_recover,
+    "BrowserwrightDaemon.handoff.start": SessionVerbsMixin._handle_handoff_start,
+    "BrowserwrightDaemon.handoff.wait": SessionVerbsMixin._handle_handoff_wait,
+    "BrowserwrightDaemon.handoff.cancel": SessionVerbsMixin._handle_handoff_cancel,
+    "BrowserwrightDaemon.handoff.list": SessionVerbsMixin._handle_handoff_list,
     "BrowserwrightDaemon.extension.reload": SessionVerbsMixin._handle_extension_reload,
     "BrowserwrightDaemon.userscript.install": partial(
         SessionVerbsMixin._handle_userscript, verb="install"),

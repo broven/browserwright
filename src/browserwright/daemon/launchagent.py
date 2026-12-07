@@ -79,7 +79,10 @@ def is_installed() -> bool:
 
 def build_plist(*, extension_port: int | None,
                 facade_host: str | None = None,
-                facade_port: int | None = None) -> str:
+                facade_port: int | None = None,
+                takeover_port: int | None = None,
+                takeover_host: str | None = None,
+                takeover_public_url: str | None = None) -> str:
     """Emit the plist content.
 
     Hand-written rather than via ``plistlib`` because the schema is fixed and
@@ -97,6 +100,12 @@ def build_plist(*, extension_port: int | None,
         args += ["--facade-port", str(facade_port)]
     if facade_host is not None:
         args += ["--facade-host", str(facade_host)]
+    if takeover_port is not None:
+        args += ["--takeover-port", str(takeover_port)]
+    if takeover_host is not None:
+        args += ["--takeover-host", str(takeover_host)]
+    if takeover_public_url is not None:
+        args += ["--takeover-public-url", str(takeover_public_url)]
     log_dir = os.path.expanduser(LOG_DIR)
     stdout_path = f"{log_dir}/browserwright-daemon.stdout.log"
     stderr_path = f"{log_dir}/browserwright-daemon.stderr.log"
@@ -176,6 +185,9 @@ def launchctl(*args: str) -> tuple[int, str, str]:
 def install(*, extension_port: int | None,
             facade_host: str | None = None,
             facade_port: int | None = None,
+            takeover_port: int | None = None,
+            takeover_host: str | None = None,
+            takeover_public_url: str | None = None,
             force: bool = False) -> dict:
     """Write the plist and ``launchctl load -w`` it. Returns the report dict."""
     require_darwin("install")
@@ -190,6 +202,14 @@ def install(*, extension_port: int | None,
     reset_host = facade_host is not None and str(facade_host).strip() == ""
     if reset_host:
         facade_host = None
+    reset_takeover_host = takeover_host is not None and str(takeover_host).strip() == ""
+    if reset_takeover_host:
+        takeover_host = None
+    reset_takeover_pub = (
+        takeover_public_url is not None and str(takeover_public_url).strip() == ""
+    )
+    if reset_takeover_pub:
+        takeover_public_url = None
     if path.exists():
         # No flag given → keep what the installed plist says (rule 3).
         previous = plist_serve_args(path)
@@ -202,11 +222,23 @@ def install(*, extension_port: int | None,
         if facade_port is None and "facade_port" in previous:
             facade_port = previous["facade_port"]
             carried["facade_port"] = facade_port
+        if takeover_port is None and "takeover_port" in previous:
+            takeover_port = previous["takeover_port"]
+            carried["takeover_port"] = takeover_port
+        if takeover_host is None and not reset_takeover_host and "takeover_host" in previous:
+            takeover_host = previous["takeover_host"]
+            carried["takeover_host"] = takeover_host
+        if takeover_public_url is None and not reset_takeover_pub and "takeover_public_url" in previous:
+            takeover_public_url = previous["takeover_public_url"]
+            carried["takeover_public_url"] = takeover_public_url
     path.parent.mkdir(parents=True, exist_ok=True)
     os.makedirs(os.path.expanduser(LOG_DIR), exist_ok=True)
     content = build_plist(extension_port=extension_port,
                           facade_host=facade_host,
-                          facade_port=facade_port)
+                          facade_port=facade_port,
+                          takeover_port=takeover_port,
+                          takeover_host=takeover_host,
+                          takeover_public_url=takeover_public_url)
     # --force over an existing plist: unload the old one first so launchctl
     # picks up the new ProgramArguments cleanly. The rc is kept (issue #57 —
     # `restart` used to throw this half away) but is only a warning: on a plist
@@ -229,6 +261,9 @@ def install(*, extension_port: int | None,
         "extension_port": extension_port,
         "facade_host": facade_host,
         "facade_port": facade_port,
+        "takeover_port": takeover_port,
+        "takeover_host": takeover_host,
+        "takeover_public_url": takeover_public_url,
     }
     if carried:
         payload["carried_from_previous_plist"] = carried
@@ -347,12 +382,16 @@ def plist_serve_args(path: Path) -> dict:
     out: dict = {}
     names = {"--extension-port": "extension_port",
              "--facade-port": "facade_port",
-             "--facade-host": "facade_host"}
+             "--facade-host": "facade_host",
+             "--takeover-port": "takeover_port",
+             "--takeover-host": "takeover_host",
+             "--takeover-public-url": "takeover_public_url"}
+    int_keys = frozenset({"extension_port", "facade_port", "takeover_port"})
     for i, a in enumerate(args):
         key = names.get(str(a))
         if key and i + 1 < len(args):
             raw = str(args[i + 1])
-            out[key] = int(raw) if key != "facade_host" and raw.isdigit() else raw
+            out[key] = int(raw) if key in int_keys and raw.isdigit() else raw
     return out
 
 

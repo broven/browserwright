@@ -1,0 +1,652 @@
+"""Separate HTTP+WebSocket takeover listener for user handoffs (ADR-0018).
+
+This is a **second, separate** ``websockets.asyncio.server.serve`` listener —
+NOT the daemon's CDP/control/exec endpoint (default port 19991 vs 19990).
+Exposing the takeover page (e.g. via Tailscale Serve) must never expose CDP,
+``/control``, or ``/exec``.
+
+Wire format contract (recorded in ADR-0018):
+  - HTTP is GET-only (``websockets`` limitation):
+      * ``GET /``             — pending handoffs list (mobile-friendly HTML)
+      * ``GET /h/<id>``       — per-handoff page (Hand back / Decline, or ended)
+      * ``GET /api/handoffs`` — JSON of pending handoffs
+      * ``GET /static/<name>``— packaged JS/CSS assets
+  - WebSocket ``GET /h/<id>/ws``:
+      * text frames: JSON control messages (``{"type": ...}``)
+      * binary frames: reserved for #159's live screencast frames
+      * future vault actions (#157) also travel as ws JSON messages (no POST)
+  - Security (ADR-0011): no app-layer auth; the network boundary is the gate,
+    paired with an **allowed-host set** checked against ``Host`` on every
+    request (anti-DNS-rebinding) and ``Origin`` host[:port] (ignoring scheme
+    for TLS-terminating proxies such as Tailscale Serve) on every ws upgrade
+    (anti-CSRF). Never compares ``Origin`` directly against ``Host``.
+  - Logging: uses its own logger clamped to >= INFO so websockets' DEBUG frame
+    payload logging can never dump typed text or secrets in later slices.
+    Control messages log ``type`` only, never bodies.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import html
+import http
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import websockets
+from websockets.asyncio.server import ServerConnection, serve
+
+from ..config import (
+    DEFAULT_TAKEOVER_HOST,
+    LOOPBACK_HOST,
+    Config,
+    needs_loopback_cobind,
+)
+from .handoff import Handoff, HandoffRegistry
+
+logger = logging.getLogger(__name__)
+
+#: Dedicated logger for websockets' own server machinery, clamped >= INFO so
+#: DEBUG frame dumps never record message payloads (typed text / secrets).
+_WS_LOGGER = logging.getLogger("browserwright.daemon.server.takeover.ws")
+if _WS_LOGGER.level == logging.NOTSET or _WS_LOGGER.level < logging.INFO:
+    _WS_LOGGER.setLevel(logging.INFO)
+
+_STATIC_DIR = Path(__file__).resolve().parent.parent / "takeover_static"
+_STATIC_ASSETS: dict[str, str] = {
+    "takeover.css": "text/css; charset=utf-8",
+    "takeover.js": "application/javascript; charset=utf-8",
+}
+
+WsMessageHandler = Callable[[Handoff, dict[str, Any], ServerConnection], Awaitable[None]]
+
+
+def _format_host_port(host: str, port: int) -> str:
+    h = host.strip().lower()
+    if ":" in h and not h.startswith("["):
+        return f"[{h}]:{port}"
+    return f"{h}:{port}"
+
+
+def _authority_from_url(url: str) -> tuple[str | None, str | None]:
+    """Return ``(scheme, host[:port])`` from an HTTP(S)/WS(S) URL, lowercase."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None, None
+    scheme = (parts.scheme or "").lower()
+    hostname = (parts.hostname or "").lower()
+    if not hostname:
+        return None, None
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    try:
+        port = parts.port
+    except ValueError:
+        return None, None
+    if port is not None:
+        return scheme, f"{host_fmt}:{port}"
+    return scheme, host_fmt
+
+
+def _domain_from_url(url: str) -> str:
+    if not url:
+        return "(no active page)"
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if parts.hostname:
+        if parts.port:
+            return f"{parts.hostname}:{parts.port}"
+        return parts.hostname
+    return url
+
+
+def _format_age(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s ago"
+    m, rem = divmod(s, 60)
+    if m < 60:
+        return f"{m}m {rem:02d}s ago"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m ago"
+
+
+def _format_remaining(seconds: float) -> str:
+    s = max(0, int(seconds))
+    m, rem = divmod(s, 60)
+    return f"{m}m {rem:02d}s" if m else f"{rem}s"
+
+
+class TakeoverServer:
+    """HTTP+WebSocket server for the user takeover UI."""
+
+    def __init__(self, *, cfg: Config, daemon: Any) -> None:
+        self._cfg = cfg
+        self._daemon = daemon
+        self._registry: HandoffRegistry = daemon.handoffs
+        self._host: str = cfg.takeover_host or DEFAULT_TAKEOVER_HOST
+        self._port: int = cfg.resolved_takeover_port()
+        self._public_url_override: str | None = cfg.takeover_public_url
+        self._server: Any = None
+        self._loopback_server: Any = None
+        self._allowed_hosts: frozenset[str] = frozenset()
+        self._sockets: dict[str, set[ServerConnection]] = {}
+        self._ws_handlers: dict[str, WsMessageHandler] = {}
+
+        # Register built-in control actions; later slices (#159/#153/#155/#157)
+        # plug into `register_ws_handler` and inherit the central pending gate.
+        self.register_ws_handler("handback", self._on_ws_handback)
+        self.register_ws_handler("decline", self._on_ws_decline)
+        self._registry.on_state_change(self._on_handoff_state_change)
+
+    def register_ws_handler(self, msg_type: str, handler: WsMessageHandler) -> None:
+        """Extension point for takeover WebSocket JSON actions."""
+        self._ws_handlers[msg_type] = handler
+
+    @property
+    def port(self) -> int:
+        return self._port
+
+    @property
+    def public_base_url(self) -> str:
+        if self._public_url_override:
+            return self._public_url_override.rstrip("/")
+        host = self._host.strip()
+        if host in ("", "0.0.0.0", "::", "::0", "*"):
+            host = LOOPBACK_HOST
+        host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        return f"http://{host_fmt}:{self._port}"
+
+    @property
+    def allowed_hosts(self) -> frozenset[str]:
+        return self._allowed_hosts
+
+    def _build_allowed_hosts(self) -> frozenset[str]:
+        """Allowed ``Host`` / ``Origin`` authorities (scheme-agnostic).
+
+        Includes loopback names with the bound port, the bound host with the
+        bound port, and the authority of ``takeover_public_url``.
+        """
+        allowed: set[str] = {
+            f"127.0.0.1:{self._port}",
+            f"localhost:{self._port}",
+            f"[::1]:{self._port}",
+        }
+        if self._port in (80, 443):
+            allowed.update({"127.0.0.1", "localhost", "[::1]"})
+        host = (self._host or "").strip().lower()
+        if host and host not in ("0.0.0.0", "::", "::0", "*"):
+            allowed.add(_format_host_port(host, self._port))
+            if self._port in (80, 443):
+                allowed.add(f"[{host}]" if ":" in host and not host.startswith("[") else host)
+        if self._public_url_override:
+            scheme, auth = _authority_from_url(self._public_url_override)
+            if auth:
+                allowed.add(auth)
+                # If the configured public URL omits the default port, also allow
+                # the explicit default port (and vice versa) so browsers/proxies
+                # that normalize `:443` / `:80` match cleanly.
+                parts = urlsplit(self._public_url_override)
+                hn = (parts.hostname or "").lower()
+                hfmt = f"[{hn}]" if ":" in hn else hn
+                if parts.port is None:
+                    if scheme == "https":
+                        allowed.add(f"{hfmt}:443")
+                    elif scheme == "http":
+                        allowed.add(f"{hfmt}:80")
+                elif (scheme == "https" and parts.port == 443) or (
+                    scheme == "http" and parts.port == 80
+                ):
+                    allowed.add(hfmt)
+        return frozenset(allowed)
+
+    def _host_allowed(self, host_header: str | None) -> bool:
+        if not host_header:
+            return False
+        norm = host_header.strip().lower()
+        return norm in self._allowed_hosts
+
+    def _origin_allowed(self, origin_header: str | None) -> bool:
+        """When ``Origin`` is present, its host[:port] must be in allowed_hosts.
+
+        Scheme is intentionally ignored because TLS-terminating proxies
+        (e.g. Tailscale Serve) serve https:// to the browser while proxying
+        http:// to this listener.
+        """
+        if not origin_header:
+            return True
+        scheme, auth = _authority_from_url(origin_header.strip())
+        if not auth or scheme not in ("http", "https"):
+            return False
+        if auth in self._allowed_hosts:
+            return True
+        # Canonicalize explicit default ports (:80 for http, :443 for https)
+        if scheme == "https" and auth.endswith(":443"):
+            return auth[:-4] in self._allowed_hosts
+        if scheme == "http" and auth.endswith(":80"):
+            return auth[:-3] in self._allowed_hosts
+        return False
+
+    # ---- lifecycle ---------------------------------------------------------
+
+    async def _serve_on(self, host: str, port: int) -> Any:
+        # Keep the websockets server logger >= INFO to prevent frame body dumps.
+        if _WS_LOGGER.level == logging.NOTSET or _WS_LOGGER.level < logging.INFO:
+            _WS_LOGGER.setLevel(logging.INFO)
+        return await serve(
+            self._handle_ws,
+            host,
+            port,
+            process_request=self._process_request,
+            compression=None,
+            ping_interval=20,
+            ping_timeout=20,
+            max_size=16 * 1024 * 1024,
+            logger=_WS_LOGGER,
+        )
+
+    async def start(self) -> int:
+        self._server = await self._serve_on(self._host, self._port)
+        for sock in self._server.sockets:
+            sa = sock.getsockname()
+            if isinstance(sa, tuple) and len(sa) >= 2:
+                self._port = sa[1]
+                break
+        self._allowed_hosts = self._build_allowed_hosts()
+        logger.info("takeover listener listening on http://%s:%d (public=%s)",
+                    self._host, self._port, self.public_base_url)
+        if needs_loopback_cobind(self._host):
+            try:
+                self._loopback_server = await self._serve_on(
+                    LOOPBACK_HOST, self._port
+                )
+                logger.info(
+                    "takeover listener also listening on http://%s:%d "
+                    "(loopback co-bind)", LOOPBACK_HOST, self._port
+                )
+            except OSError as e:
+                self._loopback_server = None
+                logger.warning(
+                    "takeover listener could not co-bind %s:%d (%s)",
+                    LOOPBACK_HOST, self._port, e,
+                )
+        return self._port
+
+    async def stop(self) -> None:
+        for hid, conns in list(self._sockets.items()):
+            for conn in list(conns):
+                with contextlib.suppress(Exception):
+                    await conn.close(code=1001, reason="daemon shutting down")
+            conns.clear()
+        self._sockets.clear()
+        for srv in (self._server, self._loopback_server):
+            if srv is None:
+                continue
+            srv.close()
+            with contextlib.suppress(Exception):
+                await srv.wait_closed()
+        self._server = None
+        self._loopback_server = None
+
+    # ---- HTTP routing ------------------------------------------------------
+
+    async def _process_request(self, conn: ServerConnection, request) -> Any:
+        try:
+            host_hdr = request.headers.get("Host") or request.headers.get("host")
+        except (AttributeError, KeyError):
+            host_hdr = None
+        if not self._host_allowed(host_hdr):
+            logger.warning("takeover: refusing request with disallowed Host %r", host_hdr)
+            return conn.respond(
+                http.HTTPStatus.FORBIDDEN,
+                "disallowed Host header (anti-DNS-rebinding)\n",
+            )
+
+        path = (request.path or "/").split("?", 1)[0]
+
+        if path == "/":
+            return self._respond_html(conn, http.HTTPStatus.OK, self._render_index())
+
+        if path == "/api/handoffs":
+            base = self.public_base_url
+            payload = {
+                "handoffs": [
+                    h.to_dict(base_url=base) for h in self._registry.list_pending()
+                ]
+            }
+            return self._respond_json(conn, http.HTTPStatus.OK, payload)
+
+        if path.startswith("/static/"):
+            name = path[len("/static/"):]
+            ctype = _STATIC_ASSETS.get(name)
+            if ctype is None:
+                return conn.respond(http.HTTPStatus.NOT_FOUND, "not found\n")
+            asset_path = _STATIC_DIR / name
+            try:
+                body = asset_path.read_text(encoding="utf-8")
+            except OSError:
+                return conn.respond(http.HTTPStatus.NOT_FOUND, "not found\n")
+            resp = conn.respond(http.HTTPStatus.OK, body)
+            resp.headers["Content-Type"] = ctype
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+
+        if path.startswith("/h/"):
+            rest = path[len("/h/"):]
+            if rest.endswith("/ws"):
+                hid = rest[:-3].strip("/")
+                if not hid or "/" in hid:
+                    return conn.respond(http.HTTPStatus.NOT_FOUND, "not found\n")
+                try:
+                    origin_hdr = (
+                        request.headers.get("Origin")
+                        or request.headers.get("origin")
+                    )
+                except (AttributeError, KeyError):
+                    origin_hdr = None
+                if not self._origin_allowed(origin_hdr):
+                    logger.warning(
+                        "takeover: refusing ws upgrade with disallowed Origin %r",
+                        origin_hdr,
+                    )
+                    return conn.respond(
+                        http.HTTPStatus.FORBIDDEN,
+                        "disallowed Origin header (anti-CSRF)\n",
+                    )
+                return None  # allow upgrade -> _handle_ws
+
+            hid = rest.strip("/")
+            if not hid or "/" in hid:
+                return conn.respond(http.HTTPStatus.NOT_FOUND, "not found\n")
+            return await self._serve_handoff_page(conn, hid)
+
+        return conn.respond(http.HTTPStatus.NOT_FOUND, "not found\n")
+
+    def _respond_html(self, conn: ServerConnection, status: http.HTTPStatus, body: str):
+        resp = conn.respond(status, body)
+        resp.headers["Content-Type"] = "text/html; charset=utf-8"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    def _respond_json(self, conn: ServerConnection, status: http.HTTPStatus, payload: Any):
+        resp = conn.respond(status, json.dumps(payload))
+        resp.headers["Content-Type"] = "application/json; charset=utf-8"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    async def _current_tab_info(self, session_id: str) -> dict[str, str]:
+        reader = getattr(self._daemon, "read_session_front_tab", None)
+        if not callable(reader):
+            return {"url": "", "title": ""}
+        try:
+            info = await asyncio.wait_for(reader(session_id), timeout=2.0)
+            if isinstance(info, dict):
+                return {
+                    "url": str(info.get("url") or ""),
+                    "title": str(info.get("title") or ""),
+                }
+        except Exception:  # noqa: BLE001 - never block page render
+            pass
+        return {"url": "", "title": ""}
+
+    async def _serve_handoff_page(self, conn: ServerConnection, hid: str):
+        h = self._registry.get(hid)
+        if h is None:
+            body = self._render_unknown_page(hid)
+            return self._respond_html(conn, http.HTTPStatus.NOT_FOUND, body)
+        if not h.is_pending:
+            body = self._render_ended_page(h)
+            return self._respond_html(conn, http.HTTPStatus.OK, body)
+        tab = await self._current_tab_info(h.session_id)
+        domain = _domain_from_url(tab.get("url", ""))
+        body = self._render_pending_page(h, domain=domain)
+        return self._respond_html(conn, http.HTTPStatus.OK, body)
+
+    def _render_index(self) -> str:
+        pending = self._registry.list_pending()
+        items_html: list[str] = []
+        for h in pending:
+            href = f"/h/{html.escape(h.id, quote=True)}"
+            reason = html.escape(h.reason)
+            sname = html.escape(h.session_name)
+            age = html.escape(_format_age(h.age_s()))
+            left = html.escape(_format_remaining(h.remaining_s()))
+            items_html.append(
+                f'<li class="handoff-item"><a href="{href}"><div class="card">'
+                f'<div class="reason">{reason}</div>'
+                f'<div class="meta"><span>Session: {sname}</span>'
+                f'<span>{age}</span><span>{left} left</span></div>'
+                f'</div></a></li>'
+            )
+        if items_html:
+            content = '<ul class="handoff-list">' + "".join(items_html) + "</ul>"
+        else:
+            content = '<div class="card empty">No pending handoffs.</div>'
+        return (
+            "<!doctype html>\n"
+            '<html lang="en"><head><meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            '<meta http-equiv="refresh" content="3">\n'
+            "<title>Browserwright Handoffs</title>\n"
+            '<link rel="stylesheet" href="/static/takeover.css">\n'
+            "</head><body><div class=\"container\">\n"
+            "<header><h1>Pending Handoffs</h1>"
+            f'<span class="badge">{len(pending)}</span></header>\n'
+            f"{content}\n"
+            "</div></body></html>\n"
+        )
+
+    def _render_pending_page(self, h: Handoff, *, domain: str) -> str:
+        hid_q = html.escape(h.id, quote=True)
+        reason = html.escape(h.reason)
+        sname = html.escape(h.session_name)
+        dom = html.escape(domain)
+        left = html.escape(_format_remaining(h.remaining_s()))
+        return (
+            "<!doctype html>\n"
+            '<html lang="en"><head><meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f"<title>Handoff — {dom}</title>\n"
+            '<link rel="stylesheet" href="/static/takeover.css">\n'
+            "</head><body><div class=\"container\" id=\"handoff-app\" "
+            f'data-handoff-id="{hid_q}" data-state="pending" '
+            f'data-expires-at="{h.expires_at:.3f}">\n'
+            '<header><a class="back-link" href="/">&larr; All handoffs</a>'
+            '<span id="state-badge" class="badge pending">pending</span></header>\n'
+            '<div class="card">\n'
+            f'<div id="current-domain" class="domain-banner">{dom}</div>\n'
+            f'<p class="reason">{reason}</p>\n'
+            f'<div class="meta"><span>Session: {sname}</span>'
+            f'<span id="time-left">{left} left</span></div>\n'
+            '<div id="action-buttons" class="actions">'
+            '<button type="button" data-action="handback">Hand back</button>'
+            '<button type="button" data-action="decline">Decline</button>'
+            "</div>\n"
+            '<div id="status-note" class="status-note"></div>\n'
+            "</div></div>\n"
+            '<script src="/static/takeover.js" defer></script>\n'
+            "</body></html>\n"
+        )
+
+    def _render_ended_page(self, h: Handoff) -> str:
+        reason = html.escape(h.reason)
+        sname = html.escape(h.session_name)
+        state = html.escape(h.state)
+        final_html = ""
+        if h.final:
+            f_url = html.escape(h.final.get("url") or "")
+            f_title = html.escape(h.final.get("title") or "")
+            if f_url or f_title:
+                final_html = (
+                    f'<div class="status-note">Final page: {f_title} '
+                    f'({f_url})</div>'
+                )
+        return (
+            "<!doctype html>\n"
+            '<html lang="en"><head><meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            "<title>Handoff Ended</title>\n"
+            '<link rel="stylesheet" href="/static/takeover.css">\n'
+            "</head><body><div class=\"container\">\n"
+            '<header><a class="back-link" href="/">&larr; All handoffs</a>'
+            f'<span class="badge ended">{state}</span></header>\n'
+            '<div class="card">\n'
+            f'<p class="reason">This handoff has ended ({state}).</p>\n'
+            f'<div class="meta"><span>Session: {sname}</span>'
+            f'<span>Reason: {reason}</span></div>\n'
+            f"{final_html}\n"
+            "</div></div></body></html>\n"
+        )
+
+    def _render_unknown_page(self, hid: str) -> str:
+        return (
+            "<!doctype html>\n"
+            '<html lang="en"><head><meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            "<title>Handoff Not Found</title>\n"
+            '<link rel="stylesheet" href="/static/takeover.css">\n'
+            "</head><body><div class=\"container\">\n"
+            '<header><a class="back-link" href="/">&larr; All handoffs</a>'
+            '<span class="badge ended">not found</span></header>\n'
+            '<div class="card">\n'
+            "<p class=\"reason\">This handoff has ended or does not exist.</p>\n"
+            "</div></div></body></html>\n"
+        )
+
+    # ---- WebSocket control channel -----------------------------------------
+
+    def _state_message(self, h: Handoff, *, tab: dict[str, str] | None = None) -> dict[str, Any]:
+        url = (tab or {}).get("url") or ((h.final or {}).get("url") if h.final else "") or ""
+        title = (tab or {}).get("title") or ((h.final or {}).get("title") if h.final else "") or ""
+        return {
+            "type": "state",
+            "id": h.id,
+            "state": h.state,
+            "reason": h.reason,
+            "session_name": h.session_name,
+            "domain": _domain_from_url(url),
+            "url": url,
+            "title": title,
+            "expires_at": h.expires_at,
+            "remaining_s": round(h.remaining_s(), 2),
+            "final": h.final,
+        }
+
+    async def _handle_ws(self, conn: ServerConnection) -> None:
+        path = (conn.request.path or "/").split("?", 1)[0]
+        # /h/<id>/ws
+        hid = path[len("/h/"):-len("/ws")].strip("/")
+        h = self._registry.get(hid)
+        if h is None:
+            with contextlib.suppress(Exception):
+                await conn.send(json.dumps({
+                    "type": "error",
+                    "code": "unknown_handoff",
+                    "message": "unknown handoff",
+                }))
+                await conn.close(code=4004, reason="unknown handoff")
+            return
+
+        tab = await self._current_tab_info(h.session_id) if h.is_pending else None
+        try:
+            await conn.send(json.dumps(self._state_message(h, tab=tab)))
+        except websockets.exceptions.ConnectionClosed:
+            return
+
+        if not h.is_pending:
+            with contextlib.suppress(Exception):
+                await conn.close(code=1000, reason=f"handoff {h.state}")
+            return
+
+        conns = self._sockets.setdefault(hid, set())
+        conns.add(conn)
+        try:
+            async for raw in conn:
+                if isinstance(raw, bytes):
+                    # Binary frames are reserved for #159 screencast frames;
+                    # never log raw payload bytes.
+                    logger.info("takeover ws(%s): ignoring unexpected binary frame", hid)
+                    await conn.send(json.dumps({
+                        "type": "error",
+                        "code": "unsupported_binary",
+                        "message": "binary frames are reserved",
+                    }))
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    await conn.send(json.dumps({
+                        "type": "error",
+                        "code": "invalid_json",
+                        "message": "expected JSON object",
+                    }))
+                    continue
+                if not isinstance(msg, dict) or not isinstance(msg.get("type"), str):
+                    await conn.send(json.dumps({
+                        "type": "error",
+                        "code": "invalid_message",
+                        "message": "message must be a JSON object with string type",
+                    }))
+                    continue
+
+                msg_type = msg["type"]
+                # Log message TYPE only, never message body (secrets/typed text).
+                logger.info("takeover ws(%s): recv type=%s", hid, msg_type)
+
+                # Central pending gate: every client action is rejected unless
+                # this handoff is still pending. All future slices (taps, keys,
+                # vault) inherit this single check.
+                if not h.is_pending:
+                    await conn.send(json.dumps({
+                        "type": "error",
+                        "code": "handoff_ended",
+                        "state": h.state,
+                        "message": f"handoff already {h.state}",
+                    }))
+                    await conn.close(code=1000, reason=f"handoff {h.state}")
+                    break
+
+                handler = self._ws_handlers.get(msg_type)
+                if handler is None:
+                    await conn.send(json.dumps({
+                        "type": "error",
+                        "code": "unknown_type",
+                        "message": f"unknown message type: {msg_type}",
+                    }))
+                    continue
+
+                await handler(h, msg, conn)
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        finally:
+            conns.discard(conn)
+            if not conns:
+                self._sockets.pop(hid, None)
+
+    async def _on_ws_handback(
+        self, h: Handoff, _msg: dict[str, Any], _conn: ServerConnection
+    ) -> None:
+        await self._registry.hand_back(h.id)
+
+    async def _on_ws_decline(
+        self, h: Handoff, _msg: dict[str, Any], _conn: ServerConnection
+    ) -> None:
+        self._registry.decline(h.id)
+
+    async def _on_handoff_state_change(self, h: Handoff) -> None:
+        """Broadcast final state and close all open sockets for ``h``."""
+        conns = list(self._sockets.get(h.id, ()))
+        if not conns:
+            return
+        payload = json.dumps(self._state_message(h))
+        for conn in conns:
+            with contextlib.suppress(Exception):
+                await conn.send(payload)
+            with contextlib.suppress(Exception):
+                await conn.close(code=1000, reason=f"handoff {h.state}")

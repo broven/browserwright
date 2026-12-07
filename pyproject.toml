@@ -89,6 +89,7 @@ browserwright = [
     # ship as a real file for that reason — see repl/vendor/README.md.
     "repl/vendor/*.js",
     "repl/vendor/*.md",
+    "daemon/takeover_static/*",
 ]
 
 [tool.setuptools.exclude-package-data]

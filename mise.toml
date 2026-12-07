@@ -233,11 +233,12 @@ for bin_name in browserwright browserwright-daemon; do
   fi
 done
 
-# Dev port block: clear of production (19989/19990/9222), playwriter (19988),
+# Dev port block: clear of production (19989/19990/19991/9222), playwriter (19988),
 # OpenCLI (19825) and the e2e block (see tests/daemon/e2e/_e2e_ports.py).
 DEV_EXT_PORT=${BROWSERWRIGHT_DEV_EXT_PORT:-21989}
 DEV_FACADE_PORT=${BROWSERWRIGHT_DEV_FACADE_PORT:-21990}
 DEV_CDP_PORT=${BROWSERWRIGHT_DEV_CDP_PORT:-21991}
+DEV_TAKEOVER_PORT=${BROWSERWRIGHT_DEV_TAKEOVER_PORT:-21992}
 
 # One environment block, shared by both wrappers. `BW_DAEMON_URL` is what
 # actually isolates: without it `serve`'s stale-detect and `stop` resolve the
@@ -248,6 +249,7 @@ export BS_HOME=\\"$DEV_ROOT/home\\"
 export BD_EXTENSION_PORT=$DEV_EXT_PORT
 export BD_FACADE_PORT=$DEV_FACADE_PORT
 export BD_CDP_PORT=$DEV_CDP_PORT
+export BD_TAKEOVER_PORT=$DEV_TAKEOVER_PORT
 export BW_DAEMON_URL=http://127.0.0.1:$DEV_FACADE_PORT
 export BROWSERWRIGHT_DEV=1"
 
@@ -342,9 +344,10 @@ global_cmd() {
   env -u BW_DAEMON_URL -u BD_CONFIG \
     -u XDG_RUNTIME_DIR -u TMPDIR -u BS_HOME \
     -u BD_EXTENSION_PORT -u BD_FACADE_PORT -u BD_CDP_PORT \
-    -u BD_FACADE_HOST -u BROWSERWRIGHT_DEV -u BROWSERWRIGHT_DEV_ROOT \
+    -u BD_FACADE_HOST -u BD_TAKEOVER_PORT -u BD_TAKEOVER_HOST \
+    -u BD_TAKEOVER_PUBLIC_URL -u BROWSERWRIGHT_DEV -u BROWSERWRIGHT_DEV_ROOT \
     -u BROWSERWRIGHT_DEV_EXT_PORT -u BROWSERWRIGHT_DEV_FACADE_PORT \
-    -u BROWSERWRIGHT_DEV_CDP_PORT \
+    -u BROWSERWRIGHT_DEV_CDP_PORT -u BROWSERWRIGHT_DEV_TAKEOVER_PORT \
     TMPDIR="$production_tmpdir" \
     "$@"
 }
