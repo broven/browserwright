@@ -255,6 +255,11 @@ def spawn_daemon(
     run_env = env or scrubbed_env()
     run_env["XDG_RUNTIME_DIR"] = runtime_dir
     run_env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
+    # Never the user's ~/.config: it holds the real Bark endpoint
+    # (notifyuser/endpoint), so every test handoff would push to
+    # the user's phone. A notifier test sets BARK_ENDPOINT itself.
+    run_env["XDG_CONFIG_HOME"] = str(Path(runtime_dir) / "config")
+    run_env.pop("BARK_ENDPOINT", None)
     run_env["TMPDIR"] = runtime_dir
     run_env["BD_EXTENSION_PORT"] = str(ext_port)
     run_env["BW_DAEMON_URL"] = f"http://127.0.0.1:{endpoint_port}"

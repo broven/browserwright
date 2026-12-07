@@ -289,6 +289,11 @@ def test_daemon_restart_cold_starts_fresh_executor_cdp(
         env["XDG_RUNTIME_DIR"] = runtime_dir
         env["TMPDIR"] = runtime_dir
         env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
+        # Never the user's ~/.config: it holds the real Bark endpoint
+        # (notifyuser/endpoint), so every test handoff would push to
+        # the user's phone. A notifier test sets BARK_ENDPOINT itself.
+        env["XDG_CONFIG_HOME"] = str(Path(runtime_dir) / "config")
+        env.pop("BARK_ENDPOINT", None)
         env["BD_CDP_PORT"] = str(TEST_CDP_PORT)
         env["BD_FACADE_PORT"] = str(TEST_AUTOFACADE_PORT)
         env["BD_TAKEOVER_PORT"] = "0"

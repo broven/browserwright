@@ -30,6 +30,9 @@ def _environment(runtime_dir: str) -> dict[str, str]:
     env = scrubbed_env()
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
     env["XDG_RUNTIME_DIR"] = runtime_dir
+    # Never the user's ~/.config (real Bark endpoint); see conftest.
+    env["XDG_CONFIG_HOME"] = str(Path(runtime_dir) / "config")
+    env.pop("BARK_ENDPOINT", None)
     env["TMPDIR"] = runtime_dir
     env["BW_DAEMON_URL"] = endpoint_url(TEST_EXT_FACADE_PORT)
     env["BD_EXTENSION_PORT"] = str(TEST_EXT_PORT)

@@ -73,6 +73,7 @@ class Handoff:
     _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     _timer: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
     _handback_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    _arming_task: asyncio.Task[Any] | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_pending(self) -> bool:
@@ -125,6 +126,7 @@ class HandoffRegistry:
         self._on_created_hooks: list[HandoffHook] = []
         self._on_state_change_hooks: list[HandoffHook] = []
         self._hook_tasks: set[asyncio.Task[Any]] = set()
+        self._start_barrier: Callable[[Handoff], Awaitable[None]] | None = None
 
     def _on_hook_task_done(self, task: asyncio.Task[Any]) -> None:
         self._hook_tasks.discard(task)
@@ -157,6 +159,45 @@ class HandoffRegistry:
                     task.add_done_callback(self._on_hook_task_done)
             except Exception as exc:  # noqa: BLE001 - hooks must not break registry state
                 logger.warning("handoff hook failed: %s", type(exc).__name__)
+
+    def set_start_barrier(self, callback: Callable[[Handoff], Awaitable[None]]) -> None:
+        """Install the takeover watcher-arming callback (separate from notifiers).
+
+        The verb bounds its wait; timing out the RPC must not cancel arming.
+        The task itself belongs to the pending handoff and is retained here.
+        """
+        self._start_barrier = callback
+
+    def _begin_arming(self, handoff: Handoff) -> None:
+        if self._start_barrier is None or handoff._arming_task is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        barrier = self._start_barrier
+
+        async def run_barrier() -> None:
+            await barrier(handoff)
+
+        task = loop.create_task(run_barrier())
+        handoff._arming_task = task
+        self._hook_tasks.add(task)
+        task.add_done_callback(self._on_hook_task_done)
+
+    async def wait_armed(self, handoff_id: str) -> None:
+        handoff = self._by_id.get(handoff_id)
+        if handoff is None or not handoff.is_pending:
+            return
+        self._begin_arming(handoff)
+        task = handoff._arming_task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not handoff.is_pending and task.cancelled():
+                    return
+                raise
 
     def on_created(self, callback: HandoffHook) -> None:
         """Register a creation-only hook, fired once when a new handoff is created.
@@ -231,7 +272,9 @@ class HandoffRegistry:
             return existing, False, self._session_gen.get(session_id, 0)
 
         now = time.time()
-        hid = secrets.token_urlsafe(16)
+        # The id is a CLI positional (`handoff wait <id>`): a leading '-'
+        # would be parsed as a flag, so it always starts with a letter.
+        hid = "h" + secrets.token_urlsafe(16)
         h = Handoff(
             id=hid,
             session_id=session_id,
@@ -252,25 +295,38 @@ class HandoffRegistry:
         except RuntimeError:
             h._timer = None
 
+        self._begin_arming(h)
         self._fire_hooks(self._on_created_hooks, h)
         return h, True, gen
 
-    async def hand_back(self, handoff_id: str) -> Handoff | None:
-        """Read the session's front tab URL + title, then mark ``handed_back``."""
+    async def hand_back(
+        self, handoff_id: str, *, final: dict[str, str] | None = None,
+    ) -> Handoff | None:
+        """Read the session's front tab URL + title, then mark ``handed_back``.
+
+        ``final`` lets the caller supply the tab the user was actually looking
+        at (the takeover live view's shown target, e.g. a popup the page
+        opened). When omitted, the registry reads the session's front tab.
+        """
         h = self._by_id.get(handoff_id)
         if h is None:
             return None
         async with h._handback_lock:
             if not h.is_pending:
                 return h
-            final: dict[str, str] = {"url": "", "title": ""}
-            if self._read_front_tab is not None:
+            resolved: dict[str, str] = {"url": "", "title": ""}
+            if final is not None:
+                resolved = {
+                    "url": str(final.get("url") or ""),
+                    "title": str(final.get("title") or ""),
+                }
+            elif self._read_front_tab is not None:
                 try:
                     info = await asyncio.wait_for(
                         self._read_front_tab(h.session_id), timeout=5.0
                     )
                     if isinstance(info, dict):
-                        final = {
+                        resolved = {
                             "url": str(info.get("url") or ""),
                             "title": str(info.get("title") or ""),
                         }
@@ -281,7 +337,7 @@ class HandoffRegistry:
                     )
             if not h.is_pending:
                 return h
-            self._finish(h, STATE_HANDED_BACK, final=final)
+            self._finish(h, STATE_HANDED_BACK, final=resolved)
             return h
 
     def decline(self, handoff_id: str) -> Handoff | None:
@@ -352,6 +408,10 @@ class HandoffRegistry:
             await asyncio.wait(tasks, timeout=timeout)
         self._hook_tasks.clear()
 
+    def advance_gen(self, session_id: str) -> int:
+        """Bump the session's stamp generation without a state change."""
+        return self._bump_gen(session_id)
+
     def _bump_gen(self, session_id: str) -> int:
         gen = self._session_gen.get(session_id, 0) + 1
         self._session_gen[session_id] = gen
@@ -375,6 +435,8 @@ class HandoffRegistry:
             h._timer = None
         h.state = new_state
         h.ended_at = time.time()
+        if h._arming_task is not None and not h._arming_task.done():
+            h._arming_task.cancel()
         if final is not None:
             h.final = final
         if self._pending_by_session.get(h.session_id) == h.id:

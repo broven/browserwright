@@ -31,6 +31,11 @@ from .._net import proxy_hint, proxy_toward, redact_url
 from .ws_liveness import connect_kwargs as liveness_kwargs, keep_alive
 
 logger = logging.getLogger(__name__)
+# CDP frames may contain prompt answers or other typed secrets. Never inherit
+# root DEBUG for websockets' own frame-body logging.
+_WS_LOGGER = logging.getLogger(__name__ + ".ws")
+if _WS_LOGGER.level < logging.INFO:
+    _WS_LOGGER.setLevel(logging.INFO)
 
 # Target-membership answers are deliberately three-valued. ``True`` and
 # ``False`` are authoritative answers; ``None`` means this adapter does not
@@ -504,7 +509,10 @@ class CdpUpstream:
             timeout = 30.0
         assert ws_url is not None
         proxy = proxy_toward(ws_url, self.session_proxy)
+        if _WS_LOGGER.level < logging.INFO:
+            _WS_LOGGER.setLevel(logging.INFO)
         connect_kwargs: dict[str, Any] = {
+            "logger": _WS_LOGGER,
             # Big max_size: CDP `Page.captureScreenshot` returns base64
             # blobs that comfortably exceed the websockets default 1MiB.
             "max_size": 100 * 1024 * 1024,
@@ -1580,6 +1588,9 @@ class _CdpPageChannel:
         self._cdp_session_id = cdp_session_id
         self._subscribers: list[PageEventCallback] = []
         self._closed = False
+        self._async_queue: asyncio.Queue[Awaitable[Any] | None] = asyncio.Queue()
+        self._async_task: asyncio.Task[None] | None = None
+        self._close_task: asyncio.Task[None] | None = None
 
     @property
     def target_id(self) -> str:
@@ -1616,6 +1627,32 @@ class _CdpPageChannel:
 
         return _unsubscribe
 
+    def _ensure_async_drainer(self) -> None:
+        if self._async_task is None or self._async_task.done():
+            task = asyncio.create_task(self._drain_async_callbacks())
+            self._async_task = task
+
+            def _clear_ref(t: asyncio.Task[None]) -> None:
+                if self._async_task is t:
+                    self._async_task = None
+
+            task.add_done_callback(_clear_ref)
+
+    async def _drain_async_callbacks(self) -> None:
+        try:
+            while not self._closed:
+                coro = await self._async_queue.get()
+                if coro is None:
+                    return
+                if self._closed:
+                    if hasattr(coro, "close"):
+                        with contextlib.suppress(Exception):
+                            coro.close()
+                    return
+                await _await_callback(coro)
+        except asyncio.CancelledError:
+            raise
+
     def _dispatch(self, event: dict[str, Any]) -> None:
         if self._closed:
             return
@@ -1623,20 +1660,51 @@ class _CdpPageChannel:
             try:
                 res = cb(event)
                 if inspect.isawaitable(res):
-                    # Schedule async subscribers off _reader_loop so an async
-                    # callback awaiting channel.send() can never deadlock it.
-                    asyncio.create_task(_await_callback(res))
+                    # Schedule async subscribers off _reader_loop in strict FIFO
+                    # order (concurrency 1) with a retained task reference so an
+                    # async callback awaiting channel.send() cannot deadlock the
+                    # reader loop and tasks can never be GC'd mid-flight.
+                    self._async_queue.put_nowait(res)
+                    self._ensure_async_drainer()
             except Exception as e:  # noqa: BLE001
                 logger.warning("cdp page channel subscriber raised: %r", e)
 
     def _mark_closed(self) -> None:
         self._closed = True
         self._subscribers.clear()
+        task = self._async_task
+        self._async_task = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+        while not self._async_queue.empty():
+            try:
+                item = self._async_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is not None and hasattr(item, "close"):
+                with contextlib.suppress(Exception):
+                    item.close()
 
     async def close(self) -> None:
         if self._closed:
             return
         self._mark_closed()
+        # A subscriber may await close() from inside the FIFO drain task. Run
+        # the wire cleanup in its own task, shielded from the caller, so the
+        # drain task's own cancellation cannot cut stopScreencast/detach short
+        # (the local registry entry must never be dropped before detach is
+        # sent). Keep a reference so the task cannot be GC'd mid-flight.
+        close_task = asyncio.create_task(self._close_wire())
+        self._close_task = close_task
+        try:
+            await asyncio.shield(close_task)
+        except asyncio.CancelledError:
+            # The caller was cancelled (e.g. close() ran inside the drain task
+            # that is being torn down); the cleanup task continues on its own.
+            if asyncio.current_task() is not None and asyncio.current_task().cancelling():
+                raise
+
+    async def _close_wire(self) -> None:
         try:
             with contextlib.suppress(Exception):
                 await self._upstream.send_command(

@@ -234,7 +234,9 @@ async def test_extension_page_channel_tab_filtering_send_and_close():
     relay = _FakeRelay()
     upstream = ExtensionUpstream(relay, _noop, _noop)
 
-    ch = await upstream.open_page_channel("s1", "ext-tab-42")
+    # session_id=None keeps this test focused on tab filtering; membership is
+    # covered separately below.
+    ch = await upstream.open_page_channel(None, "ext-tab-42")
     assert isinstance(ch, PageChannel)
     assert ch.target_id == "ext-tab-42"
 
@@ -273,7 +275,33 @@ async def test_extension_page_channel_tab_filtering_send_and_close():
     assert any(c[0] == 42 and c[1] == "Page.stopScreencast" for c in relay.cdp_calls)
 
     with pytest.raises(ValueError, match="unknown targetId"):
-        await upstream.open_page_channel("s1", "not-a-tab")
+        await upstream.open_page_channel(None, "not-a-tab")
+
+
+@pytest.mark.asyncio
+async def test_extension_page_channel_requires_session_group_membership():
+    """#153 F6: a stale target id must not open a channel into someone's tab."""
+    from browserwright.daemon.server.extension_upstream import ExtensionUpstream
+
+    async def _noop(_v: str) -> None:
+        return None
+
+    upstream = ExtensionUpstream(_FakeRelay(), _noop, _noop)
+
+    async def member(_sid: str, _tid: str) -> bool:
+        return True
+
+    upstream.target_belongs_to_session = member  # type: ignore[method-assign]
+    ch = await upstream.open_page_channel("s1", "ext-tab-42")
+    assert ch.target_id == "ext-tab-42"
+    await ch.close()
+
+    async def stranger(_sid: str, _tid: str) -> bool:
+        return False
+
+    upstream.target_belongs_to_session = stranger  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="does not belong"):
+        await upstream.open_page_channel("s1", "ext-tab-42")
 
 
 # ---- 3. LiveView screencast service ----------------------------------------
@@ -531,11 +559,13 @@ async def test_live_view_fanout_switch_to_last_viewer_and_nav_events():
     assert mgr.active_count() == 1
     assert not channels[0].closed
 
-    # switch_to closes old channel, opens new channel, calls bringToFront + startScreencast
+    # Switching changes the screencast, never the pending handoff's cleanup
+    # ownership/subscription for the old tab (it may open a dialog later).
     lv = mgr.get("h-2")
     assert lv is not None
     await lv.switch_to("t-2", url="https://two.example/", title="Two")
-    assert channels[0].closed
+    assert not channels[0].closed
+    assert "Page.stopScreencast" in [m for m, _ in channels[0].sent]
     assert len(channels) == 2
     assert channels[1].target_id == "t-2"
     assert "Page.bringToFront" in [m for m, _ in channels[1].sent]
@@ -549,9 +579,14 @@ async def test_live_view_fanout_switch_to_last_viewer_and_nav_events():
         "title": "Two",
     }
 
-    # Removing last viewer stops screencast and closes channel
+    # Removing the last viewer stops only the screencast. The pending handoff
+    # retains its Page-enabled watcher for dialogs until the handoff ends.
     await mgr.remove_viewer("h-2", v2)
     assert mgr.active_count() == 0
+    assert not channels[1].closed
+    assert "Page.stopScreencast" in [m for m, _ in channels[1].sent]
+    await mgr.stop("h-2")
+    assert channels[0].closed
     assert channels[1].closed
 
 

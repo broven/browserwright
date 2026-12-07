@@ -32,11 +32,14 @@ import html
 import http
 import json
 import logging
+import math
+import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import idna
 import websockets
 from websockets.asyncio.server import ServerConnection, serve
 
@@ -58,10 +61,148 @@ if _WS_LOGGER.level == logging.NOTSET or _WS_LOGGER.level < logging.INFO:
     _WS_LOGGER.setLevel(logging.INFO)
 
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "takeover_static"
+
+#: Watcher arming retries after a failed attempt (front tab not yet
+#: resolvable, upstream reconnecting): backoff 0.5 s → 4 s, for as long as the
+#: handoff is pending (at most its 60 min timeout).
+_ARMING_RETRY_FIRST_S = 0.5
+_ARMING_RETRY_MAX_S = 4.0
 _STATIC_ASSETS: dict[str, str] = {
     "takeover.css": "text/css; charset=utf-8",
+    "takeover_geom.js": "application/javascript; charset=utf-8",
     "takeover.js": "application/javascript; charset=utf-8",
 }
+
+_SCHEME_AT_START_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*):")
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+_IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+
+
+def _idna_host(host: str) -> str:
+    """ASCII (punycode) form of a host, accepting IDN labels."""
+    if host.startswith("[") and host.endswith("]"):
+        return host.lower()
+    try:
+        return idna.encode(host, uts46=True, transitional=False).decode("ascii").lower()
+    except idna.IDNAError as exc:
+        raise ValueError("Invalid domain") from exc
+
+
+def _valid_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    if host.startswith("[") and host.endswith("]"):
+        return bool(re.fullmatch(r"\[[0-9a-fA-F:.]+\]", host)) and ":" in host
+    if _IPV4_RE.match(host):
+        return all(0 <= int(part) <= 255 for part in host.split("."))
+    labels = host.split(".")
+    if len(labels) < 2:
+        return False
+    return all(_HOST_LABEL_RE.match(label) for label in labels)
+
+
+def _split_bare_authority(text: str) -> tuple[str, str, str]:
+    """Split ``host[:port][/path…]`` into (host, port, rest); IDN-encodes host."""
+    match = re.match(r"^([^/?#]*)(.*)$", text, re.DOTALL)
+    if match is None:
+        raise ValueError("Invalid domain or URL")
+    authority, rest = match.group(1), match.group(2)
+    if not authority:
+        raise ValueError("URL must include a hostname")
+    port = ""
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end < 0:
+            raise ValueError("Malformed IPv6 host")
+        host = authority[: end + 1]
+        tail = authority[end + 1:]
+        if tail:
+            if not tail.startswith(":"):
+                raise ValueError("Malformed host")
+            port = tail[1:]
+    elif authority.count(":") > 1:
+        raise ValueError("IPv6 hosts must be bracketed")
+    elif ":" in authority:
+        host, port = authority.rsplit(":", 1)
+    else:
+        host = authority
+    if port:
+        if not port.isdigit() or not (1 <= int(port) <= 65535):
+            raise ValueError("URL has an invalid port")
+    host_ascii = _idna_host(host)
+    if not _valid_host(host_ascii):
+        raise ValueError("Invalid domain or URL")
+    return host_ascii, port, rest
+
+
+def normalize_navigation_url(raw: str) -> str:
+    """Validate and normalize an address-bar URL for ``Page.navigate``.
+
+    Accepts ``http://`` / ``https://`` URLs and bare domains
+    (``example.com`` -> ``https://example.com``, IDNs included via punycode).
+    Rejects all non-HTTP(S) schemes (``javascript:``, ``file:``, ``chrome:``,
+    ``data:``, ``about:``, ``blob:``, ``ftp:``, etc.), protocol-relative URLs,
+    empty inputs, and URLs with embedded whitespace or control characters.
+    The scheme is only recognised at the start of the string, so a path or
+    query that contains ``://`` never turns a bare domain into a rejection.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("URL must be a string")
+    text = raw.strip()
+    if not text:
+        raise ValueError("URL must not be empty")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError("URL must not contain whitespace or control characters")
+    if text.startswith("//"):
+        raise ValueError("Only http:// and https:// URLs are allowed")
+
+    scheme_match = _SCHEME_AT_START_RE.match(text)
+    if scheme_match is not None:
+        scheme = scheme_match.group(1).lower()
+        remainder = text[len(scheme_match.group(1)) + 1:]
+        if scheme in ("http", "https") and remainder.startswith("//"):
+            candidate = f"{scheme}://{remainder[2:]}"
+        elif remainder[:1].isdigit() and _looks_like_bare_host(
+            text[: len(scheme_match.group(1))]
+        ):
+            # ``localhost:3000`` / ``example.com:8443`` look like a scheme to
+            # the URL grammar; they are a bare host:port here.
+            host_ascii, port, rest = _split_bare_authority(text)
+            port_suffix = f":{port}" if port else ""
+            candidate = f"https://{host_ascii}{port_suffix}{rest}"
+        else:
+            raise ValueError("Only http:// and https:// URLs are allowed")
+    else:
+        host_ascii, port, rest = _split_bare_authority(text)
+        port_suffix = f":{port}" if port else ""
+        candidate = f"https://{host_ascii}{port_suffix}{rest}"
+
+    try:
+        parts = urlsplit(candidate)
+    except ValueError as exc:
+        raise ValueError("Malformed URL") from exc
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError("Only http:// and https:// URLs are allowed")
+    hostname = parts.hostname
+    if not hostname:
+        raise ValueError("URL must include a hostname")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("URL has an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("URL port out of range")
+    return candidate
+
+
+def _looks_like_bare_host(candidate: str) -> bool:
+    """Whether the text before a ``:`` can be a bare host (not a scheme name)."""
+    lowered = candidate.lower()
+    if lowered in ("localhost",):
+        return True
+    if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", candidate):
+        return True
+    return "." in candidate and ":" not in candidate
 
 WsMessageHandler = Callable[[Handoff, dict[str, Any], ServerConnection], Awaitable[None]]
 
@@ -142,20 +283,79 @@ class TakeoverServer:
 
         open_ch = getattr(daemon, "open_session_page_channel", None)
         resolve_tab = getattr(daemon, "resolve_session_front_tab", None)
+        list_tabs = self._build_list_tabs_fn(daemon)
         self._live_views: LiveViewManager | None = (
             LiveViewManager(
                 open_channel=open_ch,
                 resolve_front_tab=resolve_tab,
+                list_tabs=list_tabs,
             )
             if callable(open_ch) and callable(resolve_tab)
             else None
         )
 
-        # Register built-in control actions; later slices (#159/#153/#155/#157)
-        # plug into `register_ws_handler` and inherit the central pending gate.
+        # Register built-in control actions; every action inherits the central
+        # pending gate and type-only logging in `_handle_ws`.
         self.register_ws_handler("handback", self._on_ws_handback)
         self.register_ws_handler("decline", self._on_ws_decline)
+        self.register_ws_handler("tap", self._on_ws_tap)
+        self.register_ws_handler("switch", self._on_ws_switch)
+        self.register_ws_handler("navigate", self._on_ws_navigate)
+        self.register_ws_handler("dialog-answer", self._on_ws_dialog_answer)
+        self._registry.set_start_barrier(self._on_handoff_created)
         self._registry.on_state_change(self._on_handoff_state_change)
+
+    async def _on_handoff_created(self, h: Handoff) -> None:
+        """Arm the handoff's dialog watchers; keep retrying while it is pending.
+
+        The first attempt is what `handoff.start` waits for (bounded). A
+        transient failure (front tab not resolvable yet, upstream reconnecting)
+        must not leave the handoff unwatched until the first viewer arrives,
+        so later attempts continue in this same retained task.
+        """
+        if self._live_views is None:
+            return
+        delay = _ARMING_RETRY_FIRST_S
+        attempt = 0
+        while h.is_pending:
+            attempt += 1
+            try:
+                await self._live_views.start(h.id, h.session_id)
+            except Exception as exc:  # noqa: BLE001 - never leak message payloads
+                # Loud for the first attempts only; a long outage retries
+                # every few seconds and must not flood the log.
+                logger.log(
+                    logging.WARNING if attempt <= 3 else logging.DEBUG,
+                    "takeover: watcher startup failed (%s), attempt %d",
+                    type(exc).__name__, attempt,
+                )
+            else:
+                # `start()` returning is not enough: a concurrently failing
+                # first viewer can retire the very instance it armed. Only an
+                # instance the manager still holds counts as watching.
+                if h.id in self._live_views.watching_handoff_ids():
+                    break
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _ARMING_RETRY_MAX_S)
+        if not h.is_pending:
+            await self._live_views.stop(h.id)
+
+    @staticmethod
+    def _build_list_tabs_fn(daemon: Any):
+        direct = getattr(daemon, "list_session_tabs", None)
+        if callable(direct):
+            return direct
+        ctx_for = getattr(daemon, "context_for_required", None)
+        if not callable(ctx_for):
+            return None
+
+        async def _list_tabs(session_id: str) -> list[dict[str, Any]]:
+            ctx = ctx_for(session_id)
+            if not ctx.upstream.is_open:
+                await ctx.holder.ensure_open()
+            return await ctx.upstream.list_tabs(session_id)
+
+        return _list_tabs
 
     @property
     def live_views(self) -> LiveViewManager | None:
@@ -344,6 +544,9 @@ class TakeoverServer:
                 ],
                 "active_screencasts": len(active_ids),
                 "active_screencast_ids": active_ids,
+                "watching_handoff_ids": (
+                    self._live_views.watching_handoff_ids() if self._live_views is not None else []
+                ),
             }
             return self._respond_json(conn, http.HTTPStatus.OK, payload)
 
@@ -429,8 +632,9 @@ class TakeoverServer:
             body = self._render_ended_page(h)
             return self._respond_html(conn, http.HTTPStatus.OK, body)
         tab = await self._current_tab_info(h.session_id)
-        domain = _domain_from_url(tab.get("url", ""))
-        body = self._render_pending_page(h, domain=domain)
+        tab_url = tab.get("url", "")
+        domain = _domain_from_url(tab_url)
+        body = self._render_pending_page(h, domain=domain, url=tab_url)
         return self._respond_html(conn, http.HTTPStatus.OK, body)
 
     def _render_index(self) -> str:
@@ -467,30 +671,47 @@ class TakeoverServer:
             "</div></body></html>\n"
         )
 
-    def _render_pending_page(self, h: Handoff, *, domain: str) -> str:
+    def _render_pending_page(self, h: Handoff, *, domain: str, url: str = "") -> str:
         hid_q = html.escape(h.id, quote=True)
         reason = html.escape(h.reason)
         sname = html.escape(h.session_name)
         dom = html.escape(domain)
+        full_url = html.escape(url)
+        full_url_q = html.escape(url, quote=True)
         left = html.escape(_format_remaining(h.remaining_s()))
         return (
             "<!doctype html>\n"
             '<html lang="en"><head><meta charset="utf-8">\n'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">\n'
             f"<title>Handoff — {dom}</title>\n"
             '<link rel="stylesheet" href="/static/takeover.css">\n'
             "</head><body><div class=\"container\" id=\"handoff-app\" "
             f'data-handoff-id="{hid_q}" data-state="pending" '
             f'data-expires-at="{h.expires_at:.3f}">\n'
             '<header><a class="back-link" href="/">&larr; All handoffs</a>'
-            '<span id="state-badge" class="badge pending">pending</span></header>\n'
+            '<div class="header-right">'
+            f'<span id="time-left" class="time-pill">{left} left</span>'
+            '<span id="state-badge" class="badge pending">pending</span>'
+            '</div></header>\n'
             '<div class="card">\n'
+            '<div class="domain-bar">\n'
             f'<div id="current-domain" class="domain-banner">{dom}</div>\n'
+            f'<div id="current-url" class="full-url">{full_url}</div>\n'
+            '</div>\n'
             f'<p class="reason">{reason}</p>\n'
-            f'<div class="meta"><span>Session: {sname}</span>'
-            f'<span id="time-left">{left} left</span></div>\n'
+            f'<div class="meta"><span>Session: {sname}</span></div>\n'
+            '<form id="address-form" class="address-bar" novalidate>\n'
+            f'<input id="address-input" class="address-input" type="text" inputmode="url" '
+            'autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" '
+            f'placeholder="Enter URL or domain" value="{full_url_q}">\n'
+            '<button type="submit" id="address-go" class="btn-go">Go</button>\n'
+            '</form>\n'
+            '<div id="tab-bar" class="tab-bar" role="tablist" aria-label="Session tabs" hidden></div>\n'
             '<div id="live-stage" class="live-stage">\n'
-            '<img id="live-frame" class="live-frame" alt="Live browser view" hidden>\n'
+            '<div id="live-viewport" class="live-viewport">\n'
+            '<img id="live-frame" class="live-frame" draggable="false" alt="Live browser view" hidden>\n'
+            '</div>\n'
+            '<button type="button" id="zoom-reset" class="zoom-reset" hidden>1&times; Reset</button>\n'
             '<div id="no-frames-hint" class="no-frames-hint" hidden>'
             'No picture from the browser. If this is your own Chrome, unlock the Mac / bring Chrome to the front.'
             '</div>\n'
@@ -502,6 +723,21 @@ class TakeoverServer:
             "</div>\n"
             '<div id="status-note" class="status-note"></div>\n'
             "</div></div>\n"
+            '<div id="js-dialog-backdrop" class="dialog-backdrop" hidden>\n'
+            '<div id="js-dialog" class="dialog-modal" role="dialog" aria-modal="true" aria-labelledby="js-dialog-title">\n'
+            '<div class="dialog-header">'
+            '<span id="js-dialog-type" class="badge pending">alert</span>'
+            '<span id="js-dialog-domain" class="dialog-domain"></span>'
+            '</div>\n'
+            '<h2 id="js-dialog-title" class="dialog-title">Page message</h2>\n'
+            '<p id="js-dialog-message" class="dialog-message"></p>\n'
+            '<input id="js-dialog-input" class="dialog-input" type="text" hidden>\n'
+            '<div class="dialog-actions">\n'
+            '<button type="button" id="js-dialog-cancel" class="btn-secondary" hidden>Cancel</button>\n'
+            '<button type="button" id="js-dialog-ok" class="btn-primary">OK</button>\n'
+            '</div>\n'
+            '</div></div>\n'
+            '<script src="/static/takeover_geom.js" defer></script>\n'
             '<script src="/static/takeover.js" defer></script>\n'
             "</body></html>\n"
         )
@@ -692,12 +928,183 @@ class TakeoverServer:
     async def _on_ws_handback(
         self, h: Handoff, _msg: dict[str, Any], _conn: ServerConnection
     ) -> None:
-        await self._registry.hand_back(h.id)
+        # Hand back must report the tab the user was actually looking at, not
+        # the ledger's stale anchor (F5): after following a popup, the shown
+        # tab is the popup. Fall back to the front tab when no live view is up.
+        final: dict[str, str] | None = None
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is not None and lv.target_id:
+            final = {"url": lv.tab_url, "title": lv.tab_title}
+        await self._registry.hand_back(h.id, final=final)
 
     async def _on_ws_decline(
         self, h: Handoff, _msg: dict[str, Any], _conn: ServerConnection
     ) -> None:
         self._registry.decline(h.id)
+
+    async def _on_ws_tap(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        x = msg.get("x")
+        y = msg.get("y")
+        target_id = msg.get("targetId")
+        if (
+            isinstance(x, bool)
+            or isinstance(y, bool)
+            or not isinstance(x, (int, float))
+            or not isinstance(y, (int, float))
+            or not math.isfinite(x)
+            or not math.isfinite(y)
+            or not isinstance(target_id, str)
+            or not target_id
+        ):
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_tap",
+                "message": "tap requires finite x, y, and non-empty targetId",
+            }))
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None:
+            return
+        # Silently ignore taps whose targetId is no longer the shown tab.
+        lv.dispatch_tap(float(x), float(y), target_id)
+
+    async def _on_ws_switch(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        target_id = msg.get("targetId")
+        if not isinstance(target_id, str) or not target_id:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_target",
+                "message": "switch requires a non-empty targetId",
+            }))
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "live_view_unavailable",
+                "message": "live view is not active",
+            }))
+            return
+        try:
+            await lv.switch_to_session_tab(target_id)
+        except ValueError as exc:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_target",
+                "message": str(exc),
+            }))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "takeover ws(%s): switch failed (%s)", h.id, type(exc).__name__,
+            )
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "switch_failed",
+                "message": "could not switch tab",
+            }))
+
+    async def _on_ws_navigate(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        raw_url = msg.get("url")
+        try:
+            url = normalize_navigation_url(raw_url if isinstance(raw_url, str) else "")
+        except ValueError as exc:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_url",
+                "message": str(exc),
+            }))
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "live_view_unavailable",
+                "message": "live view is not active",
+            }))
+            return
+        try:
+            lv.dispatch_navigate(url)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "takeover ws(%s): navigate failed (%s)", h.id, type(exc).__name__,
+            )
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "navigate_failed",
+                "message": "could not navigate tab",
+            }))
+
+    async def _on_ws_dialog_answer(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        accept = msg.get("accept")
+        target_id = msg.get("targetId")
+        dialog_id = msg.get("dialogId")
+        if not isinstance(accept, bool):
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_dialog_answer",
+                "message": "dialog-answer requires boolean accept",
+            }))
+            return
+        if not isinstance(target_id, str) or not target_id:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_dialog_answer",
+                "message": "dialog-answer requires the dialog's targetId",
+            }))
+            return
+        if not isinstance(dialog_id, str) or not dialog_id:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_dialog_answer",
+                "message": "dialog-answer requires the dialog's dialogId",
+            }))
+            return
+        prompt_text = msg.get("promptText")
+        if prompt_text is not None and not isinstance(prompt_text, str):
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_dialog_answer",
+                "message": "promptText must be a string",
+            }))
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "live_view_unavailable",
+                "message": "live view is not active",
+            }))
+            return
+        try:
+            await lv.answer_dialog(
+                target_id=target_id,
+                dialog_id=dialog_id,
+                accept=accept,
+                prompt_text=prompt_text,
+            )
+        except ValueError as exc:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "stale_dialog",
+                "message": str(exc),
+            }))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "takeover ws(%s): dialog-answer failed (%s)", h.id, type(exc).__name__,
+            )
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "dialog_answer_failed",
+                "message": "could not answer dialog",
+            }))
 
     async def _on_handoff_state_change(self, h: Handoff) -> None:
         """Stop live screencast, broadcast final state, and close all sockets for ``h``."""

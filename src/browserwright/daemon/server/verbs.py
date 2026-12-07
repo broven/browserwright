@@ -911,6 +911,8 @@ class SessionVerbsMixin:
         self, client: ClientState, params: dict, req_id: int | None,
     ) -> None:
         """Start (or idempotently return) the session's pending handoff."""
+        import asyncio
+
         from .handoff import (
             DEFAULT_HANDOFF_TIMEOUT_S,
             MAX_HANDOFF_TIMEOUT_S,
@@ -976,6 +978,20 @@ class SessionVerbsMixin:
             reason.strip(),
             timeout_s=float(raw_timeout),
         )
+        try:
+            # Watchers start with the registry record. Wait for Page.enable on
+            # the current tab set before exposing the returned URL, but spend
+            # at most 0.5s total so the handoff primitive remains non-blocking.
+            # The registry shields its retained task; timeout is not teardown.
+            await asyncio.wait_for(registry.wait_armed(h.id), timeout=0.5)
+        except asyncio.TimeoutError:
+            logger.warning("handoff watcher arming timed out: count=%d", 1)
+        # The handoff may have ended (cancel, session end) while arming was
+        # awaited. Report the authority stamp as it is *now*, so the caller's
+        # executor never locks itself on a handoff that is already over.
+        stamp = registry.stamp_for_session(session_id)
+        # Ended (or ended and replaced by another handoff) while arming.
+        ended_while_arming = stamp["id"] != h.id
         await self._send_to_client(client.client_id, _result_response(req_id, {
             "id": h.id,
             "url": f"{base_url.rstrip('/')}/h/{h.id}",
@@ -984,8 +1000,15 @@ class SessionVerbsMixin:
             "expires_at": h.expires_at,
             "timeout_s": h.timeout_s,
             "created": created,
-            "gen": gen,
+            "gen": stamp["gen"],
+            "guard_id": stamp["id"],
         }))
+        if ended_while_arming:
+            # An executor adopted from an older daemon ignores `guard_id` and
+            # locks itself on (h.id, gen). Advance the session's generation so
+            # its very next request carries a newer stamp naming the session's
+            # real state (unguarded, or the replacement handoff).
+            registry.advance_gen(session_id)
 
     async def _handle_handoff_wait(
         self, client: ClientState, params: dict, req_id: int | None,

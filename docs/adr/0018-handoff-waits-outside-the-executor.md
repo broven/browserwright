@@ -49,7 +49,7 @@ constrain `handoff wait`):
 
 | exit | state / condition | output |
 |---|---|---|
-| **0** | `handed_back` | final URL and title of the session's front tab (read via `Upstream.list_tabs` / `current_page` before transitioning) |
+| **0** | `handed_back` | final URL and title of the shown tab (else the session's front tab), captured before transitioning |
 | **75** | `pending` | `"still pending, run the same command again"` (agent re-runs the same `wait` command) |
 | **4** | `declined` | user declined the handoff |
 | **3** | `expired` or `cancelled` | message explicitly names `expired` or `cancelled` |
@@ -117,16 +117,23 @@ the port and fix, and never silently falls back to another port.
     `relay.send_cdp(tab_id, ...)`, and subscribes via `relay.add_event_listener`
     filtered to `tabId`.
 - **Screencast fan-out & backpressure (`daemon/server/live_view.py`):** one
-  `HandoffLiveView` runs per pending handoff with ≥ 1 connected viewer. On
-  first viewer connect (and on every `switch_to(target_id)`), it opens a
-  `PageChannel`, calls `Page.enable`, `Page.bringToFront` (so background tabs
-  produce compositor frames), and `Page.startScreencast{format:"jpeg", quality:60, maxWidth:1280, maxHeight:1280, everyNthFrame:1}`.
+  `HandoffLiveView` belongs to each pending handoff. Since #153 it enables
+  `Page` on session tabs at handoff start, before any viewer, so dialogs opened
+  before the phone connects are observed (see 4c). The start verb awaits the
+  registry's arming barrier for at most **0.5 s total** before replying. A
+  timeout returns anyway, logs a WARNING containing only a count, and leaves
+  the retained arming task running; ending the handoff cancels it and reclaims
+  its channels. Creation notifications are independent of this barrier.
+  The shown tab's screencast
+  starts only with ≥ 1 viewer, reusing that tab's watcher channel: it calls
+  `Page.bringToFront` (so background tabs produce compositor frames) and
+  `Page.startScreencast{format:"jpeg", quality:60, maxWidth:1280, maxHeight:1280, everyNthFrame:1}`.
   It **never** calls any `Emulation.*` method on the remote page. Each
   `Page.screencastFrame` is handed to every viewer's single-slot send queue
   (slow viewers drop older unsent frames rather than buffering) and acked with
   `Page.screencastFrameAck{sessionId}` **after** queue hand-off. The screencast
-  stops and the channel closes when the last viewer leaves or the handoff
-  leaves `pending`.
+  stops when the last viewer leaves; Page-enabled channels and the session tab
+  poll remain alive until the handoff leaves `pending`.
 - **Live-view WebSocket wire contract (reused by #153 / #155):**
   - Before each binary frame, the server sends one text JSON header:
     `{"type":"frame","seq":n,"metadata":{"deviceWidth":…,"deviceHeight":…,"offsetTop":…,"pageScaleFactor":…,"scrollOffsetX":…,"scrollOffsetY":…,"timestamp":…},"targetId":"…"}`,
@@ -141,8 +148,8 @@ the port and fix, and never silently falls back to another port.
     explicit hint (*"No picture from the browser. If this is your own Chrome,
     unlock the Mac / bring Chrome to the front."*, revision E4) instead of a
     blank area and hides it once frames resume.
-  - `GET /api/handoffs` reports `active_screencasts` and `active_screencast_ids`
-    alongside pending `handoffs` for diagnostics.
+  - `GET /api/handoffs` reports `active_screencasts`, `active_screencast_ids`,
+    and `watching_handoff_ids` alongside pending `handoffs` for diagnostics.
   - Frame payloads and WebSocket message bodies are never logged; DEBUG logging
     on the takeover logger records counts/sequence numbers/types only.
 
@@ -169,6 +176,156 @@ the port and fix, and never silently falls back to another port.
 - Secrecy is a convention, not a hard isolation boundary (Q29): reads stay
   allowed while pending so the agent can observe progress; Browserwright only
   promises that secrets never enter chat, logs, or disk.
+
+### 4c. Interactive takeover page (#153, slice 3)
+
+Everything below rides the same `PageChannel` and the same pending gate; the
+page and the daemon never branch on backend (ADR-0003).
+
+- **Tap → click.** The page knows the frame's screencast `metadata`
+  (`deviceWidth/deviceHeight`, `offsetTop`, scroll offsets) and the image's
+  natural size. A tap at client point P on the displayed (possibly
+  CSS-zoomed/panned) image maps to remote CSS pixels through the image's
+  *rendered content rect* (letterboxing from `object-fit: contain` is removed
+  via `takeover_geom.js`) and sends `{"type":"tap","x","y","targetId"}`. The
+  daemon dispatches `Input.dispatchMouseEvent` `mouseMoved` →
+  `mousePressed` → `mouseReleased` (left, `clickCount:1`) on the shown tab via
+  its channel, in a background task so a click that opens `alert()` cannot
+  block the WebSocket reader. Taps whose `targetId` is no longer the shown tab
+  are ignored. Coordinates must be finite. Both axes use the width-derived
+  screen zoom, matching [Chromium DevTools' input mapping](https://github.com/ChromeDevTools/devtools-frontend/blob/main/front_end/panels/screencast/InputModel.ts):
+  `x = (clientX - image.left) * deviceWidth / image.width`,
+  `y = (clientY - image.top) * deviceWidth / image.width`.
+  The JPEG's first row is viewport y=0; `offsetTop` is DevTools' canvas display
+  offset, not a remote-input offset. The JPEG may omit browser controls, so
+  its content height need not equal `deviceHeight`.
+- **Zoom/pan is page-local.** CSS transform on a `touch-action: none`
+  container; two-finger pinch scales around the midpoint, one-finger drag pans
+  when zoomed, a double-tap toggles 1×/2.5×. Mapping always uses the
+  transformed `getBoundingClientRect()`, so taps stay accurate at any
+  zoom/pan. The page sets `maximum-scale=1, user-scalable=no` so gestures reach
+  our handler. **Never** `Emulation.*` or a remote window resize.
+- **Session tab set.** The daemon polls `Upstream.list_tabs(session)` every
+  **0.75 s** throughout the pending handoff (plus immediate pokes after taps,
+  navigations, and `Target.targetDestroyed`; on raw CDP, channel events for
+  target destruction also drive a direct fallback switch). It sends
+  `{"type":"tabs","tabs":[{targetId,url,title,shown}]}` on change. A new tab
+  (preferring one whose `openerId` is the shown tab) is auto-followed:
+  `switch_to(targetId)` restarts the screencast on it. If the shown tab dies,
+  the live view switches to its opener, else the previously shown tab, else the
+  first live tab; with none left it stops the stream and tells viewers
+  (`{"type":"tab","gone":true}`) so the no-frames hint shows instead of
+  spinning on a dead channel. Other sessions' tabs never appear (attach =
+  owned set incl. popups, ADR-0017; extension = the group).
+- **Switch.** `{"type":"switch","targetId"}` verifies the target against the
+  session's live tab set before switching (rejects anything else with an
+  error). `{"type":"navigate","url"}` normalizes and validates the URL
+  (`normalize_navigation_url`): only `http(s)`, bare domains become
+  `https://…` (IDNs use non-transitional UTS46/punycode, matching browser URL
+  parsing, including `faß.de` → `xn--fa-hia.de`). Schemes are parsed only at
+  the start of an address, so `example.com/?next=https://other.example` remains a bare host.
+  `javascript:`, `file:`, `chrome:`, `data:`, `about:`, `blob:`, `ftp:`,
+  protocol-relative, whitespace/control-character URLs are rejected.
+  Navigation itself runs off the reader loop (`Page.navigate`) so a
+  `beforeunload` dialog cannot deadlock the socket.
+- **Domain display.** The `tab` messages drive a prominent registrable-host bar
+  (`host[:port]`, full URL smaller beneath) updated on navigation and switch;
+  the notify-modal repeats the domain, since dialogs are the classic
+  anti-phishing surface.
+- **JS dialogs.** Every session tab has a Page-enabled watcher from handoff
+  start, independently of viewers. `Page.javascriptDialogOpening/Closed`
+  produces `{"type":"dialog","dialogId","dialogType","message","defaultPrompt","targetId"}` /
+  `{"type":"dialog-closed","targetId"}`. Answers must include both identities:
+  `{"type":"dialog-answer","targetId","dialogId","accept":bool,"promptText"?}`.
+  Stale/mismatched answers are rejected, and the captured dialog owner's
+  channel receives `Page.handleJavaScriptDialog` (never the channel that
+  happens to be shown after an await). A dialog on a non-shown tab first
+  revalidates live session membership, then auto-switches to that tab.
+  Switches change only the shown pointer and stream: a per-target cleanup
+  registry and **one stable event subscription** retain both channels across
+  every stop/start await, including cancellation. On extension the stream is
+  per-tab and closing a second channel would stop it; on raw CDP only a session
+  enabled when the dialog opened can answer it. Switching away hides its modal
+  but keeps its record and channel, and switching back re-shows the same id.
+  **Session membership overrides a pending dialog:** if a tab leaves the set,
+  close its watcher, drop its record and reject answers (freshly revalidate
+  membership before writing). A background dialog's identity is recorded
+  before membership queries, then rechecked after every query/switch await;
+  closed/replaced dialogs must never be followed or re-shown.
+  Answers bypass the view lock so they cannot queue behind a blocked click.
+  `Page.enable` does **not** replay existing dialogs in Chromium (PageHandler
+  `Enable` vs `DidRunJavaScriptDialog`); see the limitation below.
+- **Hand back final tab.** When a live view exists, return the shown tab's
+  URL/title, including an auto-followed popup. Without a live view, retain the
+  registry's session-front-tab fallback; the ledger anchor is not the user's
+  shown-target authority.
+- **Playwright auto-dismiss hazard (executor).** Playwright's client
+  auto-dismisses a dialog when it sees no `dialog` listener, and its
+  subscription update can race a guarded read that pumps events. While the
+  handoff guard is armed the executor keeps a no-op `dialog` listener on its
+  context and every page (plus a `page` listener for future tabs) and flushes
+  the subscription after arming; listeners are removed when the guard lifts.
+  `handoff()` arms the guard mid-call, and the executor re-syncs before/after
+  every call, so the user's dialog survives agent reads. Removing listeners
+  while a dialog is open would itself dismiss it — arm until the handoff ends.
+- **Shared-attach observers (F1, advisor-reviewed decision).** Only
+  `cdp --attach` executors also register a permanent **context-level** dialog
+  listener immediately after connecting, before page binding, and reinstall it
+  on reconnect. Playwright's driver sees the shared default context even while
+  its Python executor is idle; without that subscription it auto-dismisses
+  sibling-session and user-tab dialogs. The handler probes the dialog page's
+  exact target id using `Target.getTargetInfo` on an auxiliary page session,
+  bounded to 1.5 s (detach bounded separately to 0.5 s), then compares it to
+  the daemon's authoritative session-owned target enumeration. Never use
+  `Page.getFrameTree` (renderer-blocking during a dialog) or URL matching.
+  Unknown/timeout/non-owned → leave the dialog alone. Owned + pending handoff
+  or an agent's own dialog handler → leave it to them. Owned and otherwise
+  unhandled → dismiss, preserving Playwright's ordinary default (accept for
+  `beforeunload`). The session's ledger record already carries backend/owner,
+  so no protocol stamp changes are needed. **Create-owned CDP and extension
+  behavior is unchanged**: create has its own browser, extension's synthesized
+  Playwright targets are already group-scoped, not the shared raw context.
+- **Channel dispatch order.** Async `PageChannel` subscribers are drained by a
+  per-channel FIFO task with a retained reference (concurrency 1), preserving
+  event order and preventing task GC mid-flight. A callback may await channel
+  `close()`: it must not cancel its own FIFO drain task before detach is sent.
+  Wire close runs in a retained, shielded cleanup task, and the channel is
+  removed from the adapter registry only after cleanup. Watcher ownership is
+  registered immediately on open, before `Page.enable` or any other await,
+  covering first-viewer cancellation during initialization.
+- **Logging.** Only message types and counts at DEBUG; tap coordinates, URLs,
+  dialog text, prompt answers, and frames never reach the log. Both raw-CDP
+  client and extension relay websocket loggers have independent INFO floors,
+  so raising application/root logging to DEBUG cannot dump `promptText`.
+
+### 4d. Accepted takeover limitations (readiness revision Q30/Q32)
+
+Extension-specific (E1–E8, accepted for 1.0):
+
+- **E1:** page-opened tabs/windows (`window.open`, `target=_blank`) are not
+  tracked by the extension's tab-group binding. CDP create/attach still follow
+  their session-owned popups.
+- **E2:** popup-type windows cannot join a Chrome tab group.
+- **E3:** cross-origin iframe editable-rect hit-testing is unavailable; use the
+  keyboard button (child sessions are swallowed by the extension).
+- **E4:** live frames require the tab in front; locked/asleep/minimized Chrome
+  may emit none. The takeover page shows an explicit unlock/foreground hint.
+- **E5:** no new tabs from the takeover page.
+- **E6:** protected pages (`chrome://`, Web Store, other extensions) and tabs
+  with DevTools open cannot be attached.
+- **E7:** the machine must be awake and the daemon reachable.
+- **E8:** extension changes require Chrome Web Store review before release.
+
+All backends: a JavaScript dialog already open **before the handoff starts**
+is not replayed or adopted. Chromium's `Page.enable` does not re-emit it, and
+only Page sessions enabled when it opened have its response callback. In
+practice Playwright's existing handling may already have acted on it.
+A brand-new popup's synchronous-on-load alert/confirm/prompt is likewise not guaranteed before its watcher attaches (up to one tab-poll interval): the accepted 1.0 pre-observer limitation.
+Dialogs raised after watchers are armed at handoff start, including before the first
+viewer connects or while all viewers are disconnected, remain captured and
+answerable through their owner channel. Native browser UI other than JS dialogs
+(file chooser, permissions, HTTP Basic Auth, passkeys/WebAuthn, credential-save
+bubbles) is not represented in the live view.
 
 ## Consequences
 

@@ -66,6 +66,11 @@ from browserwright.version import (
 )
 
 logger = logging.getLogger(__name__)
+# Relay CDP frames can carry promptText and typed secrets. Clamp the library's
+# transport logger independently of the daemon's application DEBUG setting.
+_WS_LOGGER = logging.getLogger(__name__ + ".ws")
+if _WS_LOGGER.level < logging.INFO:
+    _WS_LOGGER.setLevel(logging.INFO)
 
 
 # Spec §8.4: default relay port is 19989. Originally we mirrored playwriter's
@@ -331,10 +336,13 @@ class RelayServer:
 
     async def start(self) -> int:
         """Bind the relay. Returns the actual port (useful with port=0)."""
+        if _WS_LOGGER.level < logging.INFO:
+            _WS_LOGGER.setLevel(logging.INFO)
         self._server = await serve(
             self._handler,
             self._host,
             self._port,
+            logger=_WS_LOGGER,
             process_request=self._process_request,
             compression=None,
             ping_interval=20,

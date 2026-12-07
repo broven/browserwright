@@ -147,7 +147,7 @@ def _ws_action(takeover_url: str, action: str) -> list[dict]:
     return asyncio.run(_run())
 
 
-def test_handoff_lifecycle_cdp_create(e2e_cdp_daemon, handoff_site):
+def test_handoff_lifecycle_cdp_create(e2e_cdp_daemon, handoff_site, tmp_path):
     """Full Seam A lifecycle on `cdp --create`:
     1. handoff() returns id + URL in < 1s; listener binds loopback on a distinct port.
     2. handoff wait exits 75 while pending.
@@ -402,29 +402,50 @@ def test_handoff_lifecycle_cdp_create(e2e_cdp_daemon, handoff_site):
         )
         assert w_dead.returncode == 1
 
-        # 8. Queued request behind handoff() is still guarded (sticky gen)
+        # 8. Queued request behind handoff() is still guarded (sticky gen).
+        # A process-spawn sleep cannot establish executor admission order:
+        # p2 can cold-start faster than p1 on a loaded shared machine. Have p1
+        # prove that it is already executing before p2 is even launched.
         env = _cli_env(e2e_cdp_daemon)
+        marker = tmp_path / "queued-request-in-executor"
+        env["BW_QUEUE_MARKER"] = str(marker)
         p1 = subprocess.Popen(
             [
-                str(binary), "-s", sid, "-e",
-                "import time; time.sleep(0.5); h = handoff('Queued test', timeout=60); print('HID:' + h.id)",
+                str(binary), "-s", sid, "--env", "BW_QUEUE_MARKER", "-e",
+                "import os, time; from pathlib import Path; "
+                "Path(os.environ['BW_QUEUE_MARKER']).write_text('inside executor'); "
+                "time.sleep(2); h = handoff('Queued test', timeout=60); print('HID:' + h.id)",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             env=env,
         )
-        # Give p1 just enough time to enter the executor, then queue p2 BEFORE handoff() runs
-        time.sleep(0.15)
-        p2 = subprocess.Popen(
-            [str(binary), "-s", sid, "-e", "page.click('#go')"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
-        out1, err1 = p1.communicate(timeout=30)
-        out2, err2 = p2.communicate(timeout=30)
+        p2 = None
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.is_file() and time.monotonic() < deadline and p1.poll() is None:
+                time.sleep(0.01)
+            assert marker.is_file(), "p1 never proved admission to the executor"
+            p2 = subprocess.Popen(
+                [str(binary), "-s", sid, "-e", "page.click('#go')"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            out1, err1 = p1.communicate(timeout=30)
+            out2, err2 = p2.communicate(timeout=30)
+        finally:
+            # These are exactly the two CLI processes this test launched.
+            for process in (p1, p2):
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
         assert p1.returncode == 0, f"p1 failed:\nOUT:{out1}\nERR:{err1}"
         assert p2.returncode == 9, (
             f"queued request behind handoff() must stay guarded (exit 9), "

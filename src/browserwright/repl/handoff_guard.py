@@ -47,11 +47,18 @@ from ..errors import HandoffActive
 _active_handoff_id: str | None = None
 _active_gen: int = -1
 _installed: bool = False
+_guard_change_hook: Any = None
 
 # Only the suspension for built-in views / internal executor plumbing is scoped.
 _suspend_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
     "bw_handoff_guard_suspend_depth", default=0
 )
+
+
+def set_guard_change_hook(callback: Any) -> None:
+    """Register an executor hook invoked when the handoff guard toggles on/off."""
+    global _guard_change_hook
+    _guard_change_hook = callback
 
 
 def apply_stamp(handoff_id: str | None, gen: int) -> bool:
@@ -65,8 +72,15 @@ def apply_stamp(handoff_id: str | None, gen: int) -> bool:
         return False
     if gen <= _active_gen:
         return False
+    was_guarded = _active_handoff_id is not None
     _active_gen = gen
     _active_handoff_id = handoff_id if isinstance(handoff_id, str) and handoff_id else None
+    now_guarded = _active_handoff_id is not None
+    if was_guarded != now_guarded and callable(_guard_change_hook):
+        try:
+            _guard_change_hook(now_guarded)
+        except Exception:  # noqa: BLE001 - hook must not break stamp updates
+            pass
     return True
 
 
@@ -102,9 +116,10 @@ def suspend_handoff_guard() -> Iterator[None]:
 
 def reset_guard_for_tests() -> None:
     """Reset sticky guard state between unit tests."""
-    global _active_handoff_id, _active_gen
+    global _active_handoff_id, _active_gen, _guard_change_hook
     _active_handoff_id = None
     _active_gen = -1
+    _guard_change_hook = None
 
 
 # ---------------------------------------------------------------------------

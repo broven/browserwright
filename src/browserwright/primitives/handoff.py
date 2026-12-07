@@ -88,7 +88,10 @@ def handoff(reason: str, timeout: int | float = 900) -> HandoffResult:
     hid = str(payload["id"])
     gen = payload.get("gen")
     if isinstance(gen, int):
-        apply_stamp(hid, gen)
+        # `guard_id` is the daemon's current pending id for this session after
+        # watcher arming (None if the handoff already ended meanwhile).
+        guard_id = payload["guard_id"] if "guard_id" in payload else hid
+        apply_stamp(guard_id, gen)
 
     return HandoffResult(
         id=hid,

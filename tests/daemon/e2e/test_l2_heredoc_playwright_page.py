@@ -119,6 +119,11 @@ def cdp_autofacade_daemon(e2e_chrome_cdp, e2e_artifacts_dir):
     env = os.environ.copy()
     env["XDG_RUNTIME_DIR"] = runtime_dir
     env["XDG_CACHE_HOME"] = str(Path(runtime_dir) / "cache")
+    # Never the user's ~/.config: it holds the real Bark endpoint
+    # (notifyuser/endpoint), so every test handoff would push to
+    # the user's phone. A notifier test sets BARK_ENDPOINT itself.
+    env["XDG_CONFIG_HOME"] = str(Path(runtime_dir) / "config")
+    env.pop("BARK_ENDPOINT", None)
     env["TMPDIR"] = runtime_dir
     env["BD_CDP_PORT"] = str(TEST_CDP_PORT)
     env["BD_FACADE_PORT"] = str(TEST_AUTOFACADE_PORT)

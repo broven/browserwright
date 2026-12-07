@@ -96,6 +96,8 @@ def extension_daemon_no_extension():
     env = {
         **_clean_env(),
         "XDG_RUNTIME_DIR": runtime_dir,
+        # Never the user's ~/.config (real Bark endpoint).
+        "XDG_CONFIG_HOME": str(Path(runtime_dir) / "config"),
         "TMPDIR": runtime_dir,
         "BS_HOME": str(bs_home),
         "BD_CONFIG": "",  # ignore the developer's toml (ports/backend/relay_url)
@@ -156,7 +158,7 @@ def _clean_env() -> dict:
     import os
     # Drop inherited browserwright overrides that could leak ports/sockets in.
     drop = {"BD_EXTENSION_PORT", "BD_FACADE_PORT", "BD_BACKEND", "BD_SESSION",
-            "BW_DAEMON_URL"}
+            "BW_DAEMON_URL", "BARK_ENDPOINT"}
     return {k: v for k, v in os.environ.items() if k not in drop}
 
 
