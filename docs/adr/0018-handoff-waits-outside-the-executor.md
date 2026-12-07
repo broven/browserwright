@@ -300,7 +300,9 @@ page and the daemon never branch on backend (ADR-0003).
 
 ### 4d. Accepted takeover limitations (readiness revision Q30/Q32)
 
-Extension-specific (E1–E8, accepted for 1.0):
+#### Known limitations on the extension backend (E1–E8)
+
+Accepted for 1.0:
 
 - **E1:** page-opened tabs/windows (`window.open`, `target=_blank`) are not
   tracked by the extension's tab-group binding. CDP create/attach still follow
@@ -308,13 +310,22 @@ Extension-specific (E1–E8, accepted for 1.0):
 - **E2:** popup-type windows cannot join a Chrome tab group.
 - **E3:** cross-origin iframe editable-rect hit-testing is unavailable; use the
   keyboard button (child sessions are swallowed by the extension).
-- **E4:** live frames require the tab in front; locked/asleep/minimized Chrome
-  may emit none. The takeover page shows an explicit unlock/foreground hint.
+- **E4:** `Page.bringToFront` switches the visible tab in the user's Chrome
+  (expected and accepted). Locked/asleep/minimized Chrome may emit no frames;
+  the takeover page shows the explicit unlock/foreground hint, not a black screen.
 - **E5:** no new tabs from the takeover page.
 - **E6:** protected pages (`chrome://`, Web Store, other extensions) and tabs
   with DevTools open cannot be attached.
 - **E7:** the machine must be awake and the daemon reachable.
 - **E8:** extension changes require Chrome Web Store review before release.
+
+#156's E4 probe on Linux Xvfb with a window manager received **46 frames in 7 s
+while minimized** and **47 frames in 7 s behind another focused Chrome window**.
+It checked actual window state via `chrome.windows.get`, using only the test
+harness's CDP attachment to the extension service worker to minimize/restore
+and focus its windows. This does not establish Mac lock/sleep behavior, which
+cannot be reproduced on Linux. The repeatable probe and measurement artifact
+are `tests/daemon/e2e/test_takeover_extension.py` and `_artifacts/extension-e4.json`.
 
 All backends: a JavaScript dialog already open **before the handoff starts**
 is not replayed or adopted. Chromium's `Page.enable` does not re-emit it, and
@@ -324,8 +335,8 @@ A brand-new popup's synchronous-on-load alert/confirm/prompt is likewise not gua
 Dialogs raised after watchers are armed at handoff start, including before the first
 viewer connects or while all viewers are disconnected, remain captured and
 answerable through their owner channel. Native browser UI other than JS dialogs
-(file chooser, permissions, HTTP Basic Auth, passkeys/WebAuthn, credential-save
-bubbles) is not represented in the live view.
+(file chooser, permission prompts, HTTP Basic Auth, passkey/WebAuthn, Chrome's
+password-save bubble) is not represented in the live view.
 
 ### 4e. Phone keyboard input (#155, slice 4)
 

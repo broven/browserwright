@@ -215,6 +215,19 @@ raise `HandoffActive` (exit 9); read-only calls (`snapshot()`,
 `read_markdown()`, `page.title()`, `page.url`, `page.screenshot()`, `tabs()`)
 still work.
 
+### Known limitations on the extension backend (E1–E8)
+
+- **E1:** Page-opened tabs/windows (`window.open`, `target=_blank`) are not tracked in 1.0; the switcher covers only the session's tab group.
+- **E2:** Popup-type windows cannot join a Chrome tab group.
+- **E3:** Cross-origin iframe editable hit-testing is unavailable; use the keyboard button fallback.
+- **E4:** Live view switches Chrome's visible tab (`Page.bringToFront`); locked/asleep/minimized Chrome may send no frames, so follow the explicit unlock/bring-Chrome-up hint.
+- **E5:** The takeover page cannot open new tabs.
+- **E6:** `chrome://`, Web Store, other-extension pages, and tabs with DevTools open cannot be attached.
+- **E7:** The Mac must be awake and the daemon reachable.
+- **E8:** Extension fixes require Chrome Web Store review before they reach users.
+
+On **all backends**, native browser UI (file chooser, permission prompts, HTTP Basic Auth, passkey/WebAuthn, Chrome's password-save bubble) is not shown in the live view.
+
 ## Driving The Browser: real Playwright
 
 Inside `browserwright -s <id> -e <code>` you write **synchronous Playwright**. Four names are injected for you, served by a **resident per-session executor** the daemon spawns on first browser use, plus two session primitives (`tabs`, `switch_tab`):

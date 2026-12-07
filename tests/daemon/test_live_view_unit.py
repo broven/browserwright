@@ -226,7 +226,14 @@ async def test_extension_page_channel_tab_filtering_send_and_close():
     from browserwright.daemon.server.upstream import PageChannel
 
     # Brief: keep the six blocked browser-level methods unchanged.
-    assert len(_UNSUPPORTED_BROWSER_METHODS) == 6
+    assert _UNSUPPORTED_BROWSER_METHODS == {
+        "Browser.crash",
+        "Browser.close",
+        "Browser.setDownloadBehavior",
+        "Browser.getWindowForTarget",
+        "Browser.getWindowBounds",
+        "Browser.setWindowBounds",
+    }
 
     async def _noop(_v: str) -> None:
         return None
