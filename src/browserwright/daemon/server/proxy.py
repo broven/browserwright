@@ -98,7 +98,7 @@ class _SendOnlyUpstream:
         raise RuntimeError("upstream adapter is unavailable in cold-router harness")
 
     open_tab = close_tab = list_tabs = get_targets = current_page = attach_active = _unavailable
-    end_session = _unavailable
+    end_session = open_page_channel = _unavailable
 
     async def close_session_tab(
         self, session_id: str, target_id: str,

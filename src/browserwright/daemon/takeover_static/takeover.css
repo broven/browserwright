@@ -16,6 +16,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   padding: 16px;
@@ -90,6 +94,44 @@ h1 {
   gap: 12px;
   font-size: 0.85rem;
   color: var(--muted);
+}
+
+.live-stage {
+  margin-top: 14px;
+  background: #090b10;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  width: 100%;
+  min-height: 200px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.live-frame {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 62vh;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.no-frames-hint {
+  padding: 20px 16px;
+  text-align: center;
+  color: var(--warn);
+  font-size: 0.95rem;
+  line-height: 1.5;
+}
+
+.stage-loading {
+  padding: 24px 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.9rem;
 }
 
 .actions {

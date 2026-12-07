@@ -428,14 +428,13 @@ class Daemon:
         workspace goes through `end_workspace`, which closes first."""
         return self.contexts.pop(session_id, None)
 
-    async def read_session_front_tab(self, session_id: str) -> dict[str, str]:
-        """Read ``session_id``'s front tab URL + title via the backend-agnostic
-        ``Upstream`` protocol (``list_tabs`` / ``current_page``; ADR-0003).
+    async def resolve_session_front_tab(self, session_id: str) -> dict[str, str]:
+        """Resolve ``session_id``'s front tab ``{targetId, url, title}`` via
+        the backend-agnostic ``Upstream`` protocol (ADR-0003).
 
-        Prefers the live tab list (which queries Chrome / the extension for
-        fresh URLs and titles) matched against the ledger's cached
-        ``runtime.current_target_id``, falling back to the first tab or
-        ``current_page``.
+        Prefers the live tab list matched against the ledger's cached
+        ``runtime.current_target_id``, falling back to ``current_page`` / first
+        live tab so background tabs and cold sessions both resolve cleanly.
         """
         ctx = self.context_for_required(session_id)
         if not ctx.upstream.is_open:
@@ -452,18 +451,42 @@ class Daemon:
                 if t.get("targetId") == current_tid:
                     chosen = t
                     break
-        if chosen is None and tabs:
-            chosen = tabs[0]
         if chosen is None:
             page = await ctx.upstream.current_page(session_id)
             if isinstance(page, dict):
                 chosen = page
+                pid = page.get("targetId")
+                if pid:
+                    for t in tabs:
+                        if t.get("targetId") == pid:
+                            chosen = {**page, **t}
+                            break
+        if chosen is None and tabs:
+            chosen = tabs[0]
         if isinstance(chosen, dict):
             return {
+                "targetId": str(chosen.get("targetId") or ""),
                 "url": str(chosen.get("url") or ""),
                 "title": str(chosen.get("title") or ""),
             }
-        return {"url": "", "title": ""}
+        return {"targetId": "", "url": "", "title": ""}
+
+    async def read_session_front_tab(self, session_id: str) -> dict[str, str]:
+        """Read ``session_id``'s front tab URL + title via the backend-agnostic
+        ``Upstream`` protocol (``list_tabs`` / ``current_page``; ADR-0003).
+        """
+        info = await self.resolve_session_front_tab(session_id)
+        return {
+            "url": info.get("url", ""),
+            "title": info.get("title", ""),
+        }
+
+    async def open_session_page_channel(self, session_id: str, target_id: str):
+        """Open a backend-agnostic daemon-side CDP ``PageChannel`` for one tab."""
+        ctx = self.context_for_required(session_id)
+        if not ctx.upstream.is_open:
+            await ctx.holder.ensure_open()
+        return await ctx.upstream.open_page_channel(session_id, target_id)
 
     async def end_workspace(self, session_id: str, *,
                             deadline: float | None = None) -> dict:

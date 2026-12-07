@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -36,6 +37,41 @@ logger = logging.getLogger(__name__)
 # own the session binding and therefore cannot answer. Callers must handle
 # ``None`` explicitly rather than treating it as either permission or denial.
 TargetOwnership = bool | None
+
+PageEventCallback = Callable[[dict[str, Any]], Any]
+
+
+async def _await_callback(coro: Awaitable[Any]) -> None:
+    try:
+        await coro
+    except Exception as e:  # noqa: BLE001
+        logger.warning("page channel subscriber raised: %r", e)
+
+
+@runtime_checkable
+class PageChannel(Protocol):
+    """Backend-agnostic daemon-side CDP channel to one browser page target.
+
+    Opened via ``Upstream.open_page_channel(session_id, target_id)``. Used by
+    the takeover live view (ADR-0018) and future interactive takeover slices so
+    nothing outside the adapters branches on backend (ADR-0003).
+    """
+
+    @property
+    def target_id(self) -> str: ...
+
+    async def send(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]: ...
+
+    def subscribe(self, callback: PageEventCallback) -> Callable[[], None]: ...
+
+    async def close(self) -> None: ...
+
 
 if TYPE_CHECKING:
     from .proxy import Router
@@ -166,6 +202,13 @@ class Upstream(Protocol):
     async def reload_extensions(self, *, reason: str = "manual",
                                 expected_version: str | None = None) -> dict: ...
 
+    #: Open a daemon-owned CDP channel directly to one page target
+    #: (backend-agnostic: separate flatten session on ``cdp``, tab-filtered
+    #: relay listener + ``relay.send_cdp`` on ``extension``).
+    async def open_page_channel(
+        self, session_id: str | None, target_id: str,
+    ) -> PageChannel: ...
+
 #: Profile-dir prefix of every Chrome a create-owned adapter launches
 #: (``bs-s<session id>``). The startup orphan sweep keys on it, so the two can
 #: never disagree about which profiles are ours.
@@ -242,6 +285,11 @@ class CdpUpstream:
         self._browser_pid: int | None = None
         self._browser_profile_dir: str | None = None
         self._recovery: Any | None = None
+        # Daemon-owned flatten CDP page channels (e.g. takeover live view),
+        # keyed by their own flatten sessionId so _reader_loop routes their
+        # events exclusively to channel subscribers without leaking frames to
+        # the Router or downstream Playwright clients.
+        self._page_channels: dict[str, _CdpPageChannel] = {}
 
     @property
     def backend_name(self) -> str:
@@ -1107,6 +1155,34 @@ class CdpUpstream:
             "reason": "not applicable to a raw-CDP backend",
         }
 
+    async def open_page_channel(
+        self, session_id: str | None, target_id: str,
+    ) -> PageChannel:
+        """Open a daemon-owned flatten CDP session to ``target_id``.
+
+        Uses its own ``Target.attachToTarget{flatten:true}`` session separate
+        from any Playwright client's session; events carrying this sessionId
+        are dispatched to channel subscribers in ``_reader_loop`` and never
+        forwarded to ``_on_frame`` / the Router.
+        """
+        if not isinstance(target_id, str) or not target_id:
+            raise ValueError("open_page_channel requires a non-empty target_id")
+        if self._scopes_targets and session_id:
+            if not await self.target_belongs_to_session(session_id, target_id):
+                raise RuntimeError(
+                    f"target {target_id!r} does not belong to session {session_id!r}"
+                )
+        attached = self._result(await self.send_command(
+            "Target.attachToTarget",
+            {"targetId": target_id, "flatten": True},
+        ))
+        cdp_sid = attached.get("sessionId")
+        if not isinstance(cdp_sid, str) or not cdp_sid:
+            raise RuntimeError(f"Target.attachToTarget returned {attached!r}")
+        channel = _CdpPageChannel(self, target_id, cdp_sid)
+        self._page_channels[cdp_sid] = channel
+        return channel
+
     async def _unregister_userscript(self, entry: dict) -> list[dict]:
         """Remove live registrations, retaining handles for any failures."""
         remaining: list[tuple[str, str]] = []
@@ -1364,6 +1440,9 @@ class CdpUpstream:
         # session died with this connection. A reopen starts with none, as a
         # freshly connected browser would.
         self._userscripts.clear()
+        for ch in list(self._page_channels.values()):
+            ch._mark_closed()
+        self._page_channels.clear()
 
     # ---- internal ---------------------------------------------------------
 
@@ -1371,6 +1450,16 @@ class CdpUpstream:
         v = self._next_internal_id
         self._next_internal_id += 1
         return v
+
+    def _notify_page_channels_for_target(
+        self, target_id: str, method: str, params: dict[str, Any],
+    ) -> None:
+        if not self._page_channels:
+            return
+        event = {"method": method, "params": params}
+        for ch in list(self._page_channels.values()):
+            if ch.target_id == target_id:
+                ch._dispatch(event)
 
     async def _reader_loop(self) -> None:
         ws = self._ws
@@ -1393,6 +1482,19 @@ class CdpUpstream:
                         if not fut.done():
                             fut.set_result(parsed)
                         continue
+                    # Daemon-owned page channels (e.g. takeover live view):
+                    # route events carrying the channel's own flatten sessionId
+                    # exclusively to channel subscribers so screencast frames
+                    # never leak to the Router or downstream clients.
+                    sid = parsed.get("sessionId")
+                    if isinstance(sid, str) and sid in self._page_channels:
+                        method = parsed.get("method")
+                        if isinstance(method, str):
+                            self._page_channels[sid]._dispatch({
+                                "method": method,
+                                "params": parsed.get("params") or {},
+                            })
+                        continue
                     # Chrome is the authority on which targets exist. A tab can
                     # go away without passing through close_tab — the user
                     # closes it, or Playwright calls page.close() — and these
@@ -1400,14 +1502,33 @@ class CdpUpstream:
                     # is gone. For attach-owned sessions we also track popups
                     # whose openerId is already owned by this session.
                     method = parsed.get("method")
+                    if method == "Target.detachedFromTarget":
+                        detached_sid = (parsed.get("params") or {}).get("sessionId")
+                        if isinstance(detached_sid, str) and detached_sid in self._page_channels:
+                            ch = self._page_channels.get(detached_sid)
+                            if ch is not None:
+                                ch._dispatch({
+                                    "method": method,
+                                    "params": parsed.get("params") or {},
+                                })
+                            continue
                     if method in ("Target.targetCreated",
                                   "Target.targetInfoChanged"):
-                        self._note_target_info_event(
-                            (parsed.get("params") or {}).get("targetInfo"))
+                        info = (parsed.get("params") or {}).get("targetInfo")
+                        self._note_target_info_event(info)
+                        if method == "Target.targetInfoChanged" and isinstance(info, dict):
+                            tid = info.get("targetId")
+                            if isinstance(tid, str):
+                                self._notify_page_channels_for_target(
+                                    tid, method, parsed.get("params") or {},
+                                )
                     elif method == "Target.targetDestroyed":
                         tid = (parsed.get("params") or {}).get("targetId")
                         if isinstance(tid, str):
                             self._forget_target(tid)
+                            self._notify_page_channels_for_target(
+                                tid, method, parsed.get("params") or {},
+                            )
                 # Forward to downstream.
                 try:
                     await self._on_frame(text)
@@ -1443,6 +1564,95 @@ class CdpUpstream:
                     return
         except asyncio.CancelledError:
             return
+
+
+class _CdpPageChannel:
+    """Daemon-owned flatten CDP page channel backed by ``CdpUpstream``."""
+
+    def __init__(
+        self,
+        upstream: CdpUpstream,
+        target_id: str,
+        cdp_session_id: str,
+    ) -> None:
+        self._upstream = upstream
+        self._target_id = target_id
+        self._cdp_session_id = cdp_session_id
+        self._subscribers: list[PageEventCallback] = []
+        self._closed = False
+
+    @property
+    def target_id(self) -> str:
+        return self._target_id
+
+    @property
+    def cdp_session_id(self) -> str:
+        return self._cdp_session_id
+
+    async def send(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("page channel is closed")
+        envelope = await self._upstream.send_command(
+            method,
+            params if params is not None else {},
+            session_id=self._cdp_session_id,
+            timeout=timeout,
+        )
+        return self._upstream._result(envelope)
+
+    def subscribe(self, callback: PageEventCallback) -> Callable[[], None]:
+        if not self._closed and callback not in self._subscribers:
+            self._subscribers.append(callback)
+
+        def _unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._subscribers.remove(callback)
+
+        return _unsubscribe
+
+    def _dispatch(self, event: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        for cb in list(self._subscribers):
+            try:
+                res = cb(event)
+                if inspect.isawaitable(res):
+                    # Schedule async subscribers off _reader_loop so an async
+                    # callback awaiting channel.send() can never deadlock it.
+                    asyncio.create_task(_await_callback(res))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("cdp page channel subscriber raised: %r", e)
+
+    def _mark_closed(self) -> None:
+        self._closed = True
+        self._subscribers.clear()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._mark_closed()
+        try:
+            with contextlib.suppress(Exception):
+                await self._upstream.send_command(
+                    "Page.stopScreencast",
+                    {},
+                    session_id=self._cdp_session_id,
+                    timeout=3.0,
+                )
+            with contextlib.suppress(Exception):
+                await self._upstream.send_command(
+                    "Target.detachFromTarget",
+                    {"sessionId": self._cdp_session_id},
+                    timeout=3.0,
+                )
+        finally:
+            self._upstream._page_channels.pop(self._cdp_session_id, None)
 
 
 # Compatibility name for callers/tests that still import the old transport-
