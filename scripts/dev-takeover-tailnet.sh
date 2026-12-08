@@ -3,121 +3,98 @@
 # Service, so a phone on the tailnet can open the takeover page during
 # development (#149 readiness-gate revision Q31).
 #
-# Follows homelab runbooks/tailnet-lan-device.md, Service path:
-#   1. define the Service via the API        (needs the Tailscale token)
-#   2. grant it to group:admin only           (needs the Tailscale token)
-#   3. `tailscale serve --service=...` here   (needs root on this machine)
-#   4. approve THIS host for the Service      (needs the Tailscale token)
-# Rule 7 of that runbook: no autoApprovers. The takeover page is
-# credential-equivalent (vault fill, typed passwords), so each host is
-# approved by hand.
+# The takeover page has no app-layer auth (ADR-0011) and is
+# credential-equivalent (vault fill, typed passwords). So nothing is published
+# until each step is proven, in the runbook's order
+# (homelab runbooks/tailnet-lan-device.md, Service path):
+#   0. the local target is the DEV takeover listener and already accepts the
+#      Service's host name (no token needed)
+#   1. define the Service                  } card 1: "define"
+#   2. grant it to group:admin only         }   (stops on any other grant
+#                                                or an autoApprovers entry)
+#   3. `tailscale serve --service=...`      (sudo)
+#   4. approve THIS host and wait for       card 2: "approve"
+#      approved:manual + configured=ready
+# Rule 7 of the runbook: no autoApprovers; each host is approved by hand.
 #
-# Steps 1, 2 and 4 run inside ONE `approved-secret exec`, which means ONE
-# Telegram approval card ("Tailscale access token"). Every run of this script
-# makes a new card, so don't loop it. Step 3 runs under sudo.
+# Each Telegram card ("Tailscale access token") runs a named phase of
+# scripts/dev_takeover_tailnet.py, so the command on the card says what it
+# does. Every run makes new cards, so don't loop it.
 #
-# The tailnet policy is HuJSON with comments. This script never round-trips it
-# through JSON (that would drop the comments). It inserts one grant entry as
-# text, validates it with /acl/validate, and posts with If-Match.
+# If this host is still approved from an earlier run, step 3 publishes as soon
+# as card 1 is approved; `--remove` revokes the approval so the next run
+# starts closed.
 #
 # Dev only: no homepage card. Production exposure is decided at release time.
 #
 # Usage:
+#   BD_TAKEOVER_PUBLIC_URL must already be set on the dev daemon (see step 0).
 #   scripts/dev-takeover-tailnet.sh            # set up (idempotent)
-#   scripts/dev-takeover-tailnet.sh --remove   # take the local serve down
+#   scripts/dev-takeover-tailnet.sh --remove   # take the serve down, revoke this host
 set -euo pipefail
 
 SVC="svc:browserwright-dev"
 PORT="${BROWSERWRIGHT_DEV_TAKEOVER_PORT:-21992}"   # the dev daemon's takeover port (mise dev-link)
+GLOBAL_TAKEOVER_PORT=19991                          # the machine-global daemon: never publish it
+HERE="$(cd "$(dirname "$0")" && pwd)"
+API_PY="$HERE/dev_takeover_tailnet.py"
+
+command -v tailscale >/dev/null || { echo "tailscale not found"; exit 2; }
+command -v approved-secret >/dev/null || { echo "approved-secret not found (secretary)"; exit 2; }
+
+self_json=$(tailscale status --self --json)
+NODE_ID=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["Self"]["ID"])' <<<"$self_json")
+SUFFIX=$(python3 -I -c 'import json,sys; print((json.load(sys.stdin).get("MagicDNSSuffix") or "").rstrip("."))' <<<"$self_json")
+TAGS=$(python3 -I -c 'import json,sys; print(",".join(json.load(sys.stdin)["Self"].get("Tags") or []))' <<<"$self_json")
+[ -n "$NODE_ID" ] || { echo "Can't read this node's ID from tailscale status."; exit 2; }
+
+secret() {  # secret <reason> <phase> [args...]: one Telegram card
+  local reason=$1; shift
+  approved-secret exec --reason "$reason" \
+    --item "Tailscale access token" password=TS_TOKEN \
+    -- python3 -I "$API_PY" "$@"
+}
 
 if [ "${1:-}" = "--remove" ]; then
+  echo "== close: local serve for $SVC (sudo)"
   sudo tailscale serve clear "$SVC"
-  echo "Local serve for $SVC removed. The Service definition and grant stay;"
-  echo "delete them by hand via the API if you no longer want them (runbook: 回滚)."
+  echo "== revoke this host's approval (one Telegram card)"
+  secret "browserwright dev: revoke ${SVC} on host $(hostname)" revoke "$SVC" "$NODE_ID"
+  echo "Closed. The Service definition and grant stay; delete them via the API if unwanted (runbook: 回滚)."
   exit 0
 fi
 
-command -v approved-secret >/dev/null || { echo "approved-secret not found (secretary)"; exit 2; }
-curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/" \
-  || { echo "No dev takeover listener on 127.0.0.1:${PORT}. Start the dev daemon first (mise run dev-link; browserwright-daemon-dev serve)."; exit 2; }
-
-NODE_ID=$(tailscale status --self --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["ID"])')
-TAGS=$(tailscale status --self --json | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["Self"].get("Tags") or []))')
 [ -n "$TAGS" ] || { echo "This node has no tag; a Service host must be tagged (runbook prerequisite)."; exit 2; }
+[ -n "$SUFFIX" ] || { echo "MagicDNS is off; the Service needs a ts.net name."; exit 2; }
+[ "$PORT" != "$GLOBAL_TAKEOVER_PORT" ] || {
+  echo "Port $PORT is the machine-global daemon's takeover listener; only a DEV daemon may be published."; exit 2; }
+PUBLIC_HOST="browserwright-dev.${SUFFIX}"
+
+echo "== 0) local target: http://127.0.0.1:${PORT} must be the dev takeover listener for ${PUBLIC_HOST}"
+code_public=$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: ${PUBLIC_HOST}" "http://127.0.0.1:${PORT}/" || true)
+code_other=$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: not-this-host.invalid" "http://127.0.0.1:${PORT}/" || true)
+title=$(curl -sS -H "Host: 127.0.0.1:${PORT}" "http://127.0.0.1:${PORT}/" 2>/dev/null | grep -o '<title>Browserwright Handoffs</title>' || true)
+if [ -z "$title" ] || [ "$code_other" != "403" ]; then
+  echo "Nothing on 127.0.0.1:${PORT} looks like a browserwright takeover listener (index ${title:+ok}${title:-missing}, foreign Host -> ${code_other})."
+  echo "Start the dev daemon first (mise run dev-link; browserwright-daemon-dev serve)."; exit 2
+fi
+if [ "$code_public" != "200" ]; then
+  echo "The dev takeover listener refuses Host ${PUBLIC_HOST} (HTTP ${code_public}): its public URL isn't set."
+  echo "Restart the dev daemon with BD_TAKEOVER_PUBLIC_URL=https://${PUBLIC_HOST} and run this again."; exit 2
+fi
+
+echo "== 1, 2) Service definition and group:admin grant (Telegram card 1 of 2)"
+secret "browserwright dev: define ${SVC}, grant group:admin only; next step publishes the dev takeover page" \
+  define "$SVC"
 
 echo "== 3) local serve: $SVC -> http://127.0.0.1:${PORT} (sudo)"
-# The CLI may say 'approval from an admin is required'. That's expected until step 4.
-sudo tailscale serve --bg --service="$SVC" --https=443 "http://127.0.0.1:${PORT}" || true
+# Until step 4 the CLI may say an admin must approve this host. That is expected.
+sudo tailscale serve --bg --service="$SVC" --https=443 "http://127.0.0.1:${PORT}"
 
-echo "== 1, 2, 4) Service definition, grant, host approval (one Telegram card)"
-approved-secret exec \
-  --reason "browserwright dev: define ${SVC}, grant group:admin, approve host $(hostname) (homelab runbook tailnet-lan-device)" \
-  --item "Tailscale access token" password=TS_TOKEN \
-  -- python3 -I - "$SVC" "$NODE_ID" <<'PY'
-import json, os, sys, urllib.request, urllib.error
-
-svc, node_id = sys.argv[1], sys.argv[2]
-token = os.environ["TS_TOKEN"]
-API = "https://api.tailscale.com/api/v2"
-
-def call(method, path, body=None, headers=None):
-    data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
-    req = urllib.request.Request(API + path, data=data, method=method)
-    req.add_header("Authorization", f"Bearer {token}")
-    if body is not None and not isinstance(body, bytes):
-        req.add_header("Content-Type", "application/json")
-    for k, v in (headers or {}).items():
-        req.add_header(k, v)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return r.status, r.headers, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.headers, e.read()
-
-# 1) Service definition (idempotent PUT)
-st, _, out = call("PUT", f"/tailnet/-/services/{svc}", {"name": svc, "ports": ["tcp:443"]})
-print("1) service definition:", st)
-if st >= 300:
-    print(out.decode(errors="replace")[:500]); sys.exit(1)
-
-# 2) Grant to group:admin only: text insert into the HuJSON policy.
-st, hdrs, pol = call("GET", "/tailnet/-/acl", headers={"Accept": "application/hujson"})
-if st != 200:
-    print("2) GET acl failed:", st); sys.exit(1)
-etag = hdrs.get("ETag")
-text = pol.decode()
-if f'"{svc}"' in text:
-    print("2) grant: already present, unchanged")
-else:
-    anchor = '"grants": ['
-    if anchor not in text:
-        print('2) policy has no `"grants": [` array; add the grant by hand:')
-        print(f'   {{ "src": ["group:admin"], "dst": ["{svc}"], "ip": ["tcp:443"] }}')
-        sys.exit(1)
-    entry = (f'\n\t\t// browserwright dev takeover page (dev only; scripts/dev-takeover-tailnet.sh)\n'
-             f'\t\t{{"src": ["group:admin"], "dst": ["{svc}"], "ip": ["tcp:443"]}},')
-    new = text.replace(anchor, anchor + entry, 1)
-    st, _, out = call("POST", "/tailnet/-/acl/validate", new.encode(),
-                      {"Content-Type": "application/hujson"})
-    if st != 200 or (out.strip() not in (b"", b"{}") and b'"message"' in out):
-        print("2) validate failed:", st, out.decode(errors="replace")[:500]); sys.exit(1)
-    st, _, out = call("POST", "/tailnet/-/acl", new.encode(),
-                      {"Content-Type": "application/hujson", "If-Match": etag})
-    print("2) grant added:", st)
-    if st >= 300:
-        print(out.decode(errors="replace")[:500]); sys.exit(1)
-
-# 4) Approve THIS host (per device; never autoApprovers)
-st, _, out = call("POST", f"/tailnet/-/services/{svc}/device/{node_id}/approved", {"approved": True})
-print("4) host approval:", st, out.decode(errors="replace")[:200])
-if st >= 300:
-    sys.exit(1)
-st, _, out = call("GET", f"/tailnet/-/services/{svc}/devices")
-print("   hosts:", out.decode(errors="replace")[:400])
-PY
+echo "== 4) approve this host $(hostname) (Telegram card 2 of 2)"
+secret "browserwright dev: approve host $(hostname) for ${SVC} (manual, no autoApprovers)" \
+  approve "$SVC" "$NODE_ID"
 
 echo
-echo "Done. From a tailnet client:  https://browserwright-dev.<tailnet>.ts.net/"
+echo "Done. From a tailnet client: https://${PUBLIC_HOST}/"
 echo "The first HTTPS request can take 15-35 s while the certificate is issued (runbook pitfall 8)."
-echo "Set the daemon's public URL so push links point there:"
-echo "  BD_TAKEOVER_PUBLIC_URL=https://browserwright-dev.<tailnet>.ts.net"
