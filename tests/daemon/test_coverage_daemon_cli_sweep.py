@@ -555,6 +555,24 @@ def test_launchagent_install_uninstall_and_launchctl_sweep(monkeypatch, capsys, 
     assert "launchctl load failed: load failed" in capsys.readouterr().err
 
 
+def test_install_uses_configured_secretary_bin(monkeypatch, capsys, tmp_path):
+    plist = tmp_path / "Library" / "LaunchAgents" / "com.browserwright-daemon.plist"
+    monkeypatch.setattr(launchagent.sys, "platform", "darwin")
+    monkeypatch.setattr(launchagent, "plist_path", lambda: plist)
+    monkeypatch.setattr(launchagent, "resolve_daemon_bin", lambda: "/bin/browserwright-daemon")
+    monkeypatch.setattr(launchagent.os.path, "expanduser",
+                        lambda p: str(tmp_path / "home" / p.removeprefix("~/")))
+    monkeypatch.setattr(launchagent, "launchctl", lambda *args: (0, "", ""))
+    monkeypatch.setattr(launchagent, "resolve_secretary_bin", lambda explicit=None: None)
+    monkeypatch.setattr("browserwright.daemon.service_common.resolve_secretary_bin",
+                        lambda explicit=None: explicit or None)
+
+    cfg = Config(secretary_bin="/configured/approved-secret")
+    assert cli._cmd_install(_ns(backend=None, extension_port=None, force=False), cfg) == 0
+    assert "<string>--secretary-bin</string>" in plist.read_text()
+    assert "<string>/configured/approved-secret</string>" in plist.read_text()
+
+
 def test_every_declared_subcommand_has_a_handler_and_vice_versa():
     """The failure mode a dispatch table invites: add a parser subcommand and
     forget the row (argparse accepts it, `main` prints help and exits 1), or add

@@ -175,6 +175,20 @@ async def test_receiver_timeout_cleanup_does_not_wait_for_the_peer(tmp_path, mon
     del reader
 
 
+async def test_receiver_cleanup_races_a_connection_at_the_deadline(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    receiver = ValueReceiver()
+    await receiver.__aenter__()
+    assert receiver.path is not None and receiver.directory is not None
+    reader, writer = await asyncio.open_unix_connection(receiver.path)
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(receiver.__aexit__(None, None, None), 1.0)
+    assert asyncio.get_running_loop().time() - started < 1.0
+    assert not receiver.directory.exists()
+    assert await asyncio.wait_for(reader.read(), 1.0) == b""
+    writer.close()
+
+
 async def test_failed_vault_insert_marks_the_value_undelivered():
     from .test_takeover_binding_unit import tap_binding
     from .test_takeover_keyboard_unit import receive, takeover

@@ -1,0 +1,139 @@
+"""Round-2 boundary seams: wire guard, record-backed scrubbing, install config."""
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+from urllib.parse import quote, quote_plus
+
+import httpx
+import pytest
+
+from browserwright.daemon.server.handoff import Handoff
+from browserwright.daemon.server.relay import RelayServer
+from browserwright.daemon.server.upstream import CdpUpstream
+
+from .test_takeover_keyboard_unit import receive, takeover
+
+
+def _handoff() -> Handoff:
+    return Handoff(
+        id="h1", session_id="s", session_name="n", reason="r",
+        created_at=0.0, expires_at=0.0, timeout_s=1.0,
+    )
+
+
+VALUE = "p@ss/word! +plus"
+ENCODINGS = [
+    quote(VALUE, safe="!'()*-._~"),  # JavaScript encodeURIComponent
+    quote_plus(VALUE),  # application/x-www-form-urlencoded
+]
+
+
+@pytest.mark.parametrize("encoded", ENCODINGS)
+def test_handoff_scrubs_raw_and_encoded_values_by_whole_field(encoded):
+    h = _handoff()
+    h.remember_sensitive_value(VALUE)
+    assert h.scrub_field(f"https://example.test/page?q={encoded}") == "https://example.test/•••"
+    assert h.scrub_field(f"before {encoded} after") == "•••"
+    assert h.scrub_field(VALUE) == "•••"
+    assert h.scrub_payload({"title": f"x {encoded}", "url": "https://e.test/ok",
+                            "items": [f"y {VALUE}"]}) == {
+        "title": "•••", "url": "https://e.test/ok", "items": ["•••"],
+    }
+    # A handoff without values passes everything through.
+    assert _handoff().scrub_field(f"x {VALUE}") == f"x {VALUE}"
+
+
+def test_extension_transport_guard_runs_at_the_actual_write():
+    state = {"value": "pending"}
+    writes = []
+
+    class Conn:
+        async def send(self, frame):
+            writes.append((json.loads(frame)["method"], state["value"]))
+
+    ext = SimpleNamespace(conn=Conn(), pending={}, pending_meta={},
+                          hello_received=asyncio.Event())
+    relay = object.__new__(RelayServer)
+    relay._next_cmd_id = 1
+    body = {"type": "command", "method": "Input.insertText", "params": {"text": "x"}}
+    body["id"] = 1
+    # A pending write is recorded with the state read at send time.
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(relay._request(
+            ext, dict(body), timeout=0.05,
+            guard=lambda: state["value"] == "pending",
+        ))
+    assert writes and all(w == ("Input.insertText", "pending") for w in writes)
+    # Once the state flips, the guard rejects before any write.
+    state["value"] = "handed_back"
+    writes.clear()
+    with pytest.raises(RuntimeError, match="guard rejected"):
+        asyncio.run(relay._request(
+            ext, dict(body), timeout=0.05,
+            guard=lambda: state["value"] == "pending",
+        ))
+    assert writes == []
+
+
+def test_cdp_transport_guard_runs_before_the_socket_write():
+    frames = []
+    state = {"value": "pending"}
+
+    class Ws:
+        async def send(self, frame):
+            frames.append((json.loads(frame)["method"], state["value"]))
+
+    upstream = object.__new__(CdpUpstream)
+    upstream._ws = Ws()
+    upstream._pending_internal = {}
+    upstream._next_internal_id = 1
+    state["value"] = "handed_back"
+    with pytest.raises(RuntimeError, match="guard rejected"):
+        asyncio.run(upstream.send_command(
+            "Input.insertText", {"text": "x"},
+            guard=lambda: state["value"] == "pending",
+        ))
+    assert frames == []
+
+
+async def test_takeover_scrubs_ws_and_http_from_the_handoff_record():
+    encoded = ENCODINGS[0]
+    async with takeover() as (server, registry, handoff, ws, pages, tabs, _binding):
+        handoff.remember_sensitive_value(VALUE)
+        handoff.reason = f"reason {encoded}"
+        tabs[0]["url"] = f"https://example.test/page?q={encoded}"
+        pages["a"].emit("Target.targetInfoChanged", {"targetInfo": {
+            "targetId": "a", "url": tabs[0]["url"], "title": f"title {encoded}",
+        }})
+        tab = await receive(ws, lambda msg: msg.get("type") == "tab"
+                            and msg.get("title") == "•••")
+        assert tab["url"] == "https://example.test/•••"
+        assert tab["title"] == "•••"
+        assert VALUE not in json.dumps(tab) and encoded not in json.dumps(tab)
+
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server.port}") as client:
+            page = (await client.get(f"/h/{handoff.id}")).text
+            index = (await client.get("/")).text
+        for body in (page, index):
+            assert VALUE not in body and encoded not in body
+            assert "•••" in body
+
+        await registry.hand_back(handoff.id, final={
+            "url": f"https://example.test/final?q={encoded}",
+            "title": f"final {encoded}",
+        })
+        import websockets
+        async with websockets.connect(
+            f"ws://127.0.0.1:{server.port}/h/{handoff.id}/ws", proxy=None,
+        ) as reconnected:
+            state = json.loads(await reconnected.recv())
+        assert state["state"] == "handed_back"
+        assert state["final"]["url"] == "https://example.test/•••"
+        assert state["final"]["title"] == "•••"
+        assert VALUE not in json.dumps(state) and encoded not in json.dumps(state)
+        ended = None
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server.port}") as client:
+            ended = (await client.get(f"/h/{handoff.id}")).text
+        assert VALUE not in ended and encoded not in ended

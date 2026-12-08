@@ -833,7 +833,8 @@ class RelayServer:
         ext.tabs.pop(tab_id, None)
 
     async def send_cdp(self, tab_id: int, method: str, params: dict,
-                       *, timeout: float | None = None) -> dict:
+                       *, timeout: float | None = None,
+                       guard: Callable[[], bool] | None = None) -> dict:
         """Forward a CDP method+params through the extension's
         `chrome.debugger.sendCommand(tabId, method, params)`.
 
@@ -863,7 +864,7 @@ class RelayServer:
             "method": method,
             "params": params,
             "timeoutMs": extension_command_budget_ms(wait_s),
-        }, timeout=wait_s) or {}
+        }, timeout=wait_s, guard=guard) or {}
 
     async def userscript_request(self, verb: str, payload: dict,
                                  *, timeout: float = 5.0,
@@ -1254,6 +1255,7 @@ class RelayServer:
         *,
         timeout: float,
         loop: asyncio.AbstractEventLoop,
+        guard: Callable[[], bool] | None = None,
     ) -> dict | None:
         deadline = loop.time() + max(0.0, timeout)
         await self._force_close_extension(ext, reason=f"{body.get('type')} request failed")
@@ -1271,6 +1273,8 @@ class RelayServer:
             retry_body, retry_id, attempt=2)
         try:
             remaining = max(0.0, deadline - loop.time())
+            if guard is not None and not guard():
+                raise RuntimeError("send guard rejected")
             await asyncio.wait_for(
                 replacement.conn.send(json.dumps(retry_body)),
                 timeout=remaining)
@@ -1283,6 +1287,7 @@ class RelayServer:
     async def _request(
         self, ext: _ExtensionConn, body: dict, *, timeout: float,
         replay_safe: bool = False,
+        guard: Callable[[], bool] | None = None,
     ) -> dict | None:
         deadline = asyncio.get_running_loop().time() + max(0.0, timeout)
         cmd_id = self._alloc_id()
@@ -1293,6 +1298,10 @@ class RelayServer:
         ext.pending_meta[cmd_id] = _inflight_from_body(body, cmd_id)
         try:
             remaining = max(0.0, deadline - loop.time())
+            # Last synchronous step before the wire: nothing may be awaited
+            # between this check and `conn.send`.
+            if guard is not None and not guard():
+                raise RuntimeError("send guard rejected")
             await asyncio.wait_for(
                 ext.conn.send(json.dumps(body)), timeout=remaining)
             remaining = max(0.0, deadline - loop.time())
@@ -1308,7 +1317,8 @@ class RelayServer:
                     "outcome is unknown, request was not retried, and the "
                     "caller must revalidate ownership")
             return await self._retry_request_on_replacement(
-                ext, body, timeout=max(0.0, deadline - loop.time()), loop=loop)
+                ext, body, timeout=max(0.0, deadline - loop.time()), loop=loop,
+                guard=guard)
         except (ConnectionError, websockets.exceptions.ConnectionClosed):
             if not replay_safe:
                 await self._force_close_extension(
@@ -1318,7 +1328,8 @@ class RelayServer:
                     "outcome is unknown, request was not retried, and the "
                     "caller must revalidate ownership")
             return await self._retry_request_on_replacement(
-                ext, body, timeout=max(0.0, deadline - loop.time()), loop=loop)
+                ext, body, timeout=max(0.0, deadline - loop.time()), loop=loop,
+                guard=guard)
         finally:
             if not fut.cancelled():
                 with contextlib.suppress(BaseException):

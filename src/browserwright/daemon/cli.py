@@ -1293,7 +1293,10 @@ def _is_systemd(svc) -> bool:
 
 def _cmd_install(args, cfg: Config) -> int:
     svc = _service_module()
-    secretary_bin = getattr(args, "secretary_bin", None)
+    flag = getattr(args, "secretary_bin", None)
+    # The loaded config already folds flag > env > toml. An explicit empty
+    # flag is still a reset and must not fall back to discovery.
+    secretary_bin = flag if flag is not None else cfg.secretary_bin
     if secretary_bin:
         # Store an absolute path: the service PATH does not include
         # ~/.local/bin, and a future daemon start must not re-derive it.

@@ -41,7 +41,9 @@ class SlowPage:
         self.watch_after_input = False
         self.fail_keys = False
 
-    async def send(self, method, params=None, *, timeout=10):
+    async def send(self, method, params=None, *, timeout=10, guard=None):
+        if guard is not None and not guard():
+            raise RuntimeError("send guard rejected")
         params = params or {}
         if method == "Input.insertText":
             self.insert_started.set()

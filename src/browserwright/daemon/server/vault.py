@@ -83,7 +83,9 @@ class ValueReceiver:
         self.server: asyncio.Server | None = None
         self.value: asyncio.Future[bytearray] = asyncio.get_running_loop().create_future()
         self._claimed = False
+        self._closed = False
         self._connections: set[asyncio.Task] = set()
+        self._writers: set[asyncio.StreamWriter] = set()
 
     async def __aenter__(self):
         root = Path(os.environ.get("XDG_RUNTIME_DIR") or home_dir())
@@ -99,9 +101,17 @@ class ValueReceiver:
         return self
 
     async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # Register synchronously, before any await: a deadline that fires in
+        # this callback's first suspension must still see both the task and
+        # the writer it owns.
         task = asyncio.current_task()
         assert task is not None
         self._connections.add(task)
+        self._writers.add(writer)
+        if self._closed:
+            # Accepted at/after the deadline: close before any read.
+            writer.close()
+            return
         buffer = bytearray()
         try:
             if self._claimed:
@@ -133,12 +143,17 @@ class ValueReceiver:
             self._connections.discard(task)
 
     async def __aexit__(self, *_exc):
-        # Deadline path, in this order: cancel connection tasks, close the
-        # listener, remove the directory. Never wait for the peer: a client
-        # that holds the socket open must not extend the fill deadline.
+        # Deadline path, in this order: cancel connection tasks, close every
+        # writer, close the listener, remove the directory. Never wait for the
+        # peer: a client that holds the socket open must not extend the fill
+        # deadline.
+        self._closed = True
         for task in list(self._connections):
             task.cancel()
             task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        for writer in list(self._writers):
+            writer.close()
+        self._writers.clear()
         if self.server is not None:
             self.server.close()
         if self.directory is not None:

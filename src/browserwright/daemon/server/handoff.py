@@ -25,6 +25,7 @@ import inspect
 import logging
 import secrets
 import time
+import urllib.parse
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -70,6 +71,10 @@ class Handoff:
     state: str = STATE_PENDING
     ended_at: float | None = None
     final: dict[str, str] | None = None
+    # Exact vault values filled during this handoff, in memory only, dropped
+    # with this record when the registry prunes it. Outgoing payloads and pages
+    # replace any field that contains one (raw or URL-decoded).
+    sensitive_values: list[str] = field(default_factory=list, repr=False, compare=False)
     _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     _timer: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
     _handback_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
@@ -88,6 +93,42 @@ class Handoff:
     def age_s(self, now: float | None = None) -> float:
         t = time.time() if now is None else now
         return max(0.0, t - self.created_at)
+
+    def remember_sensitive_value(self, value: str) -> None:
+        if value and value not in self.sensitive_values:
+            self.sensitive_values.append(value)
+
+    def _contains_sensitive(self, text: str) -> bool:
+        if not self.sensitive_values:
+            return False
+        variants = (text, urllib.parse.unquote(text), urllib.parse.unquote_plus(text))
+        return any(value in seen for value in self.sensitive_values for seen in variants)
+
+    @staticmethod
+    def _redacted_field(text: str) -> str:
+        try:
+            parts = urllib.parse.urlsplit(text)
+        except ValueError:
+            return "•••"
+        if parts.scheme in ("http", "https") and parts.netloc:
+            return f"{parts.scheme}://{parts.netloc}/•••"
+        return "•••"
+
+    def scrub_field(self, value: Any) -> Any:
+        """Replace a whole field that carries a filled value (raw or decoded)."""
+        if not isinstance(value, str) or not value:
+            return value
+        return self._redacted_field(value) if self._contains_sensitive(value) else value
+
+    def scrub_payload(self, value: Any) -> Any:
+        """Recursively scrub one outgoing payload (ws text or HTTP JSON)."""
+        if isinstance(value, str):
+            return self.scrub_field(value)
+        if isinstance(value, dict):
+            return {key: self.scrub_payload(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.scrub_payload(item) for item in value]
+        return value
 
     def to_dict(self, *, base_url: str | None = None, now: float | None = None) -> dict[str, Any]:
         out: dict[str, Any] = {

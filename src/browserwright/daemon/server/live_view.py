@@ -46,7 +46,6 @@ import contextlib
 import json
 import logging
 import math
-import urllib.parse
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -359,9 +358,11 @@ ListTabsFn = Callable[[str], Awaitable[list[dict[str, Any]]]]
 class LiveViewViewer:
     """Per-socket outbound pump with single-slot frame dropping backpressure."""
 
-    def __init__(self, conn: Any, *, handoff_id: str) -> None:
+    def __init__(self, conn: Any, *, handoff_id: str,
+                 scrub_json: Callable[[str], str] | None = None) -> None:
         self.conn = conn
         self._handoff_id = handoff_id
+        self._scrub_json = scrub_json or (lambda raw: raw)
         self._pending_control: list[str] = []
         self._pending_frame: tuple[str, bytes] | None = None
         self._wake = asyncio.Event()
@@ -420,13 +421,13 @@ class LiveViewViewer:
                 while not self._closed:
                     if self._pending_control:
                         ctrl_msg = self._pending_control.pop(0)
-                        await self.conn.send(ctrl_msg)
+                        await self.conn.send(self._scrub_json(ctrl_msg))
                         continue
                     frame = self._pending_frame
                     if frame is not None:
                         self._pending_frame = None
                         header_json, jpeg_bytes = frame
-                        await self.conn.send(header_json)
+                        await self.conn.send(self._scrub_json(header_json))
                         await self.conn.send(jpeg_bytes)
                         self.sent_frames += 1
                         continue
@@ -457,6 +458,7 @@ class HandoffLiveView:
         list_tabs: ListTabsFn | None = None,
         tab_poll_interval_s: float = TAB_POLL_INTERVAL_S,
         is_pending: Callable[[], bool] | None = None,
+        scrub_json: Callable[[str], str] | None = None,
     ) -> None:
         self.handoff_id = handoff_id
         self.session_id = session_id
@@ -465,6 +467,7 @@ class HandoffLiveView:
         self._list_tabs = list_tabs
         self._tab_poll_interval_s = max(0.1, float(tab_poll_interval_s))
         self._is_pending = is_pending
+        self._scrub_json = scrub_json
         self._lock = asyncio.Lock()
         self._viewers: set[LiveViewViewer] = set()
         self._channel: PageChannel | None = None
@@ -535,9 +538,6 @@ class HandoffLiveView:
         # A binding is confirmed only after its queue barrier (focus tap or
         # explicit Keyboard claim) actually ran and succeeded.
         self._binding_tap_futures: dict[int, asyncio.Future[bool]] = {}
-        # Exact vault values present in the remote page for this handoff;
-        # metadata echoes (title/url/state) are scrubbed with them.
-        self._sensitive_values: list[str] = []
         self._accepted_input_seq = 0
         self._undelivered_input = False
         self._undelivered_warned = False
@@ -627,8 +627,8 @@ class HandoffLiveView:
             "type": "tab",
             "targetId": self._target_id,
             "focusGen": self._focus_gen,
-            "url": self.scrub_metadata(self._tab_url),
-            "title": self.scrub_metadata(self._tab_title),
+            "url": self._tab_url,
+            "title": self._tab_title,
         })
 
     def _broadcast_control(self, payload_json: str) -> None:
@@ -646,8 +646,8 @@ class HandoffLiveView:
         formatted = [
             {
                 "targetId": t["targetId"],
-                "url": self.scrub_metadata(t["url"]),
-                "title": self.scrub_metadata(t["title"]),
+                "url": t["url"],
+                "title": t["title"],
                 "shown": t["targetId"] == self._target_id,
             }
             for t in self._tabs
@@ -664,8 +664,8 @@ class HandoffLiveView:
             "type": "dialog",
             "dialogId": f"d{self._dialog_seq}",
             "dialogType": str(params.get("type") or "alert"),
-            "message": self.scrub_metadata(str(params.get("message") or "")),
-            "defaultPrompt": self.scrub_metadata(str(params.get("defaultPrompt") or "")),
+            "message": str(params.get("message") or ""),
+            "defaultPrompt": str(params.get("defaultPrompt") or ""),
             "targetId": target_id,
         }
 
@@ -704,7 +704,7 @@ class HandoffLiveView:
             self._started = True
 
     async def add_viewer(self, conn: Any) -> LiveViewViewer:
-        viewer = LiveViewViewer(conn, handoff_id=self.handoff_id)
+        viewer = LiveViewViewer(conn, handoff_id=self.handoff_id, scrub_json=self._scrub_json)
         async with self._lock:
             if self._stopped:
                 raise RuntimeError(f"live view for handoff {self.handoff_id} is stopped")
@@ -1162,6 +1162,13 @@ class HandoffLiveView:
             guard=lambda: self._send_allowed(action),
         )
 
+    def _send_allowed(self, action: QueuedInput) -> bool:
+        """Transport-level guard: the handoff is pending and this binding lives.
+
+        Runs synchronously as the channel's last step before its socket write.
+        """
+        return self._still_pending() and self._current_binding is action.binding
+
     def _still_pending(self) -> bool:
         return not self._stopped and (self._is_pending is None or self._is_pending())
 
@@ -1187,21 +1194,6 @@ class HandoffLiveView:
             # Balance the get_nowait above; put_nowait re-registers the item.
             self._action_queue.task_done()
             self._action_queue.put_nowait(action)
-
-    def remember_sensitive_value(self, value: str) -> None:
-        """Metadata echoes of this exact value are scrubbed while the handoff lives."""
-        if value and value not in self._sensitive_values:
-            self._sensitive_values.append(value)
-
-    def scrub_metadata(self, text: Any) -> Any:
-        if not isinstance(text, str) or not text or not self._sensitive_values:
-            return text
-        for value in self._sensitive_values:
-            text = text.replace(value, "•••")
-            encoded = urllib.parse.quote(value, safe="")
-            if encoded != value:
-                text = text.replace(encoded, "•••")
-        return text
 
     def enqueue_key(
         self, key: str, shift: bool = False, *, target_id: str, focus_gen: int,
@@ -2383,7 +2375,6 @@ class HandoffLiveView:
             if not future.done():
                 future.set_result(False)
         self._binding_tap_futures.clear()
-        self._sensitive_values.clear()
         while not self._action_queue.empty():
             with contextlib.suppress(asyncio.QueueEmpty):
                 action = self._action_queue.get_nowait()
@@ -2622,11 +2613,13 @@ class LiveViewManager:
         resolve_front_tab: ResolveFrontTabFn,
         list_tabs: ListTabsFn | None = None,
         is_pending: Callable[[str], bool] | None = None,
+        scrub_json: Callable[[str, str], str] | None = None,
     ) -> None:
         self._open_channel = open_channel
         self._resolve_front_tab = resolve_front_tab
         self._list_tabs = list_tabs
         self._is_pending = is_pending
+        self._scrub_json = scrub_json
         self._views: dict[str, HandoffLiveView] = {}
 
     def get(self, handoff_id: str) -> HandoffLiveView | None:
@@ -2657,6 +2650,10 @@ class LiveViewManager:
                 list_tabs=self._list_tabs,
                 is_pending=(
                     (lambda: self._is_pending(handoff_id)) if self._is_pending is not None else None
+                ),
+                scrub_json=(
+                    (lambda raw: self._scrub_json(handoff_id, raw))
+                    if self._scrub_json is not None else None
                 ),
             )
             self._views[handoff_id] = lv

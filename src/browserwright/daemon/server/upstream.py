@@ -71,6 +71,7 @@ class PageChannel(Protocol):
         params: dict[str, Any] | None = None,
         *,
         timeout: float = 10.0,
+        guard: Callable[[], bool] | None = None,
     ) -> dict[str, Any]: ...
 
     def subscribe(self, callback: PageEventCallback) -> Callable[[], None]: ...
@@ -652,7 +653,8 @@ class CdpUpstream:
 
     async def send_command(self, method: str, params: dict | None = None,
                            session_id: str | None = None,
-                           timeout: float = 10.0) -> dict:
+                           timeout: float = 10.0,
+                           guard: Callable[[], bool] | None = None) -> dict:
         """Daemon-internal command — distinct id space from client ids so
         results never collide with downstream traffic.
 
@@ -672,6 +674,11 @@ class CdpUpstream:
         fut = loop.create_future()
         self._pending_internal[cmd_id] = fut
         try:
+            # The guard is the last synchronous step before the socket write:
+            # no await may sit between it and `send`, or the state it checked
+            # could change in flight.
+            if guard is not None and not guard():
+                raise RuntimeError("send guard rejected")
             await self._ws.send(json.dumps(msg))
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
@@ -1606,14 +1613,19 @@ class _CdpPageChannel:
         params: dict[str, Any] | None = None,
         *,
         timeout: float = 10.0,
+        guard: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
             raise RuntimeError("page channel is closed")
+        kwargs: dict[str, Any] = {}
+        if guard is not None:
+            kwargs["guard"] = guard
         envelope = await self._upstream.send_command(
             method,
             params if params is not None else {},
             session_id=self._cdp_session_id,
             timeout=timeout,
+            **kwargs,
         )
         return self._upstream._result(envelope)
 
