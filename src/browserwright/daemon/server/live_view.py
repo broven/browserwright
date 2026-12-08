@@ -961,11 +961,19 @@ class HandoffLiveView:
         if cached is not None and cached[:2] == key and loop.time() - cached[2] < INPUT_MEMBERSHIP_CACHE_S:
             member = cached[3]
         else:
-            checked_at = loop.time()  # include query latency in the freshness budget
-            try:
-                tabs = await asyncio.wait_for(self._fetch_tabs_locked(), timeout=EDITABLES_EVAL_TIMEOUT_S)
-            except Exception:  # unknown is fail-closed for input, not a destructive empty set
-                tabs = None
+            tabs = None
+            for _attempt in range(2):
+                # A reply older than the budget can't authorise; on a loaded
+                # machine one slow reply shouldn't drop a keystroke, so ask
+                # once more before giving up.
+                checked_at = loop.time()  # include query latency in the freshness budget
+                try:
+                    tabs = await asyncio.wait_for(self._fetch_tabs_locked(), timeout=EDITABLES_EVAL_TIMEOUT_S)
+                except Exception:  # unknown is fail-closed for input, not a destructive empty set
+                    tabs = None
+                    break  # a failed query is not retried: it fails closed
+                if loop.time() - checked_at < INPUT_MEMBERSHIP_CACHE_S:
+                    break
             if not self._action_binding_is_current(action):
                 return False
             if tabs is None or loop.time() - checked_at >= INPUT_MEMBERSHIP_CACHE_S:
@@ -985,19 +993,6 @@ class HandoffLiveView:
             self._revoke_shown_locked()
             return False
         return True
-
-    def _input_member_still_fresh(self, action: QueuedInput) -> bool:
-        """Synchronous: the membership sample that authorised this action is
-        still within its 300 ms budget (checked right before the send, after
-        any other await such as the focus watch)."""
-        if self._list_tabs is None:
-            return True
-        cached = self._input_member_cache
-        key = (action.channel_gen, action.binding.target_id)
-        return (
-            cached is not None and cached[:2] == key and cached[3]
-            and asyncio.get_running_loop().time() - cached[2] < INPUT_MEMBERSHIP_CACHE_S
-        )
 
     async def _run_tap(self, action: QueuedInput) -> None:
         self._schedule_tab_pokes()
@@ -1172,22 +1167,15 @@ class HandoffLiveView:
                     if action.kind == "tap":
                         await self._run_tap(action)
                     elif action.kind == "insert":
-                        # Order: membership (≤300 ms old), then the focus
-                        # watch's one-step check-and-mark, then the send.
+                        # Order: the focus watch's check-and-mark, then
+                        # membership as the *last* await (its sample is ≤300 ms
+                        # old when it returns), then the send.
+                        if not await self._focus_watch(action, "check"):
+                            if self._current_binding is action.binding:
+                                self._current_binding = None
+                            self._focus_moved(action)
+                            continue
                         if await self._input_member_is_current(action):
-                            if not await self._focus_watch(action, "check"):
-                                if self._current_binding is action.binding:
-                                    self._current_binding = None
-                                self._focus_moved(action)
-                                continue
-                            if not self._input_member_still_fresh(action):
-                                # The focus watch took too long: the membership
-                                # sample expired. Don't re-query here; count the
-                                # text as undelivered and ask for a re-tap.
-                                if self._current_binding is action.binding:
-                                    self._current_binding = None
-                                self._focus_moved(action)
-                                continue
                             await action.channel.send("Input.insertText", {"text": action.args[0]}, timeout=10.0)
                     else:
                         await self._dispatch_key(action)

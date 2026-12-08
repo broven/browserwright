@@ -450,7 +450,8 @@ async def test_capture_failure_still_reports_a_decidable_mismatch():
         assert reply.get("code") == "focus_failed", "Keyboard opened after a decidable mismatch"
 
 
-async def test_membership_sample_expiring_during_the_focus_watch_blocks_the_insert():
+async def test_slow_focus_watch_cannot_stale_the_membership_that_authorises_the_send():
+    """Membership is checked last, so a slow focus watch never drops typing."""
     async with takeover() as (server, _registry, handoff, ws, pages, _tabs, context):
         page = pages["a"]
         live = server.live_views.get(handoff.id)
@@ -464,6 +465,10 @@ async def test_membership_sample_expiring_during_the_focus_watch_blocks_the_inse
 
         page.send = slow_focus_check
         live._input_member_cache = None
-        await ws.send(json.dumps({"type": "insert", "text": "late", **binding}))
-        await receive(ws, lambda msg: msg.get("code") == "focus_moved")
-        assert page.delivered == []
+        for ch in "abc":
+            await ws.send(json.dumps({"type": "insert", "text": ch, **binding}))
+        for _ in range(60):
+            if len(page.delivered) == 3:
+                break
+            await asyncio.sleep(0.05)
+        assert page.delivered == ["a", "b", "c"]
