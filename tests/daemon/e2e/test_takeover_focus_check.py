@@ -106,6 +106,15 @@ PAGES = {
         "<input id=hi style='position:absolute;top:50px;left:10px'>"
         "<input id=lo style='position:absolute;top:950px;left:10px'></body>"
     ),
+    "frame_in_shadow": (
+        "<div id=host></div><script>"
+        "const r = document.getElementById('host').attachShadow({mode: 'open'});"
+        "const f = document.createElement('iframe'); f.id = 'f';"
+        "f.style.cssText = 'position:absolute;left:0;top:0;width:400px;height:300px;border:0';"
+        "f.srcdoc = '<input id=a style=\"position:absolute;left:10px;top:10px\">'"
+        " + '<input id=b style=\"position:absolute;left:10px;top:100px\">';"
+        "r.appendChild(f);</script>"
+    ),
     "plain_pair": (
         "<input id=a style='position:absolute;left:10px;top:10px'>"
         "<input id=b onmousedown='event.preventDefault()' style='position:absolute;left:10px;top:100px'>"
@@ -290,14 +299,20 @@ async def _watch(page, op):
     return await page.evaluate(focus_watch_call(op, 7))
 
 
-@pytest.mark.parametrize("where", ["frame", "shadow"])
+@pytest.mark.parametrize("where", ["frame", "shadow", "frame_in_shadow"])
 async def test_focus_watch_sees_moves_inside_frames_and_shadow_roots(browser, where):
-    page, _verdict = await _page(browser, "same_origin_iframe" if where == "frame" else "shadow_siblings")
+    page_name = {"frame": "same_origin_iframe", "shadow": "shadow_siblings",
+                 "frame_in_shadow": "frame_in_shadow"}[where]
+    page, _verdict = await _page(browser, page_name)
     if where == "frame":
         await page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
         root = "document.getElementById('f').contentDocument"
-    else:
+    elif where == "shadow":
         root = "document.getElementById('host').shadowRoot"
+    else:
+        root = ("document.getElementById('host').shadowRoot"
+                ".getElementById('f').contentDocument")
+        await page.wait_for_function(f"{root} && {root}.getElementById('b')")
     await page.evaluate(f"{root}.getElementById('a').focus()")
     assert await _watch(page, "capture") is True
     assert await _watch(page, "check") is True           # still on A; marks input

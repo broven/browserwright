@@ -315,3 +315,23 @@ async def test_superseded_keyboard_bind_still_gets_an_answer():
             gate.set()
             reply = await receive(first, lambda msg: msg.get("requestId") == 111, timeout=3)
             assert reply.get("type") != "binding"
+
+
+async def test_capture_failure_still_reports_a_decidable_mismatch():
+    async with takeover() as (_server, _registry, _handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        page.cancel_focus = True          # the click doesn't take focus
+        real = page._focus_watch
+
+        def failing_capture(expr):
+            if "w.bound = w.deep()" in expr:
+                return False              # isolated-world capture failed once
+            return real(expr)
+
+        page._focus_watch = failing_capture
+        await editable_tap(ws, context, 131, x=200)
+        await receive(ws, lambda msg: msg.get("code") == "focus_moved")
+        await ws.send(json.dumps({"type": "bind", "requestId": 132,
+            "targetId": context["targetId"], "focusGen": context["focusGen"]}))
+        reply = await receive(ws, lambda msg: msg.get("requestId") == 132)
+        assert reply.get("code") == "focus_failed", "Keyboard opened after a decidable mismatch"

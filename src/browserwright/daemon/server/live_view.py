@@ -163,6 +163,9 @@ FOCUS_WATCH_JS = r"""(() => {
         if (a.tagName === "IFRAME") {
           let d = null;
           try { d = a.contentDocument; } catch (e) { d = null; }
+          // A frame inside a shadow root isn't found by querySelectorAll on
+          // the document: listen on every frame document on the chain too.
+          if (d) on(d);
           if (d && d.activeElement) { a = d.activeElement; continue; }
         }
         break;
@@ -190,6 +193,8 @@ def focus_watch_call(op: str, binding_id: int) -> str:
             "   const dt = w.changedAt - w.inputAt;"
             f"   if (!(w.inputAt > 0 && dt > 0 && dt <= {FOCUS_FOLLOW_MS} && a && a !== document.body))"
             "     return false;"
+            # Never follow into a frame we can't see inside (another site).
+            "   if (a.tagName === 'IFRAME') return false;"
             "   w.bound = a;"
             " }"
             " w.inputAt = performance.now(); return true;"
@@ -949,11 +954,13 @@ class HandoffLiveView:
             # Capture first, then judge: a focus change between the two (a
             # desktop Tab) makes the verdict compare the captured element's
             # field with the new focus and fail, instead of binding it.
-            if not await self._focus_watch(action, "capture"):
-                raise _FocusNotConfirmed("unknown")
+            captured = await self._focus_watch(action, "capture")
             verdict = await self._tap_focus_verdict(action, x, y)
             if verdict != "match":
                 raise _FocusNotConfirmed(verdict)
+            if not captured:
+                # Verified, but no baseline to watch from: can't keep it.
+                raise _FocusNotConfirmed("unknown")
         elif self._action_binding_is_current(action):
             # A plain tap's binding types into whatever the click focused;
             # it follows the same focus watch from here on.
