@@ -253,6 +253,15 @@ def _authority_from_url(url: str) -> tuple[str | None, str | None]:
     return scheme, host_fmt
 
 
+def approval_domain(h: Handoff, url: str) -> str:
+    """The domain named in a vault approval reason (secretary argv, Telegram).
+
+    Never a host the page built from an earlier filled value.
+    """
+    domain = _domain_from_url(url)
+    return "this site" if h.scrub_field(domain) != domain else domain
+
+
 def _domain_from_url(url: str) -> str:
     if not url:
         return "(no active page)"
@@ -1233,7 +1242,7 @@ class TakeoverServer:
             if focused_type != PASSWORD_FIELD:
                 await self._vault_status(h, conn, "confirm", PLAINTEXT_CONFIRM_MESSAGE)
                 return
-        domain = _domain_from_url(lv.tab_url)
+        domain = approval_domain(h, lv.tab_url)
 
         def still_bound() -> bool:
             return h.is_pending and lv.matches_binding(conn, binding_id, target_id, focus_gen)

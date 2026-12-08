@@ -214,3 +214,79 @@ def test_next_handoff_of_the_session_keeps_scrubbing_earlier_values():
     out, untouched = asyncio.run(scenario())
     assert out == "•••"
     assert untouched == "title hunter2secret"
+
+
+def test_zero_budget_never_writes():
+    writes = []
+
+    class Conn:
+        async def send(self, frame):
+            writes.append(frame)
+
+    async def scenario():
+        ext = SimpleNamespace(conn=Conn(), pending={}, pending_meta={},
+                              hello_received=asyncio.Event())
+        relay = object.__new__(RelayServer)
+        relay._next_cmd_id = 1
+        with pytest.raises(asyncio.TimeoutError):
+            await relay._request(ext, {"type": "closeTab", "tabId": 1}, timeout=0)
+
+    asyncio.run(scenario())
+    assert writes == []
+
+
+def test_inherited_values_expire_with_the_earlier_record():
+    from browserwright.daemon.server.handoff import HandoffRegistry
+
+    async def scenario():
+        reg = HandoffRegistry()
+        a, _c, _g = reg.start("s", "n", "a", timeout_s=60)
+        a.remember_sensitive_value("valueA-zz9")
+        reg.cancel(a.id)
+        b, _c, _g = reg.start("s", "n", "b", timeout_s=60)
+        while_retained = b.scrub_field("x valueA-zz9")
+        reg._by_id.pop(a.id)          # A is pruned
+        reg.cancel(b.id)
+        c, _c, _g = reg.start("s", "n", "c", timeout_s=60)
+        after_prune = (b.scrub_field("x valueA-zz9"), c.scrub_field("x valueA-zz9"))
+        await reg.aclose()
+        return while_retained, after_prune
+
+    while_retained, after_prune = asyncio.run(scenario())
+    assert while_retained == "•••"
+    assert after_prune == ("x valueA-zz9", "x valueA-zz9")
+
+
+def test_a_value_that_is_a_full_origin_is_fully_redacted():
+    h = _handoff()
+    h.remember_sensitive_value("https://secret-host.test")
+    assert h.scrub_field("https://secret-host.test/landing?x=1") == "•••"
+
+
+def test_approval_domain_never_names_an_echoed_host():
+    from browserwright.daemon.server.takeover import approval_domain
+
+    h = _handoff()
+    h.remember_sensitive_value("zz9echo")
+    assert approval_domain(h, "https://zz9echo.example.test/login") == "this site"
+    assert approval_domain(h, "https://login.example.test/") == "login.example.test"
+
+
+def test_bark_title_is_scrubbed():
+    import httpx
+
+    from browserwright.daemon.server.notify import BarkNotifier
+
+    sent = []
+
+    def handler(request):
+        sent.append(request.content.decode())
+        return httpx.Response(200, json={"code": 200})
+
+    h = _handoff()
+    h.reason = "Sign in again: zz9echo"
+    h.remember_sensitive_value("zz9echo")
+    notifier = BarkNotifier(endpoint_resolver=lambda: "http://127.0.0.1:9/KEY",
+                            transport=httpx.MockTransport(handler))
+    asyncio.run(notifier.notify_handoff_created(h, "http://t.example/h/x"))
+    assert sent and "zz9echo" not in sent[0]

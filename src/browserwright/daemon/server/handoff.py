@@ -75,6 +75,10 @@ class Handoff:
     # with this record when the registry prunes it. Outgoing payloads and pages
     # replace any field that contains one (raw or URL-decoded).
     sensitive_values: list[str] = field(default_factory=list, repr=False, compare=False)
+    # Values filled during *other* retained handoffs of this session (a page
+    # can still echo them). Read live from the registry, so they stop being
+    # scrubbed-for exactly when those records are pruned — never copied.
+    _session_values: Callable[[], list[str]] | None = field(default=None, repr=False, compare=False)
     _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     _timer: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
     _handback_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
@@ -98,11 +102,18 @@ class Handoff:
         if value and value not in self.sensitive_values:
             self.sensitive_values.append(value)
 
+    def _all_sensitive(self) -> list[str]:
+        values = list(self.sensitive_values)
+        if self._session_values is not None:
+            values.extend(self._session_values())
+        return values
+
     def _contains_sensitive(self, text: str) -> bool:
-        if not self.sensitive_values:
+        values = self._all_sensitive()
+        if not values:
             return False
         variants = (text, urllib.parse.unquote(text), urllib.parse.unquote_plus(text))
-        return any(value in seen for value in self.sensitive_values for seen in variants)
+        return any(value in seen for value in values for seen in variants)
 
     def _redacted_field(self, text: str) -> str:
         try:
@@ -110,8 +121,9 @@ class Handoff:
         except ValueError:
             return "•••"
         # Keep the origin only when the value isn't in it (userinfo, host).
+        origin = f"{parts.scheme}://{parts.netloc}"
         if (parts.scheme in ("http", "https") and parts.netloc
-                and not self._contains_sensitive(parts.netloc)):
+                and not self._contains_sensitive(origin)):
             return f"{parts.scheme}://{parts.netloc}/•••"
         return "•••"
 
@@ -328,11 +340,11 @@ class HandoffRegistry:
             state=STATE_PENDING,
         )
         # A page can still echo a value filled during an earlier handoff of
-        # this session; keep scrubbing it while those records are retained.
-        for earlier in self._by_id.values():
-            if earlier.session_id == session_id:
-                for value in earlier.sensitive_values:
-                    h.remember_sensitive_value(value)
+        # this session: scrub for it while that record is retained.
+        h._session_values = lambda sid=session_id, me=h: [
+            v for r in self._by_id.values()
+            if r.session_id == sid and r is not me for v in r.sensitive_values
+        ]
         self._by_id[hid] = h
         self._pending_by_session[session_id] = hid
         gen = self._bump_gen(session_id)

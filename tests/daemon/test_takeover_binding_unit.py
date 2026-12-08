@@ -481,7 +481,11 @@ async def test_handoff_ending_during_the_focus_watch_sends_no_typed_text():
         send_real = page.send
         gate = asyncio.Event()
 
+        attempts = []
+
         async def slow_check(method, params=None, *, timeout=10, **kw):
+            if method == "Input.insertText":
+                attempts.append(method)   # reaching the channel at all is the failure
             if method == "Runtime.evaluate" and "const a = w.deep()" in (params or {}).get("expression", ""):
                 await gate.wait()
             return await send_real(method, params, timeout=timeout, **kw)
@@ -489,7 +493,10 @@ async def test_handoff_ending_during_the_focus_watch_sends_no_typed_text():
         page.send = slow_check
         await ws.send(json.dumps({"type": "insert", "text": "late", **binding}))
         await asyncio.sleep(0.1)
-        registry.cancel(handoff.id)   # the handoff ends while the check is in flight
+        # The handoff stops being pending while the check is in flight (as seen
+        # by the worker), without the teardown that would also stop the worker.
+        _server.live_views.get(handoff.id)._still_pending = lambda: False
         gate.set()
         await asyncio.sleep(0.2)
         assert page.delivered == []
+        assert attempts == [], "an insert was attempted after the handoff ended"

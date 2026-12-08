@@ -1273,6 +1273,8 @@ class RelayServer:
             retry_body, retry_id, attempt=2)
         try:
             remaining = max(0.0, deadline - loop.time())
+            if remaining <= 0:
+                raise asyncio.TimeoutError()  # no budget: never write
             if guard is not None and not guard():
                 raise RuntimeError("send guard rejected")
             # Awaited inline (not via wait_for, which runs it as another Task):
@@ -1302,6 +1304,8 @@ class RelayServer:
             remaining = max(0.0, deadline - loop.time())
             # Last synchronous step before the wire: nothing may be awaited
             # between this check and `conn.send`.
+            if remaining <= 0:
+                raise asyncio.TimeoutError()  # no budget: never write
             if guard is not None and not guard():
                 raise RuntimeError("send guard rejected")
             # Inline await, see _retry_request_on_replacement.

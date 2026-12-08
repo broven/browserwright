@@ -1056,8 +1056,9 @@ class SessionVerbsMixin:
         }
         if h.final is not None:
             payload["final"] = h.final
+        # The reason may be a page title the agent copied, echoing a value.
         await self._send_to_client(
-            client.client_id, _result_response(req_id, payload))
+            client.client_id, _result_response(req_id, h.scrub_payload(payload)))
 
     async def _handle_handoff_cancel(
         self, client: ClientState, params: dict, req_id: int | None,
