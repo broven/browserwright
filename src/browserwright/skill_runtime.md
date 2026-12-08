@@ -190,16 +190,28 @@ with `state` or `remember()`, and do not re-run the same call unchanged.
 
 ## Handing the browser to the user
 
-When you hit a login wall (`AuthWall`), 2FA prompt, or captcha (`Captcha`), do
-not type credentials or try to bypass it. Hand the session to the user:
+When you hit a login wall (`AuthWall`), 2FA prompt, or captcha (`Captcha`), or
+an action only the user should confirm, do not type credentials, do not try to
+bypass it, and **never ask for a password or code in chat**. Hand the session's
+browser to the user instead. They get a push on their phone, see the page live,
+type with their phone keyboard, can fill from their vault, and hand it back.
 
 ```bash
-# 1. Start the handoff from -e (returns immediately with id + takeover URL)
-browserwright -s "$sid" -e 'print(handoff("Sign in to Example"))'
-# 2. Tell the user the takeover URL in one line, then wait outside -e:
+# 1. Start the handoff from -e. It returns at once with an id and the takeover URL.
+browserwright -s "$sid" -e 'print(handoff("Sign in to GitHub"))'
+# 2. Tell the user in ONE line what you need and the URL, e.g.
+#    "I need you to sign in to GitHub: <url>"
+# 3. Wait outside -e. Each run blocks up to ~100 s, so it fits any command timeout:
 browserwright handoff wait <id>
-# 3. Re-run `browserwright handoff wait <id>` if it exits 75 (still pending).
+# 4. Exit 75 means still pending: run the same command again. Loop until it exits.
+# 5. After exit 0, check it worked before going on (e.g. read the page title/URL).
 ```
+
+Write the `reason` as what the user must do ("Sign in to GitHub", "Enter the
+2FA code", "Confirm the payment"); it is the push title and the page heading.
+One handoff per session at a time: calling `handoff()` again while one is pending
+returns the same one. Default timeout is 15 min (`handoff(reason, timeout=...)`,
+up to 60 min).
 
 `browserwright handoff wait <id>` exits:
 
@@ -213,7 +225,12 @@ Use `browserwright handoff cancel <id>` to cancel a pending handoff. While a
 handoff is pending, mutating calls, JS evaluation, raw CDP, and `switch_tab`
 raise `HandoffActive` (exit 9); read-only calls (`snapshot()`,
 `read_markdown()`, `page.title()`, `page.url`, `page.screenshot()`, `tabs()`)
-still work.
+still work, so you can watch progress while you wait.
+
+Only an explicit **Hand back** by the user counts as done; nothing is inferred
+from navigation. If the user taps **Decline** (exit 4), they're telling you not
+to do this: stop and ask in chat what they'd like instead. Secrets the user types
+or fills on the takeover page never enter the chat, logs or disk.
 
 ### Known limitations on the extension backend (E1–E8)
 
