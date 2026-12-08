@@ -79,6 +79,11 @@ class Handoff:
     # can still echo them). Read live from the registry, so they stop being
     # scrubbed-for exactly when those records are pruned — never copied.
     _session_values: Callable[[], list[str]] | None = field(default=None, repr=False, compare=False)
+    # Snapshot of the *own* filled values of earlier retained handoffs of the
+    # session at creation: owned by this record and dropped with it, so a
+    # still-pending later handoff never re-emits a value it already knew
+    # (and only own values are copied, so nothing chains across records).
+    inherited_values: list[str] = field(default_factory=list, repr=False, compare=False)
     _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     _timer: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
     _handback_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
@@ -103,7 +108,7 @@ class Handoff:
             self.sensitive_values.append(value)
 
     def _all_sensitive(self) -> list[str]:
-        values = list(self.sensitive_values)
+        values = list(self.sensitive_values) + list(self.inherited_values)
         if self._session_values is not None:
             values.extend(self._session_values())
         return values
@@ -341,6 +346,10 @@ class HandoffRegistry:
         )
         # A page can still echo a value filled during an earlier handoff of
         # this session: scrub for it while that record is retained.
+        h.inherited_values = [
+            v for r in self._by_id.values() if r.session_id == session_id
+            for v in r.sensitive_values
+        ]
         h._session_values = lambda sid=session_id, me=h: [
             v for r in self._by_id.values()
             if r.session_id == sid and r is not me for v in r.sensitive_values

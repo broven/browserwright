@@ -254,7 +254,9 @@ def test_inherited_values_expire_with_the_earlier_record():
 
     while_retained, after_prune = asyncio.run(scenario())
     assert while_retained == "•••"
-    assert after_prune == ("x valueA-zz9", "x valueA-zz9")
+    # B still owns its snapshot (dies with B, so a still-retained B never
+    # re-emits it); C copies only *own* values, so nothing chains from A.
+    assert after_prune == ("•••", "x valueA-zz9")
 
 
 def test_a_value_that_is_a_full_origin_is_fully_redacted():
@@ -290,3 +292,66 @@ def test_bark_title_is_scrubbed():
                             transport=httpx.MockTransport(handler))
     asyncio.run(notifier.notify_handoff_created(h, "http://t.example/h/x"))
     assert sent and "zz9echo" not in sent[0]
+
+
+def test_a_later_pending_handoff_keeps_scrubbing_after_the_source_is_pruned():
+    from browserwright.daemon.server.handoff import HandoffRegistry
+
+    async def scenario():
+        reg = HandoffRegistry()
+        a, _c, _g = reg.start("s", "n", "a", timeout_s=60)
+        a.remember_sensitive_value("zz9-keep")
+        reg.cancel(a.id)
+        b, _c, _g = reg.start("s", "n", "b", timeout_s=60)
+        reg._by_id.pop(a.id)            # A pruned while B is still pending
+        out = b.scrub_field("x zz9-keep")
+        reg.cancel(b.id)
+        reg._by_id.pop(b.id)            # B pruned too: nothing chains to C
+        c, _c, _g = reg.start("s", "n", "c", timeout_s=60)
+        later = c.scrub_field("x zz9-keep")
+        await reg.aclose()
+        return out, later
+
+    out, later = asyncio.run(scenario())
+    assert out == "•••"
+    assert later == "x zz9-keep"
+
+
+@pytest.mark.asyncio
+async def test_handoff_wait_never_rewrites_the_state_enum():
+    from .test_handoff_arming_barrier import Harness
+
+    harness = Harness()
+    try:
+        result = await harness.start()
+        h = harness.registry._by_id[result["id"]]
+        h.remember_sensitive_value("pending")      # a value equal to the enum
+        await harness.router.route_from_client(harness.client, json.dumps({
+            "id": 2, "method": "BrowserwrightDaemon.handoff.wait",
+            "params": {"id": h.id, "timeout_s": 0},
+        }))
+        reply = harness.replies[-1]["result"]
+        assert reply["state"] == "pending"
+    finally:
+        await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_handoff_list_and_start_scrub_the_reason():
+    from .test_handoff_arming_barrier import Harness
+
+    harness = Harness()
+    try:
+        result = await harness.start()
+        h = harness.registry._by_id[result["id"]]
+        h.reason = "Sign in again zz9-echo"
+        h.remember_sensitive_value("zz9-echo")
+        await harness.router.route_from_client(harness.client, json.dumps({
+            "id": 3, "method": "BrowserwrightDaemon.handoff.list", "params": {}}))
+        assert "zz9-echo" not in json.dumps(harness.replies[-1])
+        await harness.router.route_from_client(harness.client, json.dumps({
+            "id": 4, "method": "BrowserwrightDaemon.handoff.start",
+            "params": {"reason": "anything"}}))   # idempotent: returns the pending one
+        assert "zz9-echo" not in json.dumps(harness.replies[-1])
+    finally:
+        await harness.close()
