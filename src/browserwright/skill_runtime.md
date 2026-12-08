@@ -190,20 +190,35 @@ with `state` or `remember()`, and do not re-run the same call unchanged.
 
 ## Handing the browser to the user
 
-When you hit a login wall (`AuthWall`), 2FA prompt, or captcha (`Captcha`), do
-not type credentials or try to bypass it. Hand the session to the user:
+When you hit a login wall (`AuthWall`), 2FA prompt, or captcha (`Captcha`), or
+an action only the user should confirm, do not type credentials, do not try to
+bypass it, and **never ask for a password or code in chat**. Hand the session's
+browser to the user instead. If Bark is set up they get a push on their phone
+(otherwise only your message reaches them); they see the page live, type with
+their phone keyboard, can fill from their vault, and hand it back.
 
 ```bash
-# 1. Start the handoff from -e (returns immediately with id + takeover URL)
-browserwright -s "$sid" -e 'print(handoff("Sign in to Example"))'
-# 2. Tell the user the takeover URL in one line, then wait outside -e:
+# 1. Start the handoff from -e. It returns at once with an id and the takeover URL.
+browserwright -s "$sid" -e 'print(handoff("Sign in to GitHub"))'
+# 2. Tell the user in ONE line what you need and the URL, e.g.
+#    "I need you to sign in to GitHub: <url>"
+# 3. Wait outside -e. Each run blocks up to ~100 s by default; add --timeout S
+#    (seconds) if your tool's command timeout is shorter:
 browserwright handoff wait <id>
-# 3. Re-run `browserwright handoff wait <id>` if it exits 75 (still pending).
+# 4. Exit 75 means still pending: run the same command again. Loop until it exits.
+# 5. After exit 0, check it worked before going on (e.g. read the page title/URL).
 ```
+
+Write the `reason` as what the user must do ("Sign in to GitHub", "Enter the
+2FA code", "Confirm the payment"); it is the push title and the instruction on
+the takeover page, under the site's domain.
+One handoff per session at a time: calling `handoff()` again while one is pending
+returns the same one. Default timeout is 15 min (`handoff(reason, timeout=...)`,
+up to 60 min).
 
 `browserwright handoff wait <id>` exits:
 
-- **0** — user handed back (prints the front tab's final URL and title); resume driving the session.
+- **0** — user handed back (prints the final URL and title of the tab the phone was showing); resume driving the session.
 - **75** — still pending; run the same `browserwright handoff wait <id>` command again.
 - **4** — user declined; stop and ask how to proceed.
 - **3** — expired or cancelled (message says which).
@@ -213,7 +228,41 @@ Use `browserwright handoff cancel <id>` to cancel a pending handoff. While a
 handoff is pending, mutating calls, JS evaluation, raw CDP, and `switch_tab`
 raise `HandoffActive` (exit 9); read-only calls (`snapshot()`,
 `read_markdown()`, `page.title()`, `page.url`, `page.screenshot()`, `tabs()`)
-still work.
+still work, so you can watch progress while you wait.
+
+Only an explicit **Hand back** by the user counts as done; nothing is inferred
+from navigation. If the user taps **Decline** (exit 4), they're telling you not
+to do this: stop and ask in chat what they'd like instead. Secrets the user types
+or fills on the takeover page never enter the chat, logs or disk.
+
+### Vault fills during a handoff
+
+The takeover page has a **Vault** button: the user taps a field, searches their
+secretary vault, and fills a username, password or other field straight into
+the page. The daemon runs `approved-secret` for them and inserts the value into
+that field. It is not returned to you: not by `handoff()`, not by
+`handoff wait`, not in the chat. For a sign-in, hand off; don't fetch the
+credential yourself and don't type it with `-e`.
+
+This is a convention, not a guarantee: read-only calls still work during a
+handoff, so the page (and anything you read from it, like `input_value()`)
+can contain the value. Don't read filled fields, and never repeat a value you
+happen to see.
+
+What the user will run into (worth half a line in your message if they haven't
+used it before):
+
+- Approval is per vault item and field, and not tied to the site: an approved
+  item can be filled on any page during its approval window. If an approval is
+  already in effect, the fill happens at once with no new card.
+- Otherwise a Telegram card comes up and the page waits; approving in time
+  fills the field. If the wait runs out, the page shows **Retry**: the user
+  approves the latest card, picks a time window (not "once"), and taps Retry.
+  Nothing retries on its own.
+- Filling a password into a field that would show it in plain text asks for a
+  second confirmation first.
+- If secretary isn't installed on the daemon's machine, the Vault button says
+  so; typing with the phone keyboard still works.
 
 ### Known limitations on the extension backend (E1–E8)
 
