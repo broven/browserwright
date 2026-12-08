@@ -52,6 +52,26 @@ def resolve_daemon_bin() -> str:
     )
 
 
+def resolve_secretary_bin(explicit: str | None = None) -> str | None:
+    """Absolute path to secretary's ``approved-secret`` for vault fills.
+
+    An explicit value is a strict request (no fallback when it is missing).
+    With no value: ``PATH`` first, then ``~/.local/bin`` — the service PATH
+    does not include the latter, so both the daemon and ``install`` use this
+    one resolver.
+    """
+    import shutil
+
+    if explicit:
+        candidate = shutil.which(os.path.expanduser(explicit))
+        return str(Path(candidate).absolute()) if candidate else None
+    candidate = shutil.which("approved-secret")
+    if candidate:
+        return str(Path(candidate).absolute())
+    fallback = Path.home() / ".local/bin/approved-secret"
+    return str(fallback.absolute()) if fallback.is_file() and os.access(fallback, os.X_OK) else None
+
+
 def version_from_program(program: str | None, fallback: str) -> str:
     """The version ``program version`` prints, or ``fallback`` when it can't.
 

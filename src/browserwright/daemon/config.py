@@ -297,6 +297,7 @@ class Config:
     takeover_port: int | None = None
     takeover_host: str = DEFAULT_TAKEOVER_HOST
     takeover_public_url: str | None = None
+    secretary_bin: str | None = None
     # ADR-0011: the URL downstreams use to REACH a daemon (the read side of the
     # same endpoint `facade_host`/`facade_port` binds). Resolved by
     # `browserwright.daemon_url`; carried here so daemon-side code can read the
@@ -382,6 +383,7 @@ def load(
     cli_takeover_port: int | None = None,
     cli_takeover_host: str | None = None,
     cli_takeover_public_url: str | None = None,
+    cli_secretary_bin: str | None = None,
     env: dict[str, str] | None = None,
 ) -> Config:
     """Build a Config from CLI flags + env + optional toml file.
@@ -452,6 +454,8 @@ def load(
     if "takeover_public_url" in toml and isinstance(toml["takeover_public_url"], str):
         pub = toml["takeover_public_url"].strip().rstrip("/")
         cfg.takeover_public_url = pub or None
+    if "secretary_bin" in toml and isinstance(toml["secretary_bin"], str):
+        cfg.secretary_bin = toml["secretary_bin"].strip() or None
 
     # env level — BD_* wins over BU_*
     if "BD_TIMEOUT" in e:
@@ -570,6 +574,9 @@ def load(
         pub = e["BD_TAKEOVER_PUBLIC_URL"].strip().rstrip("/")
         cfg.takeover_public_url = pub or None
 
+    if "BD_SECRETARY_BIN" in e:
+        cfg.secretary_bin = e["BD_SECRETARY_BIN"] or None
+
     # CLI level — last word
     if cli_backend is not None:
         cfg.backend = cli_backend
@@ -595,6 +602,8 @@ def load(
     if cli_takeover_public_url is not None:
         pub = cli_takeover_public_url.strip().rstrip("/")
         cfg.takeover_public_url = pub or None
+    if cli_secretary_bin is not None:
+        cfg.secretary_bin = cli_secretary_bin or None
 
     # ADR-0011 endpoint URL. Precedence (CLI `--daemon-url` > `BW_DAEMON_URL` >
     # toml `daemon_url` > the running daemon's state file > default) lives in

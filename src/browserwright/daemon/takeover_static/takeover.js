@@ -34,6 +34,17 @@
   const proxyInput = document.getElementById("proxy-input");
   const proxyFocusRing = document.getElementById("proxy-focus-ring");
   const keyboardBtn = document.getElementById("keyboard-btn");
+  const vaultBtn = document.getElementById("vault-btn");
+  const vaultBackdrop = document.getElementById("vault-backdrop");
+  const vaultDomain = document.getElementById("vault-domain");
+  const vaultQuery = document.getElementById("vault-query");
+  const vaultResults = document.getElementById("vault-results");
+  const vaultStatus = document.getElementById("vault-status");
+  const vaultRetry = document.getElementById("vault-retry");
+  const vaultConfirm = document.getElementById("vault-confirm");
+  let vaultBinding = null;
+  let vaultSelection = null;
+  let vaultWaiting = false;
 
   let expiresAt = Number(root.dataset.expiresAt || "0");
   let currentState = root.dataset.state || "pending";
@@ -231,6 +242,7 @@
 
   function updateDomainAndUrlDisplay(url) {
     const dom = domainFromUrl(url);
+    if (vaultDomain) vaultDomain.textContent = dom;
     if (domainEl && dom) {
       domainEl.textContent = dom;
       document.title = "Handoff — " + dom;
@@ -474,6 +486,10 @@
       if (addressInput) addressInput.disabled = true;
       if (addressGoBtn) addressGoBtn.disabled = true;
       if (keyboardBtn) keyboardBtn.disabled = true;
+      if (vaultBtn) vaultBtn.disabled = true;
+      if (vaultBackdrop) vaultBackdrop.hidden = true;
+      vaultBinding = null;
+      vaultSelection = null;
       if (proxyInput) {
         proxyInput.value = "";
         proxyInput.blur();
@@ -1244,6 +1260,94 @@
     );
   }
 
+  // ---- Human-only vault actions (#157) ------------------------------------
+
+  function applyVaultStatus(msg) {
+    vaultWaiting = msg.state === "waiting";
+    if (vaultStatus) {
+      vaultStatus.dataset.state = msg.state || "";
+      vaultStatus.textContent = msg.message || "";
+    }
+    if (vaultRetry) vaultRetry.hidden = msg.state !== "pending-approval";
+    if (vaultConfirm) vaultConfirm.hidden = msg.state !== "confirm";
+    if (vaultResults) vaultResults.querySelectorAll("button").forEach(b => { b.disabled = vaultWaiting; });
+  }
+
+  function fillVault(item, field, confirmPlaintext) {
+    if (vaultWaiting) return;
+    if (!vaultBinding || !Number.isInteger(vaultBinding.bindingId)) {
+      applyVaultStatus({state: "error", message: STALE_INPUT_MESSAGE});
+      return;
+    }
+    vaultSelection = {item: item, field: field};
+    applyVaultStatus({state: "waiting", message: "Waiting for your approval in Telegram…"});
+    var payload = Object.assign({type: "vault-fill", item: item, field: field}, vaultBinding);
+    if (confirmPlaintext) payload.confirmPlaintext = true;
+    if (!sendJson(payload)) {
+      applyVaultStatus({state: "error", message: "Connection closed. Refresh to check status."});
+    }
+  }
+
+  function renderVaultResults(msg) {
+    if (!vaultResults) return;
+    vaultResults.replaceChildren();
+    if (vaultDomain) vaultDomain.textContent = domainFromUrl(currentTab.url) || msg.domain || "";
+    if (vaultQuery && typeof msg.query === "string") vaultQuery.value = msg.query;
+    (msg.items || []).forEach(function(item) {
+      const card = document.createElement("div");
+      card.className = "vault-item";
+      const name = document.createElement("h3");
+      name.textContent = item.name;
+      const description = document.createElement("p");
+      description.textContent = item.description;
+      card.append(name, description);
+      (item.fields || []).forEach(function(field) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.field = field;
+        button.textContent = "Fill " + field;
+        button.className = ["username", "password"].includes(field) ? "btn-primary" : "btn-secondary";
+        button.disabled = vaultWaiting;
+        button.addEventListener("click", () => fillVault(item.name, field));
+        card.append(button);
+      });
+      vaultResults.append(card);
+    });
+    if (!vaultWaiting) applyVaultStatus({state: "", message: msg.items.length ? "Tap a field to fill it" : "No matching items"});
+  }
+
+  if (vaultBtn) {
+    // Capture #155's acknowledged binding before the local search UI blurs the
+    // proxy. This is still the same token, not a new focus claim. The daemon
+    // rejects it if another tap/navigation/viewer wins while the panel is open.
+    vaultBtn.addEventListener("pointerdown", function() {
+      vaultBinding = proxyBinding && !proxyBinding.invalid && proxyBinding.bindingId !== null
+        ? Object.assign(routingPayload(proxyBinding), {requestId: proxyBinding.requestId}) : null;
+    });
+    vaultBtn.addEventListener("click", function() {
+      flushPendingTap();
+      if (vaultBackdrop) vaultBackdrop.hidden = false;
+      if (vaultDomain) vaultDomain.textContent = domainFromUrl(currentTab.url);
+      if (!vaultWaiting) {
+        applyVaultStatus({state: "", message: "Searching…"});
+        sendJson({type: "vault-search", query: "", prefill: true});
+      }
+    });
+    document.getElementById("vault-close").addEventListener("click", function() {
+      vaultBackdrop.hidden = true;
+    });
+    document.getElementById("vault-form").addEventListener("submit", function(ev) {
+      ev.preventDefault();
+      sendJson({type: "vault-search", query: vaultQuery.value});
+    });
+    vaultRetry.addEventListener("click", function() {
+      if (vaultSelection) fillVault(vaultSelection.item, vaultSelection.field);
+    });
+    vaultConfirm.addEventListener("click", function() {
+      if (vaultSelection) fillVault(vaultSelection.item, vaultSelection.field, true);
+    });
+  }
+
   // ---- WebSocket connection -----------------------------------------------
 
   if (currentState === "pending") {
@@ -1275,6 +1379,10 @@
           pendingFrameMeta = { ...msg, gapEpoch };
         } else if (msg.type === "editables") {
           applyEditables(msg);
+        } else if (msg.type === "vault-results") {
+          renderVaultResults(msg);
+        } else if (msg.type === "vault-status") {
+          applyVaultStatus(msg);
         } else if (msg.type === "binding") {
           applyBindingAck(msg);
         } else if (msg.type === "dialog") {

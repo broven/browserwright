@@ -212,6 +212,21 @@ def test_takeover_config_defaults_and_precedence(tmp_path):
     assert cfg_cli.takeover_host == "::1"
     assert cfg_cli.takeover_public_url == "https://cli.tail.ts.net"
 
+    # secretary_bin: env > toml; CLI wins.
+    toml_file.write_text('secretary_bin = "/toml/approved-secret"\n', encoding="utf-8")
+    assert load(cli_config_path=str(toml_file), env={}).secretary_bin == "/toml/approved-secret"
+    cfg_secret_env = load(
+        cli_config_path=str(toml_file),
+        env={"BD_SECRETARY_BIN": "/env/approved-secret"},
+    )
+    assert cfg_secret_env.secretary_bin == "/env/approved-secret"
+    cfg_secret_cli = load(
+        cli_config_path=str(toml_file),
+        cli_secretary_bin="/cli/approved-secret",
+        env={"BD_SECRETARY_BIN": "/env/approved-secret"},
+    )
+    assert cfg_secret_cli.secretary_bin == "/cli/approved-secret"
+
 
 def test_launchagent_carries_takeover_flags(tmp_path, monkeypatch):
     from browserwright.daemon import launchagent
@@ -224,6 +239,7 @@ def test_launchagent_carries_takeover_flags(tmp_path, monkeypatch):
         takeover_port=19991,
         takeover_host="100.64.0.2",
         takeover_public_url="https://bw.tail.ts.net",
+        secretary_bin="/home/me/.local/bin/approved-secret",
     )
     p = tmp_path / "test.plist"
     p.write_text(plist, encoding="utf-8")
@@ -231,6 +247,7 @@ def test_launchagent_carries_takeover_flags(tmp_path, monkeypatch):
     assert parsed["takeover_port"] == 19991
     assert parsed["takeover_host"] == "100.64.0.2"
     assert parsed["takeover_public_url"] == "https://bw.tail.ts.net"
+    assert parsed["secretary_bin"] == "/home/me/.local/bin/approved-secret"
 
 
 def test_systemd_unit_carries_takeover_flags(tmp_path, monkeypatch):
@@ -249,6 +266,7 @@ def test_systemd_unit_carries_takeover_flags(tmp_path, monkeypatch):
         takeover_port=19991,
         takeover_host="100.64.0.2",
         takeover_public_url="https://bw.tail.ts.net",
+        secretary_bin="/home/me/.local/bin/approved-secret",
     )
     unit_file = tmp_path / "sample.service"
     unit_file.write_text(unit_text, encoding="utf-8")
@@ -256,6 +274,7 @@ def test_systemd_unit_carries_takeover_flags(tmp_path, monkeypatch):
     assert parsed["takeover_port"] == 19991
     assert parsed["takeover_host"] == "100.64.0.2"
     assert parsed["takeover_public_url"] == "https://bw.tail.ts.net"
+    assert parsed["secretary_bin"] == "/home/me/.local/bin/approved-secret"
 
     # Initial install with takeover flags
     first = systemd_unit.install(
@@ -264,35 +283,62 @@ def test_systemd_unit_carries_takeover_flags(tmp_path, monkeypatch):
         takeover_port=20111,
         takeover_host="100.64.0.9",
         takeover_public_url="https://bw-dev.tail.ts.net",
+        secretary_bin="/home/me/.local/bin/approved-secret",
     )
     assert first["takeover_port"] == 20111
     assert first["takeover_host"] == "100.64.0.9"
     assert first["takeover_public_url"] == "https://bw-dev.tail.ts.net"
+    assert first["secretary_bin"] == "/home/me/.local/bin/approved-secret"
 
     # Re-install with --force and no takeover flags carries them forward
     second = systemd_unit.install(extension_port=None, force=True)
     assert second["takeover_port"] == 20111
     assert second["takeover_host"] == "100.64.0.9"
     assert second["takeover_public_url"] == "https://bw-dev.tail.ts.net"
+    assert second["secretary_bin"] == "/home/me/.local/bin/approved-secret"
     assert second["carried_from_previous_unit"]["takeover_port"] == 20111
     assert second["carried_from_previous_unit"]["takeover_host"] == "100.64.0.9"
     assert second["carried_from_previous_unit"]["takeover_public_url"] == "https://bw-dev.tail.ts.net"
+    assert second["carried_from_previous_unit"]["secretary_bin"] == "/home/me/.local/bin/approved-secret"
 
     # Empty string resets takeover_host / takeover_public_url
     third = systemd_unit.install(
         extension_port=None,
         takeover_host="",
         takeover_public_url="",
+        secretary_bin="",
         force=True,
     )
     assert third["takeover_host"] is None
     assert third["takeover_public_url"] is None
+    assert third["secretary_bin"] is None
     assert third["takeover_port"] == 20111
 
 
+def test_install_discovers_secretary_bin_when_no_flag_is_given(tmp_path, monkeypatch):
+    from browserwright.daemon import systemd_unit
+
+    monkeypatch.setattr(systemd_unit, "resolve_daemon_bin", lambda: "/usr/local/bin/browserwright-daemon")
+    monkeypatch.setattr(systemd_unit, "require_linux", lambda _verb: None)
+    monkeypatch.setattr(systemd_unit, "unit_dir", lambda: tmp_path)
+    monkeypatch.setattr(systemd_unit, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(systemd_unit, "systemctl", lambda *_args: (0, "", ""))
+    monkeypatch.setattr(systemd_unit, "resolve_secretary_bin",
+                        lambda explicit=None: "/found/bin/approved-secret")
+
+    first = systemd_unit.install(extension_port=None)
+    assert first["secretary_bin"] == "/found/bin/approved-secret"
+    assert "--secretary-bin /found/bin/approved-secret" in systemd_unit.unit_path().read_text()
+
+    # Discovery is silent when nothing is installed.
+    monkeypatch.setattr(systemd_unit, "resolve_secretary_bin", lambda explicit=None: None)
+    cleared = systemd_unit.install(extension_port=None, secretary_bin="", force=True)
+    assert cleared["secretary_bin"] is None
+    discovered = systemd_unit.install(extension_port=None, force=True)
+    assert discovered["secretary_bin"] is None
+
+
 # ---- 3. Errors & skill doc -------------------------------------------------
-
-
 def test_handoff_active_error_and_authwall_captcha_fixes():
     from browserwright.errors import AuthWall, Captcha, HandoffActive, serialize
 

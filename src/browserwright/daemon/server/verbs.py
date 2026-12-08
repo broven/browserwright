@@ -996,7 +996,7 @@ class SessionVerbsMixin:
             "id": h.id,
             "url": f"{base_url.rstrip('/')}/h/{h.id}",
             "state": h.state,
-            "reason": h.reason,
+            "reason": h.scrub_field(h.reason),
             "expires_at": h.expires_at,
             "timeout_s": h.timeout_s,
             "created": created,
@@ -1056,6 +1056,11 @@ class SessionVerbsMixin:
         }
         if h.final is not None:
             payload["final"] = h.final
+        # The reason / final may echo a value; protocol fields (state, id)
+        # are never rewritten.
+        payload["reason"] = h.scrub_field(payload["reason"])
+        if "final" in payload:
+            payload["final"] = h.scrub_payload(payload["final"])
         await self._send_to_client(
             client.client_id, _result_response(req_id, payload))
 
@@ -1104,7 +1109,13 @@ class SessionVerbsMixin:
                 "handoff.list unavailable: router is not attached to a daemon"))
             return
         base_url = getattr(daemon, "takeover_base_url", None)
-        items = [h.to_dict(base_url=base_url) for h in registry.list_pending()]
+        items = []
+        for h in registry.list_pending():
+            item = h.to_dict(base_url=base_url)
+            for key in ("reason", "final"):
+                if key in item:
+                    item[key] = h.scrub_payload(item[key])
+            items.append(item)
         await self._send_to_client(client.client_id, _result_response(req_id, {
             "handoffs": items,
         }))

@@ -33,6 +33,7 @@ class SlowPage:
         self.fail_insert = False
         self.fail_texts = set()
         self.focused = "previous-field"
+        self.focused_type = "text"
         self.delivery_focus = []
         # A page that cancels mousedown: the click "succeeds" but focus stays.
         self.cancel_focus = False
@@ -41,7 +42,9 @@ class SlowPage:
         self.watch_after_input = False
         self.fail_keys = False
 
-    async def send(self, method, params=None, *, timeout=10):
+    async def send(self, method, params=None, *, timeout=10, guard=None):
+        if guard is not None and not guard():
+            raise RuntimeError("send guard rejected")
         params = params or {}
         if method == "Input.insertText":
             self.insert_started.set()
@@ -91,6 +94,8 @@ class SlowPage:
             return {"result": {"value": "match" if self.focused.startswith("field-at-") else "mismatch"}}
         elif method == "Runtime.evaluate":
             expr = params.get("expression", "")
+            if "bw-focused-type" in expr:
+                return {"result": {"value": self.focused_type}}
             if "__bwFocusWatch" in expr:
                 return {"result": {"value": self._focus_watch(expr)}}
             return {"result": {"value": []}}

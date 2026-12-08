@@ -33,6 +33,7 @@ from .service_common import (
     daemon_log_tail as _daemon_log_tail,
     live_daemon_version as _live_daemon_version,
     resolve_daemon_bin,
+    resolve_secretary_bin,
     restart_endpoint,
     restart_failure_message as _shared_restart_failure_message,
     session_states_text as _session_states_text,
@@ -82,7 +83,8 @@ def build_plist(*, extension_port: int | None,
                 facade_port: int | None = None,
                 takeover_port: int | None = None,
                 takeover_host: str | None = None,
-                takeover_public_url: str | None = None) -> str:
+                takeover_public_url: str | None = None,
+                secretary_bin: str | None = None) -> str:
     """Emit the plist content.
 
     Hand-written rather than via ``plistlib`` because the schema is fixed and
@@ -106,6 +108,8 @@ def build_plist(*, extension_port: int | None,
         args += ["--takeover-host", str(takeover_host)]
     if takeover_public_url is not None:
         args += ["--takeover-public-url", str(takeover_public_url)]
+    if secretary_bin is not None:
+        args += ["--secretary-bin", str(secretary_bin)]
     log_dir = os.path.expanduser(LOG_DIR)
     stdout_path = f"{log_dir}/browserwright-daemon.stdout.log"
     stderr_path = f"{log_dir}/browserwright-daemon.stderr.log"
@@ -188,6 +192,7 @@ def install(*, extension_port: int | None,
             takeover_port: int | None = None,
             takeover_host: str | None = None,
             takeover_public_url: str | None = None,
+            secretary_bin: str | None = None,
             force: bool = False) -> dict:
     """Write the plist and ``launchctl load -w`` it. Returns the report dict."""
     require_darwin("install")
@@ -210,6 +215,9 @@ def install(*, extension_port: int | None,
     )
     if reset_takeover_pub:
         takeover_public_url = None
+    reset_secretary_bin = secretary_bin is not None and str(secretary_bin).strip() == ""
+    if reset_secretary_bin:
+        secretary_bin = None
     if path.exists():
         # No flag given → keep what the installed plist says (rule 3).
         previous = plist_serve_args(path)
@@ -231,6 +239,14 @@ def install(*, extension_port: int | None,
         if takeover_public_url is None and not reset_takeover_pub and "takeover_public_url" in previous:
             takeover_public_url = previous["takeover_public_url"]
             carried["takeover_public_url"] = takeover_public_url
+        if secretary_bin is None and not reset_secretary_bin and "secretary_bin" in previous:
+            secretary_bin = previous["secretary_bin"]
+            carried["secretary_bin"] = secretary_bin
+    if secretary_bin is None and not reset_secretary_bin:
+        # First install (or an older plist without the flag): resolve now, so
+        # the service PATH never has to know ~/.local/bin. Nothing found → no
+        # flag; the daemon still falls back at startup.
+        secretary_bin = resolve_secretary_bin()
     path.parent.mkdir(parents=True, exist_ok=True)
     os.makedirs(os.path.expanduser(LOG_DIR), exist_ok=True)
     content = build_plist(extension_port=extension_port,
@@ -238,7 +254,8 @@ def install(*, extension_port: int | None,
                           facade_port=facade_port,
                           takeover_port=takeover_port,
                           takeover_host=takeover_host,
-                          takeover_public_url=takeover_public_url)
+                          takeover_public_url=takeover_public_url,
+                          secretary_bin=secretary_bin)
     # --force over an existing plist: unload the old one first so launchctl
     # picks up the new ProgramArguments cleanly. The rc is kept (issue #57 —
     # `restart` used to throw this half away) but is only a warning: on a plist
@@ -264,6 +281,7 @@ def install(*, extension_port: int | None,
         "takeover_port": takeover_port,
         "takeover_host": takeover_host,
         "takeover_public_url": takeover_public_url,
+        "secretary_bin": secretary_bin,
     }
     if carried:
         payload["carried_from_previous_plist"] = carried
@@ -385,7 +403,8 @@ def plist_serve_args(path: Path) -> dict:
              "--facade-host": "facade_host",
              "--takeover-port": "takeover_port",
              "--takeover-host": "takeover_host",
-             "--takeover-public-url": "takeover_public_url"}
+             "--takeover-public-url": "takeover_public_url",
+             "--secretary-bin": "secretary_bin"}
     int_keys = frozenset({"extension_port", "facade_port", "takeover_port"})
     for i, a in enumerate(args):
         key = names.get(str(a))

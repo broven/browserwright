@@ -1752,12 +1752,18 @@ class _ExtensionPageChannel:
         params: dict[str, Any] | None = None,
         *,
         timeout: float = 10.0,
+        guard: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
             raise RuntimeError("page channel is closed")
-        coro = self._relay.send_cdp(
-            self._tab_id, method, params if params is not None else {},
-        )
+        if guard is None:
+            coro = self._relay.send_cdp(
+                self._tab_id, method, params if params is not None else {},
+            )
+        else:
+            coro = self._relay.send_cdp(
+                self._tab_id, method, params if params is not None else {}, guard=guard,
+            )
         res = await asyncio.wait_for(coro, timeout=timeout)
         return res if isinstance(res, dict) else {}
 

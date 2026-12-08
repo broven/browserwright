@@ -61,6 +61,16 @@ from .live_view import (
     stale_input_payload,
 )
 
+from .vault import (
+    MISSING_MESSAGE,
+    PASSWORD_FIELD,
+    PLAINTEXT_CONFIRM_MESSAGE,
+    VaultClient,
+    VaultError,
+    domain_keywords,
+    exit_status,
+)
+
 logger = logging.getLogger(__name__)
 
 #: Dedicated logger for websockets' own server machinery, clamped >= INFO so
@@ -243,6 +253,15 @@ def _authority_from_url(url: str) -> tuple[str | None, str | None]:
     return scheme, host_fmt
 
 
+def approval_domain(h: Handoff, url: str) -> str:
+    """The domain named in a vault approval reason (secretary argv, Telegram).
+
+    Never a host the page built from an earlier filled value.
+    """
+    domain = _domain_from_url(url)
+    return "this site" if h.scrub_field(domain) != domain else domain
+
+
 def _domain_from_url(url: str) -> str:
     if not url:
         return "(no active page)"
@@ -289,6 +308,10 @@ class TakeoverServer:
         self._allowed_hosts: frozenset[str] = frozenset()
         self._sockets: dict[str, set[ServerConnection]] = {}
         self._ws_handlers: dict[str, WsMessageHandler] = {}
+        self._vault = VaultClient(cfg.secretary_bin)
+        self._vault_tasks: dict[str, set[asyncio.Task]] = {}
+        self._vault_fills: dict[str, asyncio.Task] = {}
+        self._vault_items: dict[str, dict[str, list[str]]] = {}
 
         open_ch = getattr(daemon, "open_session_page_channel", None)
         resolve_tab = getattr(daemon, "resolve_session_front_tab", None)
@@ -298,6 +321,10 @@ class TakeoverServer:
                 open_channel=open_ch,
                 resolve_front_tab=resolve_tab,
                 list_tabs=list_tabs,
+                is_pending=lambda hid: (
+                    (h := self._registry.get(hid)) is not None and h.is_pending
+                ),
+                scrub_json=self._scrub_json,
             )
             if callable(open_ch) and callable(resolve_tab)
             else None
@@ -314,6 +341,8 @@ class TakeoverServer:
         self.register_ws_handler("switch", self._on_ws_switch)
         self.register_ws_handler("navigate", self._on_ws_navigate)
         self.register_ws_handler("dialog-answer", self._on_ws_dialog_answer)
+        self.register_ws_handler("vault-search", self._on_ws_vault_search)
+        self.register_ws_handler("vault-fill", self._on_ws_vault_fill)
         self._registry.set_start_barrier(self._on_handoff_created)
         self._registry.on_state_change(self._on_handoff_state_change)
 
@@ -507,6 +536,8 @@ class TakeoverServer:
         return self._port
 
     async def stop(self) -> None:
+        for hid in list(self._vault_tasks):
+            await self._cancel_vault(hid)
         if self._live_views is not None:
             await self._live_views.stop_all()
         for hid, conns in list(self._sockets.items()):
@@ -552,7 +583,8 @@ class TakeoverServer:
             )
             payload = {
                 "handoffs": [
-                    h.to_dict(base_url=base) for h in self._registry.list_pending()
+                    h.scrub_payload(h.to_dict(base_url=base))
+                    for h in self._registry.list_pending()
                 ],
                 "active_screencasts": len(active_ids),
                 "active_screencast_ids": active_ids,
@@ -644,8 +676,8 @@ class TakeoverServer:
             body = self._render_ended_page(h)
             return self._respond_html(conn, http.HTTPStatus.OK, body)
         tab = await self._current_tab_info(h.session_id)
-        tab_url = tab.get("url", "")
-        domain = _domain_from_url(tab_url)
+        tab_url = h.scrub_field(tab.get("url", ""))
+        domain = h.scrub_field(_domain_from_url(tab_url))
         body = self._render_pending_page(h, domain=domain, url=tab_url)
         return self._respond_html(conn, http.HTTPStatus.OK, body)
 
@@ -654,8 +686,8 @@ class TakeoverServer:
         items_html: list[str] = []
         for h in pending:
             href = f"/h/{html.escape(h.id, quote=True)}"
-            reason = html.escape(h.reason)
-            sname = html.escape(h.session_name)
+            reason = html.escape(h.scrub_field(h.reason))
+            sname = html.escape(h.scrub_field(h.session_name))
             age = html.escape(_format_age(h.age_s()))
             left = html.escape(_format_remaining(h.remaining_s()))
             items_html.append(
@@ -685,11 +717,11 @@ class TakeoverServer:
 
     def _render_pending_page(self, h: Handoff, *, domain: str, url: str = "") -> str:
         hid_q = html.escape(h.id, quote=True)
-        reason = html.escape(h.reason)
-        sname = html.escape(h.session_name)
-        dom = html.escape(domain)
-        full_url = html.escape(url)
-        full_url_q = html.escape(url, quote=True)
+        reason = html.escape(h.scrub_field(h.reason))
+        sname = html.escape(h.scrub_field(h.session_name))
+        dom = html.escape(h.scrub_field(domain))
+        full_url = html.escape(h.scrub_field(url))
+        full_url_q = html.escape(h.scrub_field(url), quote=True)
         left = html.escape(_format_remaining(h.remaining_s()))
         return (
             "<!doctype html>\n"
@@ -738,6 +770,7 @@ class TakeoverServer:
             '<button type="button" data-action="handback">Hand back</button>'
             '<button type="button" data-action="decline">Decline</button>'
             "</div>\n"
+            '<button type="button" id="vault-btn" class="btn-secondary">Vault</button>\n'
             '<div id="status-note" class="status-note"></div>\n'
             "</div></div>\n"
             '<div id="js-dialog-backdrop" class="dialog-backdrop" hidden>\n'
@@ -754,19 +787,36 @@ class TakeoverServer:
             '<button type="button" id="js-dialog-ok" class="btn-primary">OK</button>\n'
             '</div>\n'
             '</div></div>\n'
+            '<div id="vault-backdrop" class="dialog-backdrop" hidden>\n'
+            '<section id="vault-panel" class="dialog-modal vault-panel" role="dialog" '
+            'aria-modal="true" aria-labelledby="vault-title">\n'
+            '<div class="vault-header"><h2 id="vault-title">Vault</h2>'
+            '<button type="button" id="vault-close" class="btn-secondary">Close</button></div>\n'
+            '<div id="vault-domain" class="domain-banner"></div>\n'
+            '<p class="vault-note">Approvals aren\'t tied to this site: an approved item can be '
+            'filled on any site during its approval window.</p>\n'
+            '<form id="vault-form" class="address-bar">'
+            '<input id="vault-query" class="address-input" type="search" autocomplete="off" '
+            'aria-label="Search vault" placeholder="Search names and descriptions">'
+            '<button id="vault-search" type="submit" class="btn-go">Search</button></form>\n'
+            '<div id="vault-status" class="status-note" role="status" data-state=""></div>\n'
+            '<button id="vault-retry" type="button" class="btn-primary" hidden>Retry</button>\n'
+            '<button id="vault-confirm" type="button" class="btn-primary" hidden>Fill anyway</button>\n'
+            '<div id="vault-results"></div>\n'
+            '</section></div>\n'
             '<script src="/static/takeover_geom.js" defer></script>\n'
             '<script src="/static/takeover.js" defer></script>\n'
             "</body></html>\n"
         )
 
     def _render_ended_page(self, h: Handoff) -> str:
-        reason = html.escape(h.reason)
-        sname = html.escape(h.session_name)
+        reason = html.escape(h.scrub_field(h.reason))
+        sname = html.escape(h.scrub_field(h.session_name))
         state = html.escape(h.state)
         final_html = ""
         if h.final:
-            f_url = html.escape(h.final.get("url") or "")
-            f_title = html.escape(h.final.get("title") or "")
+            f_url = html.escape(h.scrub_field(h.final.get("url") or ""))
+            f_title = html.escape(h.scrub_field(h.final.get("title") or ""))
             if f_url or f_title:
                 final_html = (
                     f'<div class="status-note">Final page: {f_title} '
@@ -806,6 +856,22 @@ class TakeoverServer:
 
     # ---- WebSocket control channel -----------------------------------------
 
+    def _scrub_json(self, handoff_id: str, raw: str) -> str:
+        """Scrub one live-view text message on its way to a viewer."""
+        h = self._registry.get(handoff_id)
+        # Includes values inherited from earlier handoffs of the session.
+        if h is None or not h.has_sensitive():
+            return raw
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            return raw
+        return self._scrub_dumps(h, payload)
+
+    def _scrub_dumps(self, h: Handoff | None, payload: Any) -> str:
+        """Serialize one outgoing takeover payload, scrubbed from the record."""
+        return json.dumps(payload if h is None else h.scrub_payload(payload))
+
     def _state_message(self, h: Handoff, *, tab: dict[str, str] | None = None) -> dict[str, Any]:
         url = (tab or {}).get("url") or ((h.final or {}).get("url") if h.final else "") or ""
         title = (tab or {}).get("title") or ((h.final or {}).get("title") if h.final else "") or ""
@@ -830,7 +896,7 @@ class TakeoverServer:
         h = self._registry.get(hid)
         if h is None:
             with contextlib.suppress(Exception):
-                await conn.send(json.dumps({
+                await conn.send(self._scrub_dumps(h, {
                     "type": "error",
                     "code": "unknown_handoff",
                     "message": "unknown handoff",
@@ -840,7 +906,7 @@ class TakeoverServer:
 
         tab = await self._current_tab_info(h.session_id) if h.is_pending else None
         try:
-            await conn.send(json.dumps(self._state_message(h, tab=tab)))
+            await conn.send(self._scrub_dumps(h, self._state_message(h, tab=tab)))
         except websockets.exceptions.ConnectionClosed:
             return
 
@@ -877,7 +943,7 @@ class TakeoverServer:
                     # Binary frames are server->client live screencast frames;
                     # never log raw payload bytes.
                     logger.debug("takeover ws(%s): ignoring unexpected client binary frame", hid)
-                    await conn.send(json.dumps({
+                    await conn.send(self._scrub_dumps(h, {
                         "type": "error",
                         "code": "unsupported_binary",
                         "message": "binary frames are reserved",
@@ -886,14 +952,14 @@ class TakeoverServer:
                 try:
                     msg = json.loads(raw)
                 except ValueError:
-                    await conn.send(json.dumps({
+                    await conn.send(self._scrub_dumps(h, {
                         "type": "error",
                         "code": "invalid_json",
                         "message": "expected JSON object",
                     }))
                     continue
                 if not isinstance(msg, dict) or not isinstance(msg.get("type"), str):
-                    await conn.send(json.dumps({
+                    await conn.send(self._scrub_dumps(h, {
                         "type": "error",
                         "code": "invalid_message",
                         "message": "message must be a JSON object with string type",
@@ -908,7 +974,7 @@ class TakeoverServer:
                 # this handoff is still pending. All future slices (taps, keys,
                 # vault) inherit this single check.
                 if not h.is_pending:
-                    await conn.send(json.dumps({
+                    await conn.send(self._scrub_dumps(h, {
                         "type": "error",
                         "code": "handoff_ended",
                         "state": h.state,
@@ -919,7 +985,7 @@ class TakeoverServer:
 
                 handler = self._ws_handlers.get(msg_type)
                 if handler is None:
-                    await conn.send(json.dumps({
+                    await conn.send(self._scrub_dumps(h, {
                         "type": "error",
                         "code": "unknown_type",
                         "message": f"unknown message type: {msg_type}",
@@ -965,7 +1031,10 @@ class TakeoverServer:
                 # anchor; this preserves popup hand-back semantics (F5).
                 final = None
                 if lv is not None and lv.target_id:
-                    final = {"url": lv.tab_url, "title": lv.tab_title}
+                    final = {
+                        "url": h.scrub_field(lv.tab_url),
+                        "title": h.scrub_field(lv.tab_title),
+                    }
                 await self._registry.hand_back(h.id, final=final)
 
         if lv is None:
@@ -973,10 +1042,10 @@ class TakeoverServer:
             return
         async with lv.finishing_inputs() as drained:
             if not drained:
-                await self._input_busy(conn)
+                await self._input_busy(h, conn)
                 return
             if not decline and not lv.confirm_undelivered_handback():
-                await conn.send(json.dumps({
+                await conn.send(self._scrub_dumps(h, {
                     "type": "error", "code": "undelivered_input",
                     "message": "Some input didn't reach the page — check it, then hand back again",
                 }))
@@ -984,19 +1053,19 @@ class TakeoverServer:
             # Keep admission frozen through the registry's final URL/title read.
             await finish()
 
-    @staticmethod
-    async def _input_busy(conn: ServerConnection) -> None:
-        await conn.send(json.dumps({
+    async def _input_busy(self, h: Handoff, conn: ServerConnection) -> None:
+        await conn.send(self._scrub_dumps(h, {
             "type": "error", "code": "input_busy",
             "message": "Still sending input; try again",
         }))
 
     async def _bound_input_view(
-        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection, *, require_binding: bool = False,
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection, *,
+        require_binding: bool = False, record_rejection: bool = True,
     ) -> HandoffLiveView | None:
         lv = self._live_views.get(h.id) if self._live_views is not None else None
         if lv is None:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error", "code": "live_view_unavailable",
                 "message": "live view is not active",
             }))
@@ -1006,9 +1075,9 @@ class TakeoverServer:
             not lv.matches_input_focus(target_id, focus_gen)
             or (require_binding and not lv.matches_binding(conn, msg.get("bindingId"), target_id, focus_gen))
         ):
-            if require_binding:
+            if require_binding and record_rejection:
                 lv.record_rejected_input(conn, msg.get("bindingId"))
-            await conn.send(json.dumps(stale_input_payload(
+            await conn.send(self._scrub_dumps(h, stale_input_payload(
                 target_id, focus_gen, msg.get("bindingId"), msg.get("requestId"),
             )))
             return None
@@ -1023,13 +1092,13 @@ class TakeoverServer:
         if lv.keyboard_needs_a_tap:
             # The last focus tap failed: "type into whatever is focused" would
             # mean the previously focused field. Ask for a tap instead.
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error", "code": "focus_failed", "requestId": msg.get("requestId"),
                 "message": "Couldn't focus that field; tap it again",
             }))
             return
         if not lv.request_binding(conn, msg["targetId"], msg["focusGen"], msg.get("requestId")):
-            await self._input_busy(conn)
+            await self._input_busy(h, conn)
 
     async def _on_ws_tap(
         self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
@@ -1047,7 +1116,7 @@ class TakeoverServer:
             or not isinstance(target_id, str)
             or not target_id
         ):
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_tap",
                 "message": "tap requires finite x, y, and non-empty targetId",
@@ -1061,7 +1130,7 @@ class TakeoverServer:
         if not lv.dispatch_tap(float(x), float(y), target_id, msg["focusGen"],
                                owner=conn, request_id=msg.get("requestId"),
                                verify_focus=msg.get("editable") is True):
-            await self._input_busy(conn)
+            await self._input_busy(h, conn)
 
     async def _on_ws_insert(
         self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
@@ -1073,7 +1142,7 @@ class TakeoverServer:
         """
         text = msg.get("text")
         if not isinstance(text, str) or not text:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_insert",
                 "message": "insert requires non-empty text",
@@ -1084,14 +1153,154 @@ class TakeoverServer:
             return
         if not lv.enqueue_insert(text, target_id=msg["targetId"], focus_gen=msg["focusGen"],
                                  binding_id=msg["bindingId"], owner=conn):
-            await self._input_busy(conn)
+            await self._input_busy(h, conn)
+
+    def _start_vault_task(self, h: Handoff, coro, *, fill: bool = False) -> None:
+        task = asyncio.create_task(coro)
+        tasks = self._vault_tasks.setdefault(h.id, set())
+        tasks.add(task)
+        if fill:
+            self._vault_fills[h.id] = task
+
+        def done(t: asyncio.Task) -> None:
+            tasks.discard(t)
+            if not tasks:
+                self._vault_tasks.pop(h.id, None)
+            if self._vault_fills.get(h.id) is t:
+                self._vault_fills.pop(h.id, None)
+            if not t.cancelled():
+                t.exception()  # retrieve; never log exception contents
+
+        task.add_done_callback(done)
+
+    async def _cancel_vault(self, hid: str) -> None:
+        tasks = list(self._vault_tasks.pop(hid, ()))
+        self._vault_fills.pop(hid, None)
+        self._vault_items.pop(hid, None)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _vault_status(self, h: Handoff, conn: ServerConnection, state: str, message: str) -> None:
+        if h.is_pending:
+            with contextlib.suppress(websockets.exceptions.ConnectionClosed):
+                await conn.send(self._scrub_dumps(h, {"type": "vault-status", "state": state, "message": message}))
+
+    async def _on_ws_vault_search(self, h: Handoff, msg: dict[str, Any], conn: ServerConnection) -> None:
+        query = msg.get("query", "")
+        if not isinstance(query, str):
+            await self._vault_status(h, conn, "error", "Search requires text")
+            return
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        domain = _domain_from_url(lv.tab_url) if lv is not None else ""
+        if msg.get("prefill") is True:
+            query = domain_keywords(lv.tab_url) if lv is not None else ""
+
+        async def search() -> None:
+            try:
+                items = await self._vault.search(query)
+                if h.is_pending:
+                    self._vault_items.setdefault(h.id, {}).update({i["name"]: i["fields"] for i in items})
+                    await conn.send(self._scrub_dumps(h, {"type": "vault-results", "items": items,
+                                               "domain": domain, "query": query}))
+            except VaultError as error:
+                await self._vault_status(h, conn, "error", str(error))
+            except Exception:  # noqa: BLE001 - stdout/errors may contain values
+                await self._vault_status(h, conn, "error", "Vault search failed")
+
+        self._start_vault_task(h, search())
+
+    async def _on_ws_vault_fill(self, h: Handoff, msg: dict[str, Any], conn: ServerConnection) -> None:
+        # Reject stale/non-owned bindings before creating ANY approval card.
+        # Nothing was accepted, so this must not raise #155's lost-input warning.
+        lv = await self._bound_input_view(
+            h, msg, conn, require_binding=True, record_rejection=False,
+        )
+        if lv is None:
+            await self._vault_status(h, conn, "error", "Focus moved; tap the field again")
+            return
+        if self._vault.binary is None:
+            await self._vault_status(h, conn, "error", MISSING_MESSAGE)
+            return
+        if h.id in self._vault_fills:
+            await self._vault_status(h, conn, "error", "A vault fill is already waiting")
+            return
+        item, field = msg.get("item"), msg.get("field")
+        if (not isinstance(item, str) or not isinstance(field, str)
+                or field not in self._vault_items.get(h.id, {}).get(item, [])):
+            await self._vault_status(h, conn, "error", "Choose a field from the vault results")
+            return
+        binding_id, target_id, focus_gen = msg["bindingId"], msg["targetId"], msg["focusGen"]
+        # No approval card while the focus tap is still queued/running, and no
+        # card for a tap that failed to focus the field.
+        if not await lv.wait_vault_binding(conn, binding_id, target_id, focus_gen):
+            await self._vault_status(h, conn, "error", "Focus moved; tap the field again")
+            return
+        if field == PASSWORD_FIELD and msg.get("confirmPlaintext") is not True:
+            # Type only, never the value: only a password input gets a
+            # direct fill; anything else needs the explicit plaintext warning.
+            focused_type = await lv.focused_field_type(target_id, focus_gen)
+            if focused_type != PASSWORD_FIELD:
+                await self._vault_status(h, conn, "confirm", PLAINTEXT_CONFIRM_MESSAGE)
+                return
+        domain = approval_domain(h, lv.tab_url)
+
+        def still_bound() -> bool:
+            return h.is_pending and lv.matches_binding(conn, binding_id, target_id, focus_gen)
+
+        async def fill() -> None:
+            value = bytearray()
+            text = ""
+            try:
+                if not still_bound():
+                    await self._vault_status(h, conn, "error", "Focus moved; tap the field again")
+                    return
+                await self._vault_status(h, conn, "waiting", "Waiting for your approval in Telegram…")
+                code, value = await self._vault.fill(item, field, domain)
+                if not still_bound():
+                    await self._vault_status(h, conn, "error", "Focus moved while waiting; tap the field and fill again")
+                    return
+                if code:
+                    status = exit_status(code, field)
+                    await self._vault_status(h, conn, status["state"], status["message"])
+                    return
+                if not value:
+                    await self._vault_status(h, conn, "error", "secretary returned no value")
+                    return
+                text = value.decode("utf-8")
+                value[:] = b"\0" * len(value)
+                # Keep the value on the handoff record (memory only, until the
+                # registry prunes it) so EVERY outgoing payload and page can
+                # be scrubbed, even after the live view is gone.
+                h.remember_sensitive_value(text)
+                receipt = asyncio.create_task(lv.insert_and_wait(
+                    text, target_id=target_id, focus_gen=focus_gen, binding_id=binding_id, owner=conn,
+                ))
+                text = ""
+                result = await receipt
+                if result == "filled":
+                    await self._vault_status(h, conn, "filled", f"Filled {field}")
+                else:
+                    message = ("Focus moved while waiting; tap the field and fill again" if result == "focus-moved"
+                               else "Some input didn't reach the page; check the field")
+                    await self._vault_status(h, conn, "error", message)
+            except VaultError as error:
+                await self._vault_status(h, conn, "error", str(error))
+            except Exception:  # noqa: BLE001 - no payload or diagnostic text leaks
+                await self._vault_status(h, conn, "error", "Vault fill failed")
+            finally:
+                text = ""
+                del text
+                value[:] = b"\0" * len(value)
+
+        self._start_vault_task(h, fill(), fill=True)
 
     async def _on_ws_key(
         self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
     ) -> None:
         key = msg.get("key")
         if not isinstance(key, str) or key not in KEY_WHITELIST:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_key",
                 "message": "key must be one of Backspace, Enter, Tab",
@@ -1099,7 +1308,7 @@ class TakeoverServer:
             return
         shift = msg.get("shift", False)
         if not isinstance(shift, bool):
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_key",
                 "message": "shift must be a boolean",
@@ -1110,14 +1319,14 @@ class TakeoverServer:
             return
         if not lv.enqueue_key(key, shift, target_id=msg["targetId"], focus_gen=msg["focusGen"],
                               binding_id=msg["bindingId"], owner=conn):
-            await self._input_busy(conn)
+            await self._input_busy(h, conn)
 
     async def _on_ws_switch(
         self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
     ) -> None:
         target_id = msg.get("targetId")
         if not isinstance(target_id, str) or not target_id:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_target",
                 "message": "switch requires a non-empty targetId",
@@ -1125,7 +1334,7 @@ class TakeoverServer:
             return
         lv = self._live_views.get(h.id) if self._live_views is not None else None
         if lv is None:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "live_view_unavailable",
                 "message": "live view is not active",
@@ -1134,7 +1343,7 @@ class TakeoverServer:
         try:
             await lv.switch_to_session_tab(target_id)
         except ValueError as exc:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_target",
                 "message": str(exc),
@@ -1143,7 +1352,7 @@ class TakeoverServer:
             logger.debug(
                 "takeover ws(%s): switch failed (%s)", h.id, type(exc).__name__,
             )
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "switch_failed",
                 "message": "could not switch tab",
@@ -1156,7 +1365,7 @@ class TakeoverServer:
         try:
             url = normalize_navigation_url(raw_url if isinstance(raw_url, str) else "")
         except ValueError as exc:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_url",
                 "message": str(exc),
@@ -1164,7 +1373,7 @@ class TakeoverServer:
             return
         lv = self._live_views.get(h.id) if self._live_views is not None else None
         if lv is None:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "live_view_unavailable",
                 "message": "live view is not active",
@@ -1176,7 +1385,7 @@ class TakeoverServer:
             logger.debug(
                 "takeover ws(%s): navigate failed (%s)", h.id, type(exc).__name__,
             )
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "navigate_failed",
                 "message": "could not navigate tab",
@@ -1189,21 +1398,21 @@ class TakeoverServer:
         target_id = msg.get("targetId")
         dialog_id = msg.get("dialogId")
         if not isinstance(accept, bool):
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_dialog_answer",
                 "message": "dialog-answer requires boolean accept",
             }))
             return
         if not isinstance(target_id, str) or not target_id:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_dialog_answer",
                 "message": "dialog-answer requires the dialog's targetId",
             }))
             return
         if not isinstance(dialog_id, str) or not dialog_id:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_dialog_answer",
                 "message": "dialog-answer requires the dialog's dialogId",
@@ -1211,7 +1420,7 @@ class TakeoverServer:
             return
         prompt_text = msg.get("promptText")
         if prompt_text is not None and not isinstance(prompt_text, str):
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "invalid_dialog_answer",
                 "message": "promptText must be a string",
@@ -1219,7 +1428,7 @@ class TakeoverServer:
             return
         lv = self._live_views.get(h.id) if self._live_views is not None else None
         if lv is None:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "live_view_unavailable",
                 "message": "live view is not active",
@@ -1233,7 +1442,7 @@ class TakeoverServer:
                 prompt_text=prompt_text,
             )
         except ValueError as exc:
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "stale_dialog",
                 "message": str(exc),
@@ -1242,7 +1451,7 @@ class TakeoverServer:
             logger.debug(
                 "takeover ws(%s): dialog-answer failed (%s)", h.id, type(exc).__name__,
             )
-            await conn.send(json.dumps({
+            await conn.send(self._scrub_dumps(h, {
                 "type": "error",
                 "code": "dialog_answer_failed",
                 "message": "could not answer dialog",
@@ -1250,13 +1459,22 @@ class TakeoverServer:
 
     async def _on_handoff_state_change(self, h: Handoff) -> None:
         """Stop live screencast, broadcast final state, and close all sockets for ``h``."""
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is not None:
+            # Freeze admission and purge not-yet-sent vault values *before*
+            # awaiting the fill task; the FIFO must never land one after this.
+            lv.freeze_inputs()
+            lv.drop_queued_vault_actions()
+        await self._cancel_vault(h.id)
+        # Build the final state while the live view still holds the exact
+        # values it must scrub; stopping the view drops them.
+        payload = self._scrub_dumps(h, self._state_message(h))
         if self._live_views is not None:
             with contextlib.suppress(Exception):
                 await self._live_views.stop(h.id)
         conns = list(self._sockets.get(h.id, ()))
         if not conns:
             return
-        payload = json.dumps(self._state_message(h))
         for conn in conns:
             with contextlib.suppress(Exception):
                 await conn.send(payload)

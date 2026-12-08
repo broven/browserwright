@@ -23,8 +23,10 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import re as _re
 import secrets
 import time
+import urllib.parse
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -56,6 +58,54 @@ ReadFrontTabFn = Callable[[str], Awaitable[dict[str, str]]]
 HandoffHook = Callable[["Handoff"], Any]
 
 
+#: Top-level message fields that are daemon-made protocol, kept verbatim only
+#: when their value is from a fixed vocabulary (or a number/bool). Everything
+#: else, and everything nested, is scrubbed: a key name says nothing about
+#: where nested data came from (an editable's `type` is page data).
+_MESSAGE_TYPES = frozenset({
+    "binding", "dialog", "dialog-closed", "editables", "error", "frame",
+    "state", "stream", "tab", "tabs", "vault-results", "vault-status",
+})
+_PROTOCOL_ENUMS: dict[str, frozenset[str]] = {
+    "type": _MESSAGE_TYPES,
+    "state": frozenset({
+        "pending", "handed_back", "declined", "expired", "cancelled",
+        # vault-status states
+        "waiting", "pending-approval", "filled", "error", "confirm",
+    }),
+    "dialogType": frozenset({"alert", "confirm", "prompt", "beforeunload"}),
+}
+#: Protocol enums that only apply to one message type.
+_TYPED_ENUMS: dict[tuple[str, str], frozenset[str]] = {
+    ("stream", "reason"): frozenset({"hidden"}),
+}
+#: Daemon-made identifiers / numbers at the top level of a message.
+_PROTOCOL_IDS = frozenset({
+    "id", "code", "targetId", "dialogId", "bindingId", "requestId", "focusGen",
+    "gen", "seq", "created", "guard_id", "active", "session_id", "expires_at",
+    "timeout_s",
+})
+_ID_RE = _re.compile(r"[A-Za-z0-9_.:-]{1,80}")
+#: Backend-provided ids nested inside a message's list items:
+#: (message type, list key, item field). Kept when id-shaped; the client
+#: echoes them back to route actions (e.g. the tab switcher's targetId).
+_NESTED_IDS = frozenset({("tabs", "tabs", "targetId")})
+
+
+def _is_protocol_value(msg_type: Any, key: str, value: Any) -> bool:
+    if value is None or isinstance(value, (bool, int, float)):
+        return key in _PROTOCOL_ENUMS or key in _PROTOCOL_IDS or (msg_type, key) in _TYPED_ENUMS
+    if not isinstance(value, str):
+        return False
+    if key in _PROTOCOL_ENUMS:
+        return value in _PROTOCOL_ENUMS[key]
+    if (msg_type, key) in _TYPED_ENUMS:
+        return value in _TYPED_ENUMS[(msg_type, key)]
+    if key in _PROTOCOL_IDS:
+        return bool(_ID_RE.fullmatch(value))
+    return False
+
+
 @dataclass
 class Handoff:
     """One handoff record in daemon memory."""
@@ -70,6 +120,19 @@ class Handoff:
     state: str = STATE_PENDING
     ended_at: float | None = None
     final: dict[str, str] | None = None
+    # Exact vault values filled during this handoff, in memory only, dropped
+    # with this record when the registry prunes it. Outgoing payloads and pages
+    # replace any field that contains one (raw or URL-decoded).
+    sensitive_values: list[str] = field(default_factory=list, repr=False, compare=False)
+    # Values filled during *other* retained handoffs of this session (a page
+    # can still echo them). Read live from the registry, so they stop being
+    # scrubbed-for exactly when those records are pruned — never copied.
+    _session_values: Callable[[], list[str]] | None = field(default=None, repr=False, compare=False)
+    # Snapshot of the *own* filled values of earlier retained handoffs of the
+    # session at creation: owned by this record and dropped with it, so a
+    # still-pending later handoff never re-emits a value it already knew
+    # (and only own values are copied, so nothing chains across records).
+    inherited_values: list[str] = field(default_factory=list, repr=False, compare=False)
     _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     _timer: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
     _handback_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
@@ -88,6 +151,82 @@ class Handoff:
     def age_s(self, now: float | None = None) -> float:
         t = time.time() if now is None else now
         return max(0.0, t - self.created_at)
+
+    def remember_sensitive_value(self, value: str) -> None:
+        if value and value not in self.sensitive_values:
+            self.sensitive_values.append(value)
+
+    def _all_sensitive(self) -> list[str]:
+        values = list(self.sensitive_values) + list(self.inherited_values)
+        if self._session_values is not None:
+            values.extend(self._session_values())
+        return values
+
+    def _contains_sensitive(self, text: str) -> bool:
+        values = self._all_sensitive()
+        if not values:
+            return False
+        variants = (text, urllib.parse.unquote(text), urllib.parse.unquote_plus(text))
+        return any(value in seen for value in values for seen in variants)
+
+    def _redacted_field(self, text: str) -> str:
+        try:
+            parts = urllib.parse.urlsplit(text)
+        except ValueError:
+            return "•••"
+        # Keep the origin only when the value isn't in it (userinfo, host).
+        origin = f"{parts.scheme}://{parts.netloc}"
+        if (parts.scheme in ("http", "https") and parts.netloc
+                and not self._contains_sensitive(origin)):
+            return f"{parts.scheme}://{parts.netloc}/•••"
+        return "•••"
+
+    def scrub_field(self, value: Any) -> Any:
+        """Replace a whole field that carries a filled value (raw or decoded)."""
+        if not isinstance(value, str) or not value:
+            return value
+        return self._redacted_field(value) if self._contains_sensitive(value) else value
+
+    def has_sensitive(self) -> bool:
+        """Whether anything (own, snapshot or live session values) must be scrubbed."""
+        return bool(self._all_sensitive())
+
+    def scrub_payload(self, value: Any) -> Any:
+        """Recursively scrub one outgoing payload (ws text or HTTP JSON).
+
+        Protocol fields are never rewritten: they are daemon-made, never carry
+        page text, and a value that happens to equal one ('pending') must not
+        change the protocol.
+        """
+        return self._scrub(value, top=True)
+
+    def _scrub_item(self, msg_type: Any, list_key: str, item: Any) -> Any:
+        if not isinstance(item, dict):
+            return self._scrub(item, top=False)
+        return {
+            f: (v if (msg_type, list_key, f) in _NESTED_IDS and isinstance(v, str)
+                and _ID_RE.fullmatch(v) else self._scrub(v, top=False))
+            for f, v in item.items()
+        }
+
+    def _scrub(self, value: Any, *, top: bool) -> Any:
+        if isinstance(value, str):
+            return self.scrub_field(value)
+        if isinstance(value, dict):
+            msg_type = value.get("type") if top else None
+            out: dict[str, Any] = {}
+            for key, item in value.items():
+                if top and _is_protocol_value(msg_type, key, item):
+                    out[key] = item  # fixed vocabulary / daemon id: never page text
+                elif top and isinstance(item, list) and any(
+                        (msg_type, key, f) in _NESTED_IDS for f in ("targetId",)):
+                    out[key] = [self._scrub_item(msg_type, key, x) for x in item]
+                else:
+                    out[key] = self._scrub(item, top=False)
+            return out
+        if isinstance(value, (list, tuple)):
+            return [self._scrub(item, top=False) for item in value]
+        return value
 
     def to_dict(self, *, base_url: str | None = None, now: float | None = None) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -285,6 +424,16 @@ class HandoffRegistry:
             timeout_s=timeout,
             state=STATE_PENDING,
         )
+        # A page can still echo a value filled during an earlier handoff of
+        # this session: scrub for it while that record is retained.
+        h.inherited_values = [
+            v for r in self._by_id.values() if r.session_id == session_id
+            for v in r.sensitive_values
+        ]
+        h._session_values = lambda sid=session_id, me=h: [
+            v for r in self._by_id.values()
+            if r.session_id == sid and r is not me for v in r.sensitive_values
+        ]
         self._by_id[hid] = h
         self._pending_by_session[session_id] = hid
         gen = self._bump_gen(session_id)
@@ -337,7 +486,9 @@ class HandoffRegistry:
                     )
             if not h.is_pending:
                 return h
-            self._finish(h, STATE_HANDED_BACK, final=resolved)
+            # The final URL/title goes back to the agent (`handoff wait`) and
+            # to pages: never with a vault value the page echoed into them.
+            self._finish(h, STATE_HANDED_BACK, final=h.scrub_payload(resolved))
             return h
 
     def decline(self, handoff_id: str) -> Handoff | None:

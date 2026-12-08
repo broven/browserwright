@@ -104,6 +104,9 @@ def test_install_force_without_flags_carries_the_installed_serve_args(
                         lambda: "/opt/bw/bin/browserwright-daemon")
     monkeypatch.setattr(launchagent, "LOG_DIR", str(tmp_path / "logs"))
     monkeypatch.setattr(launchagent, "launchctl", lambda *a: (0, "", ""))
+    # Keep the expected argv hermetic: discovery otherwise finds the machine's
+    # real approved-secret and adds its path.
+    monkeypatch.setattr(launchagent, "resolve_secretary_bin", lambda explicit=None: None)
 
     first = launchagent.install(extension_port=None, facade_host="100.72.20.32",
                                 facade_port=None, force=True)

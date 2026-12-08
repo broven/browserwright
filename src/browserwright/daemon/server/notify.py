@@ -120,7 +120,9 @@ class BarkNotifier:
             return
 
         payload = {
-            "title": handoff.reason,
+            # Scrubbed: the reason can echo a value filled in an earlier
+            # handoff of this session (e.g. a copied page title).
+            "title": handoff.scrub_field(handoff.reason),
             "body": f"browserwright session {handoff.session_name} needs you",
             "url": url,
             "group": BARK_GROUP,

@@ -11,8 +11,8 @@ import websockets
 from .test_takeover_keyboard_unit import receive, takeover
 
 
-async def tap_binding(ws, context, request_id, x=10):
-    await ws.send(json.dumps({"type": "tap", "x": x, "y": 10,
+async def tap_binding(ws, context, request_id, x=10, *, editable=False):
+    await ws.send(json.dumps({"type": "tap", "x": x, "y": 10, "editable": editable,
         "requestId": request_id, "targetId": context["targetId"], "focusGen": context["focusGen"]}))
     reply = await receive(ws, lambda msg: msg.get("type") == "binding" and msg.get("requestId") == request_id)
     return {"targetId": reply["targetId"], "focusGen": reply["focusGen"], "bindingId": reply["bindingId"]}
@@ -458,10 +458,10 @@ async def test_slow_focus_watch_cannot_stale_the_membership_that_authorises_the_
         binding = await editable_tap(ws, context, 121, x=10)
         send_real = page.send
 
-        async def slow_focus_check(method, params=None, *, timeout=10):
+        async def slow_focus_check(method, params=None, *, timeout=10, guard=None):
             if method == "Runtime.evaluate" and "const a = w.deep()" in (params or {}).get("expression", ""):
                 await asyncio.sleep(0.4)   # longer than the 300 ms membership budget
-            return await send_real(method, params, timeout=timeout)
+            return await send_real(method, params, timeout=timeout, guard=guard)
 
         page.send = slow_focus_check
         live._input_member_cache = None
@@ -472,3 +472,31 @@ async def test_slow_focus_watch_cannot_stale_the_membership_that_authorises_the_
                 break
             await asyncio.sleep(0.05)
         assert page.delivered == ["a", "b", "c"]
+
+
+async def test_handoff_ending_during_the_focus_watch_sends_no_typed_text():
+    async with takeover() as (_server, registry, handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        binding = await editable_tap(ws, context, 141, x=10)
+        send_real = page.send
+        gate = asyncio.Event()
+
+        attempts = []
+
+        async def slow_check(method, params=None, *, timeout=10, **kw):
+            if method == "Input.insertText":
+                attempts.append(method)   # reaching the channel at all is the failure
+            if method == "Runtime.evaluate" and "const a = w.deep()" in (params or {}).get("expression", ""):
+                await gate.wait()
+            return await send_real(method, params, timeout=timeout, **kw)
+
+        page.send = slow_check
+        await ws.send(json.dumps({"type": "insert", "text": "late", **binding}))
+        await asyncio.sleep(0.1)
+        # The handoff stops being pending while the check is in flight (as seen
+        # by the worker), without the teardown that would also stop the worker.
+        _server.live_views.get(handoff.id)._still_pending = lambda: False
+        gate.set()
+        await asyncio.sleep(0.2)
+        assert page.delivered == []
+        assert attempts == [], "an insert was attempted after the handoff ended"

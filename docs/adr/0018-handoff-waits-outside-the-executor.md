@@ -530,6 +530,138 @@ we stopped here; an oracle reviewed that decision. Vault fills (#157) add
 their own guards on top: no fill on an unverified (Keyboard) binding, and a
 plaintext confirmation before a password goes into a non-password field.
 
+### 4g. Vault fill on the takeover page via secretary (#157, slice 6)
+
+The takeover page's **Vault** panel searches the local secretary catalog and
+fills one field of the currently focused remote field. Everything rides the
+same pending gate and the same `PageChannel`; no backend branching (ADR-0003).
+
+- **Catalog only, never values.** `approved-secret list --json` returns
+  `{items:[{name,description,fields,created_at}]}`; searching is a
+  case-insensitive substring over name + description. The daemon stores only
+  the returned field *names* per handoff, to validate a later fill request.
+- **Binary resolution.** `approved-secret` is resolved to an absolute path from
+  config `secretary_bin` or `BD_SECRETARY_BIN` (strict: an explicit but missing
+  path fails closed), else `PATH`, else `~/.local/bin/approved-secret`. The
+  last fallback keeps it working under a LaunchAgent/systemd PATH that omits
+  `~/.local/bin`. `browserwright-daemon install` stores an absolute path in the
+  service argv when one is configured or found (and `install --force` without
+  the flag carries it, like the takeover flags); when nothing is found it
+  stores nothing and the runtime falls back to `PATH` plus `~/.local/bin`.
+  Missing → the Vault panel says
+  "secretary (approved-secret) isn't installed or configured on this machine";
+  the rest of the page is unaffected.
+- **Fixed exec cwd.** Every `exec` runs with cwd = the daemon state dir
+  (`BS_HOME`, default `~/.browserwright`). Secretary keys grants by
+  (caller, client, repo, item, field), where repo is the caller's cwd git
+  origin or `local:<path>`; a fixed directory makes grants reusable regardless
+  of how the daemon was started. The child inherits the daemon's HOME /
+  XDG_CONFIG_HOME; no new secretary client is registered.
+- **Constant argv.** For an item/field/site the argv is exactly
+  `<abs approved-secret> exec --reason "browserwright handoff: fill
+  <item>.<field> into <domain>" --item "<item>"
+  <field>=BROWSERWRIGHT_VAULT_VALUE -- <sys.executable> -I -m
+  browserwright.daemon.vault_child`. It never contains the value, a socket
+  path, or a per-fill token: secretary notifies the Owner with the full argv
+  the first time a given command runs against an item, so an argv that changed
+  every fill would ping the phone on every fill. The alias must avoid
+  secretary's reserved prefixes (`BW_`, `SECRETARY_`, `SENV_`, `WMILL_`,
+  `FNOX_`, `MISE_`, `APPROVED_SECRET_`) and its `PATH`/`HOME`-style reserved
+  names.
+- **Value channel = stdin + one-shot Unix socket.** The daemon creates a
+  private 0700 directory under `XDG_RUNTIME_DIR` (fallback: the state dir) with
+  a Unix listener at a random name, and mints a random token. It writes
+  `"<socket path>\t<token>\n"` to `approved-secret`'s **stdin** and closes it.
+  (Stdin is the only inherited descriptor: the secretary wrapper uses
+  `/usr/bin/env -i` and Bun's spawn keeps 0/1/2 only; arbitrary extra fds and
+  custom env vars do not reach the child.) `vault_child` reads the injected
+  value from `BROWSERWRIGHT_VAULT_VALUE`, connects, sends
+  `token + "\n" + value`, and exits. The daemon accepts exactly one connection
+  with the matching token, rejects wrong-token and later connections without
+  reading further, holds the value in memory, closes and unlinks the listener
+  and directory, then inserts through #155's FIFO insert path. On the fill
+  deadline the daemon cancels every registered connection task, closes every
+  writer, closes the listener, then removes the directory, in that order and
+  without waiting for the peer. The connection callback registers its task and
+  writer as its first statements, before any await; a callback accepted at the
+  deadline sees the closed flag and closes without reading. A timeout (exec's
+  ~100 s + slack) therefore cannot be extended by an open client.
+- **One exec per tap, no auto-retry.** A fill tap starts exactly one `exec`
+  (a running fill blocks a second). States shown on the page: `waiting`
+  ("Waiting for your approval in Telegram…"), `pending-approval` on exit 75
+  (approve the latest card with a time window, then tap **Retry**; Retry is a
+  new user tap and starts a new exec — secretary creates a new card per run,
+  so the daemon never loops), `filled`, and `error` naming the exit code.
+  stdout/stderr are captured but never parsed, logged, or shown (they may echo
+  the value); only the exit code is logged.
+- **Binding contract.** A fill carries the requesting viewer's current #155
+  `bindingId`/`targetId`/`focusGen`. Stale or non-owned requests are rejected
+  *before* any exec/card. The fill waits for that binding's focus tap to
+  finish with a `match` verdict; a Keyboard-only binding (no tap coordinates)
+  and a mismatch/unknown verdict get no exec and no card, only a note asking
+  the user to tap the field. A failed tap rejects without a card. If the
+  binding goes stale while exec waits, the value is discarded without
+  insertion and the page says "Focus moved while waiting; tap the field and
+  fill again". A failed insert sets #155's undelivered flag (the next
+  Hand back is refused once with that notice).
+- **Final focus proof.** A binding stores the viewport coordinates of its
+  accepted tap. Immediately before the FIFO's `Input.insertText`, a vault
+  insert re-runs #155's `FOCUS_CHECK_JS` for those coordinates: if focus moved
+  to another field (Tab, a page script) while approval was pending, the value
+  is discarded and the same "tap the field and fill again" message is shown.
+- **Plaintext confirmation.** "Fill password" runs directly only when the
+  focused element is `input[type=password]` (checked by reading the `type`
+  attribute only, never the value). Any other focused field shows
+  "This field will show the password in plain text. Fill anyway?" and
+  nothing runs until the user taps **Fill anyway** (the retried `vault-fill`
+  carries `confirmPlaintext: true`). Unknown/cross-origin focus is treated as
+  a non-password field.
+- **No insertion after handoff end.** The FIFO worker checks that the handoff
+  is still pending immediately before every insert (typed text and vault
+  values), and the transport re-checks at the wire. `PageChannel.send` takes an
+  optional `guard`; both adapters call it synchronously as the very last step
+  before the socket/relay write, with no await after it, and raise instead of
+  writing when it returns False. Inserts pass
+  `guard=lambda: handoff is pending and binding is current`. The state-change
+  hook freezes input admission, purges queued vault inserts (resolving their
+  fill receipt), and only then awaits cancellation of the exec task; the live
+  view's stop drains any remaining queue.
+- **Metadata echo scrubbing.** A page can copy a field's value into its title
+  or URL (hash), and those strings appear in outgoing takeover messages/pages.
+  The exact filled values live on the **Handoff record** (daemon memory only,
+  dropped when the registry prunes the handoff). One scratch function runs at
+  the send boundary on every ws text payload (tab, tabs, state, final,
+  editables, dialog, all of them) and every HTTP page (pending list, handoff
+  page, ended page, `/api/handoffs`). A field is replaced whole when it
+  contains a value raw, after `urllib.parse.unquote`, or after
+  `unquote_plus`: a URL becomes its origin plus `/•••`, any other string
+  becomes `•••`. Matching therefore covers `encodeURIComponent` and form
+  encoding of values containing `/`, `!`, spaces and `+`. A viewer that
+  reconnects during hand-back gets the same scrubbed `state`. This does not
+  depend on the live view. Typed text is not covered by this scrub (out of
+  scope for #157) and has the same page-echo exposure.
+- **Endpoints only while pending.** `{"type":"vault-search","query"}` →
+  `{"type":"vault-results","items":[…]}` and
+  `{"type":"vault-fill","item","field"}` → `{"type":"vault-status","state",…}`
+  are ws messages, so they inherit the central pending gate. Ending the
+  handoff cancels running search/fill tasks and kills the exact process group
+  the daemon started (no later insertion). One fill at a time per handoff.
+- **Search pre-fill and field choice.** Opening the panel searches keywords
+  derived from the shown tab's domain (registrable label without TLD/`www`;
+  e.g. `accounts.google.com` → `google`, `github.com` → `github`); the user can
+  edit the query. Items offer their field names; `username` and
+  `password` are highlighted. A fill goes into whatever remote
+  field the last tap focused — no URL/site check, per spec.
+- **Panel text.** The panel shows the current domain prominently and: "Approvals
+  aren't tied to this site: an approved item can be filled on any site during
+  its approval window." Grants are keyed by item/field/caller, not domain; the
+  domain in the reason is text only.
+- **Secrecy scope (Q29).** The daemon's memory does see the plaintext (it must
+  call `Input.insertText`); the guarantee is that the value never enters the
+  chat, any log record, or any file — including the child's stdout/stderr and
+  the takeover state/runtime/cache dirs. Logging is message types and exit
+  codes only.
+
 ## Consequences
 
 - Agents never wedge the executor waiting for a human and never lose `state`
