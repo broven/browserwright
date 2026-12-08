@@ -458,10 +458,10 @@ async def test_slow_focus_watch_cannot_stale_the_membership_that_authorises_the_
         binding = await editable_tap(ws, context, 121, x=10)
         send_real = page.send
 
-        async def slow_focus_check(method, params=None, *, timeout=10):
+        async def slow_focus_check(method, params=None, *, timeout=10, guard=None):
             if method == "Runtime.evaluate" and "const a = w.deep()" in (params or {}).get("expression", ""):
                 await asyncio.sleep(0.4)   # longer than the 300 ms membership budget
-            return await send_real(method, params, timeout=timeout)
+            return await send_real(method, params, timeout=timeout, guard=guard)
 
         page.send = slow_focus_check
         live._input_member_cache = None
