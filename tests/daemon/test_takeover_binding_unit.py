@@ -472,3 +472,24 @@ async def test_slow_focus_watch_cannot_stale_the_membership_that_authorises_the_
                 break
             await asyncio.sleep(0.05)
         assert page.delivered == ["a", "b", "c"]
+
+
+async def test_handoff_ending_during_the_focus_watch_sends_no_typed_text():
+    async with takeover() as (_server, registry, handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        binding = await editable_tap(ws, context, 141, x=10)
+        send_real = page.send
+        gate = asyncio.Event()
+
+        async def slow_check(method, params=None, *, timeout=10, **kw):
+            if method == "Runtime.evaluate" and "const a = w.deep()" in (params or {}).get("expression", ""):
+                await gate.wait()
+            return await send_real(method, params, timeout=timeout, **kw)
+
+        page.send = slow_check
+        await ws.send(json.dumps({"type": "insert", "text": "late", **binding}))
+        await asyncio.sleep(0.1)
+        registry.cancel(handoff.id)   # the handoff ends while the check is in flight
+        gate.set()
+        await asyncio.sleep(0.2)
+        assert page.delivered == []

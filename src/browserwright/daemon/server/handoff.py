@@ -104,13 +104,14 @@ class Handoff:
         variants = (text, urllib.parse.unquote(text), urllib.parse.unquote_plus(text))
         return any(value in seen for value in self.sensitive_values for seen in variants)
 
-    @staticmethod
-    def _redacted_field(text: str) -> str:
+    def _redacted_field(self, text: str) -> str:
         try:
             parts = urllib.parse.urlsplit(text)
         except ValueError:
             return "•••"
-        if parts.scheme in ("http", "https") and parts.netloc:
+        # Keep the origin only when the value isn't in it (userinfo, host).
+        if (parts.scheme in ("http", "https") and parts.netloc
+                and not self._contains_sensitive(parts.netloc)):
             return f"{parts.scheme}://{parts.netloc}/•••"
         return "•••"
 
@@ -326,6 +327,12 @@ class HandoffRegistry:
             timeout_s=timeout,
             state=STATE_PENDING,
         )
+        # A page can still echo a value filled during an earlier handoff of
+        # this session; keep scrubbing it while those records are retained.
+        for earlier in self._by_id.values():
+            if earlier.session_id == session_id:
+                for value in earlier.sensitive_values:
+                    h.remember_sensitive_value(value)
         self._by_id[hid] = h
         self._pending_by_session[session_id] = hid
         gen = self._bump_gen(session_id)
@@ -378,7 +385,9 @@ class HandoffRegistry:
                     )
             if not h.is_pending:
                 return h
-            self._finish(h, STATE_HANDED_BACK, final=resolved)
+            # The final URL/title goes back to the agent (`handoff wait`) and
+            # to pages: never with a vault value the page echoed into them.
+            self._finish(h, STATE_HANDED_BACK, final=h.scrub_payload(resolved))
             return h
 
     def decline(self, handoff_id: str) -> Handoff | None:

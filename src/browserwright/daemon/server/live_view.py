@@ -1364,6 +1364,8 @@ class HandoffLiveView:
                                 self._current_binding = None
                             self._focus_moved(action)
                             continue
+                        if not self._still_pending():
+                            raise _HandoffEnded
                         if await self._input_member_is_current(action):
                             await action.channel.send(
                                 "Input.insertText", {"text": action.args[0]}, timeout=10.0,

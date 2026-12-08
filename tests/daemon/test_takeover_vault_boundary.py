@@ -137,3 +137,80 @@ async def test_takeover_scrubs_ws_and_http_from_the_handoff_record():
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server.port}") as client:
             ended = (await client.get(f"/h/{handoff.id}")).text
         assert VALUE not in ended and encoded not in ended
+
+
+def test_extension_guard_and_write_happen_in_one_step():
+    """No other task may run between the guard and the actual write."""
+    state = {"value": "pending"}
+    writes = []
+
+    class Conn:
+        async def send(self, frame):
+            # The write itself (websockets writes text frames synchronously).
+            writes.append((json.loads(frame)["method"], state["value"]))
+
+    async def scenario():
+        ext = SimpleNamespace(conn=Conn(), pending={}, pending_meta={},
+                              hello_received=asyncio.Event())
+        relay = object.__new__(RelayServer)
+        relay._next_cmd_id = 1
+        body = {"type": "command", "method": "Input.insertText", "params": {"text": "x"}}
+
+        def guard():
+            ok = state["value"] == "pending"
+            # Whatever runs next on the loop ends the handoff.
+            asyncio.get_running_loop().call_soon(state.__setitem__, "value", "cancelled")
+            return ok
+
+        with pytest.raises(asyncio.TimeoutError):
+            await relay._request(ext, body, timeout=0.05, guard=guard)
+
+    asyncio.run(scenario())
+    assert writes == [("Input.insertText", "pending")], writes
+
+
+def test_url_with_the_value_in_userinfo_or_host_is_fully_redacted():
+    h = _handoff()
+    h.remember_sensitive_value("hunter2secret")
+    secret = "hunter2secret"
+    assert h.scrub_field("https://user:" + secret + "@example.test/x") == "•••"
+    assert h.scrub_field("https://hunter2secret.example.test/x") == "•••"
+    assert h.scrub_field("https://example.test/?q=hunter2secret") == "https://example.test/•••"
+
+
+def test_handback_final_from_the_front_tab_is_scrubbed():
+    from browserwright.daemon.server.handoff import HandoffRegistry
+
+    async def front(_sid):
+        return {"url": "https://example.test/#hunter2secret", "title": "hi hunter2secret"}
+
+    async def scenario():
+        reg = HandoffRegistry(read_front_tab=front)
+        h, _c, _g = reg.start("s", "n", "r", timeout_s=60)
+        h.remember_sensitive_value("hunter2secret")
+        done = await reg.hand_back(h.id)
+        await reg.aclose()
+        return done.final
+
+    final = asyncio.run(scenario())
+    assert "hunter2secret" not in json.dumps(final), final
+
+
+def test_next_handoff_of_the_session_keeps_scrubbing_earlier_values():
+    from browserwright.daemon.server.handoff import HandoffRegistry
+
+    async def scenario():
+        reg = HandoffRegistry()
+        first, _c, _g = reg.start("s", "n", "r1", timeout_s=60)
+        first.remember_sensitive_value("hunter2secret")
+        reg.cancel(first.id)
+        second, _c, _g = reg.start("s", "n", "r2", timeout_s=60)
+        out = second.scrub_field("title hunter2secret")
+        other, _c, _g = reg.start("other-session", "n", "r3", timeout_s=60)
+        untouched = other.scrub_field("title hunter2secret")
+        await reg.aclose()
+        return out, untouched
+
+    out, untouched = asyncio.run(scenario())
+    assert out == "•••"
+    assert untouched == "title hunter2secret"

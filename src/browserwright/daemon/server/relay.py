@@ -1275,9 +1275,11 @@ class RelayServer:
             remaining = max(0.0, deadline - loop.time())
             if guard is not None and not guard():
                 raise RuntimeError("send guard rejected")
-            await asyncio.wait_for(
-                replacement.conn.send(json.dumps(retry_body)),
-                timeout=remaining)
+            # Awaited inline (not via wait_for, which runs it as another Task):
+            # websockets writes a text frame before its first await, so no
+            # other task can run between the guard and the write.
+            async with asyncio.timeout(remaining):
+                await replacement.conn.send(json.dumps(retry_body))
             remaining = max(0.0, deadline - loop.time())
             return await asyncio.wait_for(retry_fut, timeout=remaining)
         finally:
@@ -1302,8 +1304,9 @@ class RelayServer:
             # between this check and `conn.send`.
             if guard is not None and not guard():
                 raise RuntimeError("send guard rejected")
-            await asyncio.wait_for(
-                ext.conn.send(json.dumps(body)), timeout=remaining)
+            # Inline await, see _retry_request_on_replacement.
+            async with asyncio.timeout(remaining):
+                await ext.conn.send(json.dumps(body))
             remaining = max(0.0, deadline - loop.time())
             return await asyncio.wait_for(fut, timeout=remaining)
         except asyncio.TimeoutError:
