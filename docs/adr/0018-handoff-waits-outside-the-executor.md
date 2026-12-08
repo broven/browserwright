@@ -544,9 +544,11 @@ same pending gate and the same `PageChannel`; no backend branching (ADR-0003).
   config `secretary_bin` or `BD_SECRETARY_BIN` (strict: an explicit but missing
   path fails closed), else `PATH`, else `~/.local/bin/approved-secret`. The
   last fallback keeps it working under a LaunchAgent/systemd PATH that omits
-  `~/.local/bin`. `browserwright-daemon install --secretary-bin PATH` stores an
-  absolute path in the service argv (and `install --force` without the flag
-  carries it, like the takeover flags). Missing → the Vault panel says
+  `~/.local/bin`. `browserwright-daemon install` stores an absolute path in the
+  service argv when one is configured or found (and `install --force` without
+  the flag carries it, like the takeover flags); when nothing is found it
+  stores nothing and the runtime falls back to `PATH` plus `~/.local/bin`.
+  Missing → the Vault panel says
   "secretary (approved-secret) isn't installed or configured on this machine";
   the rest of the page is unaffected.
 - **Fixed exec cwd.** Every `exec` runs with cwd = the daemon state dir
@@ -577,8 +579,10 @@ same pending gate and the same `PageChannel`; no backend branching (ADR-0003).
   `token + "\n" + value`, and exits. The daemon accepts exactly one connection
   with the matching token, rejects wrong-token and later connections without
   reading further, holds the value in memory, closes and unlinks the listener
-  and directory, then inserts through #155's FIFO insert path. A timeout
-  (exec's ~100 s + slack) cleans everything up.
+  and directory, then inserts through #155's FIFO insert path. On the fill
+  deadline the daemon cancels the connection tasks, closes the listener and
+  removes the directory in that order, without waiting for the peer; a timeout
+  (exec's ~100 s + slack) therefore cannot be extended by an open client.
 - **One exec per tap, no auto-retry.** A fill tap starts exactly one `exec`
   (a running fill blocks a second). States shown on the page: `waiting`
   ("Waiting for your approval in Telegram…"), `pending-approval` on exit 75
@@ -589,10 +593,31 @@ same pending gate and the same `PageChannel`; no backend branching (ADR-0003).
   the value); only the exit code is logged.
 - **Binding contract.** A fill carries the requesting viewer's current #155
   `bindingId`/`targetId`/`focusGen`. Stale or non-owned requests are rejected
-  *before* any exec/card. If the binding goes stale while exec waits, the value
-  is discarded without insertion and the page says "Focus moved while waiting;
-  tap the field and fill again". A failed insert sets #155's undelivered flag
-  (the next Hand back is refused once with that notice).
+  *before* any exec/card. The fill waits for that binding's focus tap to
+  finish and be confirmed; a Keyboard-only binding carries no tap coordinates
+  and cannot vault-fill, and a failed tap rejects without a card. If the
+  binding goes stale while exec waits, the value is discarded without
+  insertion and the page says "Focus moved while waiting; tap the field and
+  fill again". A failed insert sets #155's undelivered flag (the next
+  Hand back is refused once with that notice).
+- **Final focus proof.** A binding stores the viewport coordinates of its
+  accepted tap. Immediately before the FIFO's `Input.insertText`, a vault
+  insert re-runs #155's `FOCUS_CHECK_JS` for those coordinates: if focus moved
+  to another field (Tab, a page script) while approval was pending, the value
+  is discarded and the same "tap the field and fill again" message is shown.
+- **No insertion after handoff end.** The FIFO worker checks that the handoff
+  is still pending immediately before every insert (typed text and vault
+  values). The state-change hook freezes input admission, purges queued vault
+  inserts (resolving their fill receipt), and only then awaits cancellation of
+  the exec task; the live view's stop drains any remaining queue.
+- **Metadata echo scrubbing.** A page can copy a field's value into its title
+  or URL (hash), and those strings appear in `tab`, `tabs`, and `state`
+  messages. After a vault fill the exact value (raw and percent-encoded) is
+  held in daemon memory for the rest of that handoff and replaced with `•••`
+  in every outgoing URL/title/domain/state/dialog string, including the final
+  handback state. The list is dropped when the handoff ends and is never
+  logged. Typed text is not covered by this scrub (out of scope for #157) and
+  has the same page-echo exposure.
 - **Endpoints only while pending.** `{"type":"vault-search","query"}` →
   `{"type":"vault-results","items":[…]}` and
   `{"type":"vault-fill","item","field"}` → `{"type":"vault-status","state",…}`
