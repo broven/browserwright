@@ -80,6 +80,57 @@ async def test_dispatch_membership_is_shared_for_a_burst_but_expires_within_300m
         await receive(ws, lambda msg: msg.get("code") == "focus_moved")
 
 
+async def test_a_slow_membership_reply_cannot_authorise_a_fresh_insert():
+    async with takeover() as (server, _registry, handoff, ws, pages, _tabs, binding):
+        live = server.live_views.get(handoff.id)
+        live._tab_poll_task.cancel()
+        original = live._list_tabs
+
+        async def slow(sid):
+            await asyncio.sleep(0.35)
+            return await original(sid)
+
+        live._list_tabs = slow
+        await ws.send(json.dumps({"type": "insert", "text": "stale-result", **binding}))
+        await asyncio.sleep(0.5)
+        assert pages["a"].delivered == [], "query latency escaped the 300ms authorisation budget"
+        await receive(ws, lambda msg: msg.get("code") == "focus_moved")
+        await ws.send(json.dumps({"type": "handback"}))
+        await receive(ws, lambda msg: msg.get("code") == "undelivered_input")
+
+
+async def test_failed_membership_for_a_focus_tap_revokes_its_queued_text_but_not_the_tab():
+    async with takeover() as (server, _registry, handoff, ws, pages, _tabs, context):
+        live = server.live_views.get(handoff.id)
+        live._tab_poll_task.cancel()
+        original = live._list_tabs
+        entered, release = asyncio.Event(), asyncio.Event()
+        queries = 0
+
+        async def transient(sid):
+            nonlocal queries
+            queries += 1
+            if queries == 1:
+                entered.set()
+                await release.wait()
+                raise RuntimeError("membership temporarily unknown")
+            return await original(sid)
+
+        live._list_tabs = transient
+        binding = await tap_binding(ws, context, 701)
+        await asyncio.wait_for(entered.wait(), 1)
+        await ws.send(json.dumps({"type": "insert", "text": "must-not-land", **binding}))
+        await ws.send(json.dumps({"type": "receipt-barrier"}))
+        await receive(ws, lambda msg: msg.get("code") == "unknown_type")
+        release.set()
+        await asyncio.sleep(0.1)
+        assert pages["a"].delivered == [], "a failed focus tap left its input binding authorised"
+        assert live.target_id == context["targetId"] and pages["a"].subscribers
+        await receive(ws, lambda msg: msg.get("code") == "focus_moved")
+        await ws.send(json.dumps({"type": "handback"}))
+        await receive(ws, lambda msg: msg.get("code") == "undelivered_input")
+
+
 async def test_two_viewers_cannot_share_or_reuse_the_focus_binding():
     async with takeover() as (server, _registry, handoff, first, pages, _tabs, context):
         async with websockets.connect(f"ws://127.0.0.1:{server.port}/h/{handoff.id}/ws", proxy=None) as second:

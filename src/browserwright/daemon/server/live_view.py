@@ -965,9 +965,17 @@ class HandoffLiveView:
             try:
                 tabs = await asyncio.wait_for(self._fetch_tabs_locked(), timeout=EDITABLES_EVAL_TIMEOUT_S)
             except Exception:  # unknown is fail-closed for input, not a destructive empty set
-                self._focus_moved(action)
-                return False
+                tabs = None
             if not self._action_binding_is_current(action):
+                return False
+            if tabs is None or loop.time() - checked_at >= INPUT_MEMBERSHIP_CACHE_S:
+                # A late reply is already stale when received; it cannot grant
+                # even the first dispatch. A failed focus tap must also retire
+                # its token before accepted queued text can borrow that focus.
+                if action.kind == "tap" and self._current_binding is action.binding:
+                    self._current_binding = None
+                    self._focus_failed = True
+                self._focus_moved(action)
                 return False
             member = any(t["targetId"] == action.binding.target_id for t in tabs)
             self._input_member_cache = (*key, checked_at, member)
