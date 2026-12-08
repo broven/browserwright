@@ -262,6 +262,7 @@
 
   function applyTabUpdate(msg) {
     if (msg.gone) {
+      gapEpoch += 1;
       currentTab = { targetId: "", focusGen: 0, url: "", title: "" };
       invalidateProxy(true);
       cancelPendingTap();

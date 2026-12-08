@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from .test_takeover_extension import extension_workspace, interactive_site  # noqa: F401 - fixtures
 from .test_takeover_extension import _cli, _new_session, _start_handoff, _wait_until
 from .test_takeover_extension import kb_site  # noqa: F401 - shared fixture
@@ -27,8 +29,9 @@ def _phone_with_socket(pool, url):
     return phone
 
 
+@pytest.mark.parametrize("gap", ["hidden", "gone"])
 def test_pre_gap_jpeg_decode_cannot_clear_the_hidden_hint(
-    extension_workspace, interactive_site, takeover_phone, e2e_artifacts_dir,
+    extension_workspace, interactive_site, takeover_phone, e2e_artifacts_dir, gap,
 ):
     runtime = extension_workspace
     sid = _new_session(runtime, interactive_site.base_url + "/stage", "gap-decode-review")
@@ -61,25 +64,31 @@ def test_pre_gap_jpeg_decode_cannot_clear_the_hidden_hint(
             });
         }""")
         phone.page.wait_for_function("() => __heldDecodes.length === 1")
-        outcome = phone.page.evaluate("""() => {
+        notice = {"type": "tab", "gone": True} if gap == "gone" else {
+            "type": "stream", "active": False, "reason": "hidden"}
+        outcome = phone.page.evaluate("""notice => {
             const image = document.getElementById('live-frame');
             const hint = document.getElementById('no-frames-hint');
             const before = __bwTakeover.frames;
             __realReceive.call(__testSocket, new MessageEvent('message', {data:
-                JSON.stringify({type:'stream', active:false, reason:'hidden'})}));
+                JSON.stringify(notice)}));
             const shownAtGap = !hint.hidden;
             const held = __heldDecodes.shift();
             held.fn.call(image, held.event); // actual pre-gap JPEG's delayed onload
             return {shownAtGap, shownAfterOldDecode:!hint.hidden,
-                framesBeforeOldDecode:before, framesAfterOldDecode:__bwTakeover.frames};
-        }""")
+                framesBeforeOldDecode:before, framesAfterOldDecode:__bwTakeover.frames,
+                imageHiddenAfterOldDecode:image.hidden, targetAfterOldDecode:__bwTakeover.lastFrameTargetId};
+        }""", notice)
         assert outcome["shownAtGap"] is True
         assert outcome["shownAfterOldDecode"] is True, outcome
         assert outcome["framesAfterOldDecode"] == outcome["framesBeforeOldDecode"], outcome
+        if gap == "gone":
+            assert outcome["imageHiddenAfterOldDecode"] is True, outcome
+            assert outcome["targetAfterOldDecode"] == "", outcome
         phone.page.wait_for_timeout(300)
         assert phone.page.locator("#no-frames-hint").is_visible()
-        phone.screenshot(e2e_artifacts_dir / "takeover-extension-gap-phone.png")
-        (e2e_artifacts_dir / "extension-gap-decode.json").write_text(json.dumps(outcome, indent=2) + "\n")
+        phone.screenshot(e2e_artifacts_dir / f"takeover-extension-gap-{gap}-phone.png")
+        (e2e_artifacts_dir / f"extension-gap-decode-{gap}.json").write_text(json.dumps(outcome, indent=2) + "\n")
         phone.page.evaluate("""() => {
             delete document.getElementById('live-frame').onload;
             __testSocket.onmessage = __realReceive;
