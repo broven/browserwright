@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 from playwright.async_api import async_playwright
 
-from browserwright.daemon.server.live_view import focus_verdict
+from browserwright.daemon.server.live_view import FOCUS_WATCH_JS, focus_verdict, focus_watch_call
 
 from .conftest import _find_cft_binary
 
@@ -100,6 +100,11 @@ PAGES = {
         "<input id=a style='position:absolute;left:300px;top:10px'>"
         "<label for=a style='position:absolute;left:10px;top:100px'>"
         "<input id=b onmousedown='event.preventDefault()'></label>"
+    ),
+    "scrolled": (
+        "<body style='height:3000px;margin:0'>"
+        "<input id=hi style='position:absolute;top:50px;left:10px'>"
+        "<input id=lo style='position:absolute;top:950px;left:10px'></body>"
     ),
     "plain_pair": (
         "<input id=a style='position:absolute;left:10px;top:10px'>"
@@ -268,3 +273,40 @@ async def test_plain_mismatch_is_mismatch_not_unknown(browser):
     await page.focus("#a")
     await page.mouse.click(20, 110)
     assert await verdict(20, 110) == "mismatch"
+
+
+async def test_scrolled_page_maps_viewport_taps_to_document_coordinates(browser):
+    page, verdict = await _page(browser, "scrolled")
+    await page.evaluate("window.scrollTo(0, 900)")
+    await page.evaluate("document.getElementById('lo').focus({preventScroll: true})")
+    assert await verdict(20, 60) == "match"     # #lo sits at viewport y = 50 now
+    await page.evaluate("document.getElementById('hi').focus({preventScroll: true})")
+    assert await page.evaluate("scrollY") == 900
+    assert await verdict(20, 60) == "mismatch"  # focus is on #hi, out of view
+
+
+async def _watch(page, op):
+    await page.evaluate(FOCUS_WATCH_JS)
+    return await page.evaluate(focus_watch_call(op, 7))
+
+
+@pytest.mark.parametrize("where", ["frame", "shadow"])
+async def test_focus_watch_sees_moves_inside_frames_and_shadow_roots(browser, where):
+    page, _verdict = await _page(browser, "same_origin_iframe" if where == "frame" else "shadow_siblings")
+    if where == "frame":
+        await page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
+        root = "document.getElementById('f').contentDocument"
+    else:
+        root = "document.getElementById('host').shadowRoot"
+    await page.evaluate(f"{root}.getElementById('a').focus()")
+    assert await _watch(page, "capture") is True
+    assert await _watch(page, "check") is True           # still on A; marks input
+    await page.wait_for_timeout(1200)                     # outside the follow window
+    await page.evaluate(f"{root}.getElementById('b').focus()")   # someone else moves focus
+    assert await _watch(page, "check") is False
+    # Our own input moving focus right away is followed.
+    await page.evaluate(f"{root}.getElementById('a').focus()")
+    assert await _watch(page, "capture") is True
+    assert await _watch(page, "check") is True
+    await page.evaluate(f"{root}.getElementById('b').focus()")
+    assert await _watch(page, "check") is True

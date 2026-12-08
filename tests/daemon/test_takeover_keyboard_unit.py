@@ -78,6 +78,8 @@ class SlowPage:
             return {"frameTree": {"frame": {"id": "main"}}}
         elif method == "Page.createIsolatedWorld":
             return {"executionContextId": 1}
+        elif method == "Page.getLayoutMetrics":
+            return {"cssVisualViewport": {"pageX": 0, "pageY": 0}}
         elif method == "DOM.getNodeForLocation":
             return {"backendNodeId": 7}
         elif method == "DOM.resolveNode":
@@ -100,16 +102,13 @@ class SlowPage:
         if "w.bound = w.deep()" in expr:
             self.watch_bound, self.watch_after_input = self.focused, False
             return True
-        if "w.inputAt = performance.now()" in expr:
+        if "const a = w.deep()" in expr:  # check-and-mark
+            if self.focused != self.watch_bound:
+                if not self.watch_after_input:
+                    return False
+                self.watch_bound = self.focused
             self.watch_after_input = True
             return True
-        if "const a = w.deep()" in expr:
-            if self.focused == self.watch_bound:
-                return True
-            if self.watch_after_input:
-                self.watch_bound, self.watch_after_input = self.focused, False
-                return True
-            return False
         return True  # install
 
     def subscribe(self, callback):

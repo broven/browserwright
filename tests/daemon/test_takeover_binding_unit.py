@@ -284,3 +284,34 @@ async def test_focus_moved_by_our_own_tab_is_followed():
         await ws.send(json.dumps({"type": "insert", "text": "next", **binding}))
         await asyncio.wait_for(page.inserted.wait(), 1)
         assert page.delivery_focus == [("next", "next-field")]
+
+
+async def test_superseded_keyboard_bind_still_gets_an_answer():
+    async with takeover() as (server, _registry, handoff, first, pages, _tabs, context):
+        page = pages["a"]
+        gate = asyncio.Event()
+        real = page._focus_watch
+
+        def slow_capture(expr):
+            return real(expr)
+
+        page._focus_watch = slow_capture
+        send_real = page.send
+
+        async def send(method, params=None, *, timeout=10):
+            if method == "Runtime.evaluate" and "w.bound = w.deep()" in (params or {}).get("expression", ""):
+                await gate.wait()   # hold the Keyboard bind's capture
+            return await send_real(method, params, timeout=timeout)
+
+        page.send = send
+        await first.send(json.dumps({"type": "bind", "requestId": 111,
+            "targetId": context["targetId"], "focusGen": context["focusGen"]}))
+        await asyncio.sleep(0.1)
+        async with websockets.connect(f"ws://127.0.0.1:{server.port}/h/{handoff.id}/ws", proxy=None) as second:
+            tab = await receive(second, lambda msg: msg.get("type") == "tab")
+            await second.send(json.dumps({"type": "tap", "x": 20, "y": 10, "requestId": 112,
+                "targetId": tab["targetId"], "focusGen": tab["focusGen"]}))
+            await asyncio.sleep(0.1)
+            gate.set()
+            reply = await receive(first, lambda msg: msg.get("requestId") == 111, timeout=3)
+            assert reply.get("type") != "binding"

@@ -138,30 +138,61 @@ FOCUS_WATCH_JS = r"""(() => {
       }
       return a;
     };
-    const w = { bound: null, id: null, changedAt: -1e9, inputAt: -1e9, deep };
-    document.addEventListener("focusin", () => { w.changedAt = performance.now(); }, true);
+    const w = { bound: null, id: null, changedAt: -1e9, inputAt: -1e9, deep, seen: new WeakSet() };
+    const mark = () => { w.changedAt = performance.now(); };
+    // focusin is composed (crosses shadow roots) but not frames: listen in
+    // every same-origin frame document too, including ones added later.
+    const on = (root) => { if (root && !w.seen.has(root)) { w.seen.add(root); root.addEventListener("focusin", mark, true); } };
+    w.listen = () => {
+      const docs = [document];
+      for (let i = 0; i < docs.length && i < 256; i++) {
+        const d = docs[i];
+        on(d);
+        for (const f of d.querySelectorAll("iframe")) {
+          let c = null;
+          try { c = f.contentDocument; } catch (e) { c = null; }
+          if (c) docs.push(c);
+        }
+      }
+      // A move between two fields of one shadow root never reaches the
+      // document (its retargeted focusin is stopped at the root): listen on
+      // every shadow root along the focused chain as well.
+      let a = document.activeElement;
+      for (let i = 0; i < 64 && a; i++) {
+        if (a.shadowRoot) { on(a.shadowRoot); if (a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; } }
+        if (a.tagName === "IFRAME") {
+          let d = null;
+          try { d = a.contentDocument; } catch (e) { d = null; }
+          if (d && d.activeElement) { a = d.activeElement; continue; }
+        }
+        break;
+      }
+    };
     globalThis.__bwFocusWatch = w;
   }
+  globalThis.__bwFocusWatch.listen();
   return true;
 })()"""
 FOCUS_FOLLOW_MS = 1000
 
 
 def focus_watch_call(op: str, binding_id: int) -> str:
-    """Expression for one focus-watch operation (``capture``/``check``/``input``)."""
+    """Expression for one focus-watch operation (``capture`` or ``check``)."""
     bid = int(binding_id)
     if op == "capture":
         body = f"w.bound = w.deep(); w.id = {bid}; w.inputAt = -1e9; return !!w.bound;"
-    elif op == "input":
-        body = f"if (w.id === {bid}) w.inputAt = performance.now(); return true;"
-    else:  # check
+    else:  # check-and-mark, one step right before our input is sent
         body = (
             f"if (w.id !== {bid} || !w.bound) return false;"
-            " const a = w.deep(); if (a === w.bound) return true;"
-            " const dt = w.changedAt - w.inputAt;"
-            f" if (dt >= 0 && dt <= {FOCUS_FOLLOW_MS} && a && a !== document.body)"
-            " { w.bound = a; return true; }"
-            " return false;"
+            " const a = w.deep();"
+            " if (a !== w.bound) {"
+            # Follow only a change that came after an input of ours started.
+            "   const dt = w.changedAt - w.inputAt;"
+            f"   if (!(w.inputAt > 0 && dt > 0 && dt <= {FOCUS_FOLLOW_MS} && a && a !== document.body))"
+            "     return false;"
+            "   w.bound = a;"
+            " }"
+            " w.inputAt = performance.now(); return true;"
         )
     return f"(() => {{ const w = globalThis.__bwFocusWatch; if (!w) return false; {body} }})()"
 
@@ -172,8 +203,13 @@ async def focus_verdict(send: Callable[..., Awaitable[Any]], x: float, y: float)
     ``send(method, params)`` talks to the page (a PageChannel's send).
     """
     try:
+        # Taps are viewport CSS pixels; getNodeForLocation wants *document*
+        # coordinates, so add the visual viewport's scroll offset.
+        metrics = await send("Page.getLayoutMetrics", {})
+        vv = (metrics or {}).get("cssVisualViewport") or {}
+        px, py = float(vv.get("pageX") or 0.0), float(vv.get("pageY") or 0.0)
         loc = await send("DOM.getNodeForLocation", {
-            "x": int(round(x)), "y": int(round(y)),
+            "x": int(round(x + px)), "y": int(round(y + py)),
             "includeUserAgentShadowDOM": False, "ignorePointerEventsNone": False,
         })
         backend = loc.get("backendNodeId") if isinstance(loc, dict) else None
@@ -910,11 +946,14 @@ class HandoffLiveView:
             await action.channel.send("Input.dispatchMouseEvent", params, timeout=10.0)
         self._tab_poll_wake.set()
         if len(action.args) > 2 and action.args[2] and self._action_binding_is_current(action):
+            # Capture first, then judge: a focus change between the two (a
+            # desktop Tab) makes the verdict compare the captured element's
+            # field with the new focus and fail, instead of binding it.
+            if not await self._focus_watch(action, "capture"):
+                raise _FocusNotConfirmed("unknown")
             verdict = await self._tap_focus_verdict(action, x, y)
             if verdict != "match":
                 raise _FocusNotConfirmed(verdict)
-            if not await self._focus_watch(action, "capture"):
-                raise _FocusNotConfirmed("unknown")
         elif self._action_binding_is_current(action):
             # A plain tap's binding types into whatever the click focused;
             # it follows the same focus watch from here on.
@@ -1039,7 +1078,15 @@ class HandoffLiveView:
                         self._activate_binding(action.binding)
                         # The Keyboard fallback types into whatever is focused
                         # now; from here on it follows the same focus watch.
-                        await self._focus_watch(action, "capture")
+                        self._active_input_action = action
+                        captured = await self._focus_watch(action, "capture")
+                        if self._current_binding is not action.binding or not captured:
+                            # Superseded by another tap meanwhile (retire already
+                            # told the owner), or no baseline: answer either way.
+                            if self._current_binding is action.binding:
+                                self._current_binding = None
+                                self._focus_moved(action)
+                            continue
                         self._ack_binding(action.binding, action.request_id)
                         continue
                     if not self._action_binding_is_current(action):
@@ -1056,12 +1103,10 @@ class HandoffLiveView:
                     if action.kind == "tap":
                         await self._run_tap(action)
                     elif action.kind == "insert":
-                        # Mark *before* sending: the page may move focus inside
-                        # its input handler, i.e. during insertText.
-                        await self._focus_watch(action, "input")
+                        # The check above also marked "our input started", so a
+                        # focus move inside the page's input handler is followed.
                         await action.channel.send("Input.insertText", {"text": action.args[0]}, timeout=10.0)
                     else:
-                        await self._focus_watch(action, "input")
                         await self._dispatch_key(action)
                 except asyncio.CancelledError:
                     raise
