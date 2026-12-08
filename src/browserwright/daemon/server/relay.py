@@ -53,7 +53,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import websockets
 from websockets.asyncio.server import ServerConnection, serve
@@ -295,6 +295,7 @@ class RelayServer:
         # adapters use this to demote in-memory group bindings back to
         # ownership-checked recovery candidates after every reconnect.
         self._connection_generation: int = 0
+        self._attachment_guards: dict[int, tuple[asyncio.Lock, int]] = {}
         self._next_cmd_id: int = 1
         self._first_ready = asyncio.Event()
         # Hook: every event-frame from any extension gets called back here so
@@ -608,13 +609,77 @@ class RelayServer:
         raise last_err if last_err is not None else RuntimeError(
             "attach active failed (no error captured)")
 
+    @contextlib.asynccontextmanager
+    async def _attachment_guard(self, tab_id: int) -> AsyncIterator[None]:
+        lock, users = self._attachment_guards.get(tab_id, (asyncio.Lock(), 0))
+        self._attachment_guards[tab_id] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            _lock, users = self._attachment_guards[tab_id]
+            if users == 1:
+                self._attachment_guards.pop(tab_id)
+            else:
+                self._attachment_guards[tab_id] = (lock, users - 1)
+
     async def attach_tab(self, tab_id: int, *,
                          expected_generation: int | None = None,
                          timeout: float = 5.0) -> GhostTarget:
+        async with self._attachment_guard(tab_id):
+            target, _created = await self._attach_tab_unlocked(
+                tab_id, expected_generation=expected_generation, timeout=timeout)
+            return target
+
+    @contextlib.asynccontextmanager
+    async def page_attachment(self, tab_id: int, *,
+                              expected_generation: int | None = None,
+                              timeout: float = 5.0) -> AsyncIterator[GhostTarget]:
+        """Hold attachment ownership through a page-channel membership check."""
+        async with self._attachment_guard(tab_id):
+            generation = self._connection_generation
+            target, created = await self._attach_tab_unlocked(
+                tab_id, expected_generation=expected_generation, timeout=timeout)
+            try:
+                self._require_generation(generation)
+                yield target
+            except BaseException:
+                if created:
+                    cleanup = asyncio.create_task(self._detach_created_attachment(target, generation))
+                    # Keep the same-tab guard until rollback completes, including
+                    # cancellation: a waiting caller must not reuse a doomed attach.
+                    while not cleanup.done():
+                        try:
+                            await asyncio.shield(cleanup)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        cleanup.result()
+                raise
+
+    async def _detach_created_attachment(self, target: GhostTarget, generation: int) -> None:
+        self._require_generation(generation)
+        ext = next((e for e in self._extensions.values()
+                    if e.tabs.get(target.tab_id) is target), None)
+        if ext is None:
+            return
+        ext = await self._ensure_extension_fresh_or_raise(ext, timeout=3.0)
+        self._require_generation(generation)
+        if ext.tabs.get(target.tab_id) is not target:
+            return
+        await self._request(ext, {"type": "detach", "tabId": target.tab_id}, timeout=3.0)
+        if ext.tabs.get(target.tab_id) is target:
+            ext.tabs.pop(target.tab_id)
+
+    async def _attach_tab_unlocked(self, tab_id: int, *,
+                                 expected_generation: int | None = None,
+                                 timeout: float = 5.0) -> tuple[GhostTarget, bool]:
         """Tell the extension to `chrome.debugger.attach({tabId})`. Retries
         up to ATTACH_RETRY_LIMIT on "already attached" errors.
 
-        Returns the GhostTarget once the extension confirms.
+        Returns the confirmed GhostTarget and whether this call created it.
         """
         ext = self._pick_active_extension()
         if ext is None:
@@ -628,12 +693,19 @@ class RelayServer:
         # avoid "Another debugger is already attached" from Chrome.
         existing = ext.tabs.get(tab_id)
         if existing is not None:
-            return existing
+            return existing, False
         last_err: Exception | None = None
         for i in range(ATTACH_RETRY_LIMIT):
             try:
                 result = await self._request(
                     ext, {"type": "attach", "tabId": tab_id}, timeout=timeout)
+                # An attached/detached notification for this tab that arrived
+                # while we waited means our reply may be stale: whatever the
+                # extension announced since is the attachment of record, and
+                # this call did not create it (so it must never roll it back).
+                current = ext.tabs.get(tab_id)
+                if current is not None:
+                    return current, False
                 # Result shape: {"targetInfo": {...}}
                 info = (result or {}).get("targetInfo") or {}
                 gt = GhostTarget(
@@ -644,7 +716,7 @@ class RelayServer:
                     install_id=ext.install_id,
                 )
                 ext.tabs[tab_id] = gt
-                return gt
+                return gt, True
             except _CommandError as e:
                 last_err = e
                 if "already attached" not in (e.message or "").lower():

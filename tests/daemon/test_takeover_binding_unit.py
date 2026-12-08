@@ -18,6 +18,119 @@ async def tap_binding(ws, context, request_id, x=10):
     return {"targetId": reply["targetId"], "focusGen": reply["focusGen"], "bindingId": reply["bindingId"]}
 
 
+@pytest.mark.parametrize("kind", ["insert", "key", "tap"])
+async def test_dispatch_rechecks_membership_after_the_binding(kind):
+    async with takeover() as (server, _registry, handoff, ws, pages, tabs, binding):
+        live = server.live_views.get(handoff.id)
+        live._tab_poll_task.cancel()  # membership must be checked by dispatch, not the poll
+        calls = []
+        page = pages["a"]
+        original = page.send
+
+        async def record(method, params=None, *, timeout=10):
+            if method.startswith("Input."):
+                calls.append(method)
+            return await original(method, params, timeout=timeout)
+
+        page.send = record
+        tabs.clear()  # ADR-0009: the group title changed after a valid binding
+        packet = {"type": kind, **binding}
+        if kind == "insert":
+            packet["text"] = "must-not-land"
+        elif kind == "key":
+            packet["key"] = "Enter"
+        else:
+            packet.update(x=10, y=10, requestId=99)
+        await ws.send(json.dumps(packet))
+        await asyncio.sleep(0.1)
+        assert calls == [], "a still-valid binding bypassed live session membership"
+        error = await receive(ws, lambda msg: msg.get("type") == "error")
+        assert error["message"] == "Focus moved; tap the field again"
+        if kind in ("insert", "key"):
+            await ws.send(json.dumps({"type": "handback"}))
+            await receive(ws, lambda msg: msg.get("code") == "undelivered_input")
+            assert handoff.state == "pending"
+
+
+async def test_dispatch_membership_is_shared_for_a_burst_but_expires_within_300ms():
+    async with takeover() as (server, _registry, handoff, ws, pages, tabs, binding):
+        live = server.live_views.get(handoff.id)
+        live._tab_poll_task.cancel()
+        original = live._list_tabs
+        queries = 0
+
+        async def counted(sid):
+            nonlocal queries
+            queries += 1
+            return await original(sid)
+
+        live._list_tabs = counted
+        for text in ("a", "b"):
+            await ws.send(json.dumps({"type": "insert", "text": text, **binding}))
+        async with asyncio.timeout(1):
+            while pages["a"].delivered != ["a", "b"]:
+                await asyncio.sleep(0.005)
+        assert queries == 1, "a short typing burst should share one membership query"
+        tabs.clear()
+        await asyncio.sleep(0.35)
+        await ws.send(json.dumps({"type": "insert", "text": "stale", **binding}))
+        await asyncio.sleep(0.1)
+        assert pages["a"].delivered == ["a", "b"], "the cache outlived its 300ms limit"
+        assert queries == 2
+        await receive(ws, lambda msg: msg.get("code") == "focus_moved")
+
+
+async def test_a_slow_membership_reply_cannot_authorise_a_fresh_insert():
+    async with takeover() as (server, _registry, handoff, ws, pages, _tabs, binding):
+        live = server.live_views.get(handoff.id)
+        live._tab_poll_task.cancel()
+        original = live._list_tabs
+
+        async def slow(sid):
+            await asyncio.sleep(0.35)
+            return await original(sid)
+
+        live._list_tabs = slow
+        await ws.send(json.dumps({"type": "insert", "text": "stale-result", **binding}))
+        await asyncio.sleep(0.5)
+        assert pages["a"].delivered == [], "query latency escaped the 300ms authorisation budget"
+        await receive(ws, lambda msg: msg.get("code") == "focus_moved")
+        await ws.send(json.dumps({"type": "handback"}))
+        await receive(ws, lambda msg: msg.get("code") == "undelivered_input")
+
+
+async def test_failed_membership_for_a_focus_tap_revokes_its_queued_text_but_not_the_tab():
+    async with takeover() as (server, _registry, handoff, ws, pages, _tabs, context):
+        live = server.live_views.get(handoff.id)
+        live._tab_poll_task.cancel()
+        original = live._list_tabs
+        entered, release = asyncio.Event(), asyncio.Event()
+        queries = 0
+
+        async def transient(sid):
+            nonlocal queries
+            queries += 1
+            if queries == 1:
+                entered.set()
+                await release.wait()
+                raise RuntimeError("membership temporarily unknown")
+            return await original(sid)
+
+        live._list_tabs = transient
+        binding = await tap_binding(ws, context, 701)
+        await asyncio.wait_for(entered.wait(), 1)
+        await ws.send(json.dumps({"type": "insert", "text": "must-not-land", **binding}))
+        await ws.send(json.dumps({"type": "receipt-barrier"}))
+        await receive(ws, lambda msg: msg.get("code") == "unknown_type")
+        release.set()
+        await asyncio.sleep(0.1)
+        assert pages["a"].delivered == [], "a failed focus tap left its input binding authorised"
+        assert live.target_id == context["targetId"] and pages["a"].subscribers
+        await receive(ws, lambda msg: msg.get("code") == "focus_moved")
+        await ws.send(json.dumps({"type": "handback"}))
+        await receive(ws, lambda msg: msg.get("code") == "undelivered_input")
+
+
 async def test_two_viewers_cannot_share_or_reuse_the_focus_binding():
     async with takeover() as (server, _registry, handoff, first, pages, _tabs, context):
         async with websockets.connect(f"ws://127.0.0.1:{server.port}/h/{handoff.id}/ws", proxy=None) as second:
@@ -335,3 +448,27 @@ async def test_capture_failure_still_reports_a_decidable_mismatch():
             "targetId": context["targetId"], "focusGen": context["focusGen"]}))
         reply = await receive(ws, lambda msg: msg.get("requestId") == 132)
         assert reply.get("code") == "focus_failed", "Keyboard opened after a decidable mismatch"
+
+
+async def test_slow_focus_watch_cannot_stale_the_membership_that_authorises_the_send():
+    """Membership is checked last, so a slow focus watch never drops typing."""
+    async with takeover() as (server, _registry, handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        live = server.live_views.get(handoff.id)
+        binding = await editable_tap(ws, context, 121, x=10)
+        send_real = page.send
+
+        async def slow_focus_check(method, params=None, *, timeout=10):
+            if method == "Runtime.evaluate" and "const a = w.deep()" in (params or {}).get("expression", ""):
+                await asyncio.sleep(0.4)   # longer than the 300 ms membership budget
+            return await send_real(method, params, timeout=timeout)
+
+        page.send = slow_focus_check
+        live._input_member_cache = None
+        for ch in "abc":
+            await ws.send(json.dumps({"type": "insert", "text": ch, **binding}))
+        for _ in range(60):
+            if len(page.delivered) == 3:
+                break
+            await asyncio.sleep(0.05)
+        assert page.delivered == ["a", "b", "c"]

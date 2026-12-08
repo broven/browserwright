@@ -1265,7 +1265,22 @@ class ExtensionUpstream:
         )
 
     async def list_tabs(self, session_id: str | None = None) -> list[dict]:
-        return await self.scoped_target_infos(session_id)
+        """Live-view membership includes every group tab, not only CDP ghosts."""
+        _gid, members = await self._group_member_infos(session_id)
+        attached = {g.target_id for g in self._relay.list_ghost_targets()}
+        out: list[dict] = []
+        seen: set[int] = set()
+        for tab in members:
+            tab_id = tab.get("tabId")
+            if not isinstance(tab_id, int) or isinstance(tab_id, bool) or tab_id in seen:
+                continue
+            seen.add(tab_id)
+            target_id = f"ext-tab-{tab_id}"
+            out.append(make_target_info(
+                target_id=target_id, url=str(tab.get("url") or ""),
+                title=str(tab.get("title") or ""), attached=target_id in attached,
+            ))
+        return out
 
     async def get_targets(self, params: dict,
                           session_id: str | None = None) -> dict:
@@ -1703,7 +1718,13 @@ class ExtensionUpstream:
                 raise RuntimeError(
                     f"target {target_id!r} does not belong to session {session_id!r}"
                 )
-        return _ExtensionPageChannel(self._relay, target_id, tab_id)
+        # list_tabs also exposes group members not yet represented by a ghost.
+        # Page channels attach on demand; facade target enumeration stays scoped
+        # to attached ghosts and is deliberately unchanged.
+        async with self._relay.page_attachment(tab_id, expected_generation=self._relay_generation()):
+            if session_id and not await self.target_belongs_to_session(session_id, target_id):
+                raise RuntimeError(f"target {target_id!r} does not belong to session {session_id!r}")
+            return _ExtensionPageChannel(self._relay, target_id, tab_id)
 
 
 class _ExtensionPageChannel:

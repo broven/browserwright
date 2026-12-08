@@ -7,6 +7,7 @@ Browser.* surfacing as -32601, and event fan-in from the relay back through
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -145,6 +146,90 @@ async def _ext_upstream(
         finally:
             await upstream.close()
             await ext.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preexisting", [False, True], ids=["created-by-call", "shared-before-call"])
+async def test_rejected_page_channel_detaches_only_its_new_attachment(preexisting):
+    async with _ext_upstream() as (relay, upstream, _captured, ext):
+        if preexisting:
+            await ext.announce_attached(tab_id=42)
+            await asyncio.sleep(0.05)
+        original = next((g for g in relay.list_ghost_targets() if g.tab_id == 42), None)
+        checks = 0
+
+        async def member(_sid, _target):
+            nonlocal checks
+            checks += 1
+            return checks == 1  # ownership changed while attach was in flight
+
+        upstream.target_belongs_to_session = member
+        opened = asyncio.create_task(upstream.open_page_channel("s1", "ext-tab-42"))
+        try:
+            if not preexisting:
+                attach = await ext.next_command()
+                assert attach["type"] == "attach" and attach["tabId"] == 42
+                await ext.respond(attach["id"], result={"targetInfo": {"url": "https://one.test/"}})
+                detach = await ext.next_command(timeout=0.3)
+                assert detach["type"] == "detach" and detach["tabId"] == 42
+                await ext.respond(detach["id"])
+            with pytest.raises(RuntimeError, match="does not belong"):
+                await asyncio.wait_for(opened, 1)
+            if preexisting:
+                assert not any(m["type"] == "detach" for m in ext.received)
+                assert next(g for g in relay.list_ghost_targets() if g.tab_id == 42) is original
+            else:
+                assert all(g.tab_id != 42 for g in relay.list_ghost_targets())
+        finally:
+            if not opened.done():
+                opened.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await opened
+
+
+@pytest.mark.asyncio
+async def test_waiting_attach_cannot_reuse_a_page_channels_rejected_attachment():
+    async with _ext_upstream() as (relay, upstream, _captured, ext):
+        entered, release = asyncio.Event(), asyncio.Event()
+        checks = 0
+
+        async def member(_sid, _target):
+            nonlocal checks
+            checks += 1
+            if checks == 1:
+                return True
+            entered.set()
+            await release.wait()
+            return False
+
+        upstream.target_belongs_to_session = member
+        opened = asyncio.create_task(upstream.open_page_channel("s1", "ext-tab-42"))
+        waiting = None
+        try:
+            attach = await ext.next_command()
+            await ext.respond(attach["id"], result={"targetInfo": {"url": "https://one.test/"}})
+            await asyncio.wait_for(entered.wait(), 1)
+            original = next(g for g in relay.list_ghost_targets() if g.tab_id == 42)
+            waiting = asyncio.create_task(relay.attach_tab(42))
+            await asyncio.sleep(0.01)
+            release.set()
+            detach = await ext.next_command(timeout=0.3)
+            assert detach["type"] == "detach"
+            await ext.respond(detach["id"])
+            with pytest.raises(RuntimeError, match="does not belong"):
+                await asyncio.wait_for(opened, 1)
+            fresh_attach = await ext.next_command(timeout=0.3)
+            assert fresh_attach["type"] == "attach"
+            await ext.respond(fresh_attach["id"], result={"targetInfo": {"url": "https://two.test/"}})
+            assert await asyncio.wait_for(waiting, 1) is not original
+        finally:
+            release.set()
+            for task in (opened, waiting):
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
 
 
 # ---- naming helpers (low-level) ------------------------------------------
@@ -1241,3 +1326,20 @@ async def test_extension_get_targets_honors_target_filter():
     }, "A")
 
     assert envelope == {"result": {"targetInfos": []}}
+
+
+@pytest.mark.asyncio
+async def test_stale_attach_reply_never_claims_a_newer_announced_attachment():
+    """A newer attachment announced while our attach waited is not ours to roll back."""
+    async with _ext_upstream() as (relay, _upstream, _captured, ext):
+        attaching = asyncio.create_task(relay._attach_tab_unlocked(42))
+        cmd = await ext.next_command()
+        assert cmd["type"] == "attach"
+        # Before our reply: the old attachment is gone and a new one announced.
+        await ext.announce_attached(tab_id=42, title="replacement")
+        await asyncio.sleep(0.05)
+        replacement = next(g for g in relay.list_ghost_targets() if g.tab_id == 42)
+        await ext.respond(cmd["id"], result={"targetInfo": {"url": "https://x/", "title": "old"}})
+        ghost, created = await asyncio.wait_for(attaching, 2)
+        assert created is False
+        assert ghost is replacement

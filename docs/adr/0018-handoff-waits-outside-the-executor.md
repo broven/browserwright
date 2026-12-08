@@ -115,7 +115,14 @@ the port and fix, and never silently falls back to another port.
     `Page.stopScreencast` + `Target.detachFromTarget` on `close()`.
   - `ExtensionUpstream` maps `target_id` to Chrome `tabId`, routes `send()` via
     `relay.send_cdp(tab_id, ...)`, and subscribes via `relay.add_event_listener`
-    filtered to `tabId`.
+    filtered to `tabId`. Its live-view `list_tabs` returns every live group
+    member from `query_group_tabs`, including unattached tabs. Opening a page
+    channel attaches the debugger on demand and revalidates membership afterward.
+    A same-tab relay lease holds attachment ownership through that check: a
+    rejected channel rolls back only an attachment created by its call, with
+    the original connection generation and ghost identity still matching.
+    Pre-existing shared attachments are preserved. `scoped_target_infos` /
+    facade `get_targets` remain attached-ghost-only.
 - **Screencast fan-out & backpressure (`daemon/server/live_view.py`):** one
   `HandoffLiveView` belongs to each pending handoff. Since #153 it enables
   `Page` on session tabs at handoff start, before any viewer, so dialogs opened
@@ -144,10 +151,22 @@ the port and fix, and never silently falls back to another port.
     `Target.targetInfoChanged`), the server sends text JSON
     `{"type":"tab","targetId":"…","url":"…","title":"…"}`; the page updates its
     prominent domain banner from it.
-  - If a connected pending takeover page receives no frame for 5 s, it shows an
-    explicit hint (*"No picture from the browser. If this is your own Chrome,
-    unlock the Mac / bring Chrome to the front."*, revision E4) instead of a
-    blank area and hides it once frames resume.
+  - While viewers are connected, a visibility probe checks only
+    `document.visibilityState` in the shown tab's existing isolated world every
+    ~3 s through its page channel, on every backend. A hidden transition sends
+    one `{"type":"stream","active":false,"reason":"hidden"}` gap notice and
+    tries `Page.bringToFront` once, after fresh session-membership validation.
+    The page immediately shows *"No picture from the browser. If this is your
+    own Chrome, unlock the Mac / bring Chrome to the front."* (E4). Failed or
+    timed-out probes are unknown and do nothing; old-channel/document results
+    are discarded. A joining viewer receives the hidden gap, not a cached
+    pre-gap picture, even if a later visibility probe already says `visible`.
+    Only a frame received after the latest gap clears the hint and gap. Both
+    daemon receipt queues and phone image decoding are stamped with a gap epoch;
+    an old JPEG's delayed `onload` is not recovery. A `tab: gone` notice also
+    advances the phone's gap epoch, so a late decode cannot re-show a dead tab.
+  - Waiting for a first frame or a daemon-announced stream gap shows the same
+    hint after 5 s; ordinary silence from a static visible page does not.
   - `GET /api/handoffs` reports `active_screencasts`, `active_screencast_ids`,
     and `watching_handoff_ids` alongside pending `handoffs` for diagnostics.
   - Frame payloads and WebSocket message bodies are never logged; DEBUG logging
@@ -300,7 +319,9 @@ page and the daemon never branch on backend (ADR-0003).
 
 ### 4d. Accepted takeover limitations (readiness revision Q30/Q32)
 
-Extension-specific (E1–E8, accepted for 1.0):
+#### Known limitations on the extension backend (E1–E8)
+
+Accepted for 1.0:
 
 - **E1:** page-opened tabs/windows (`window.open`, `target=_blank`) are not
   tracked by the extension's tab-group binding. CDP create/attach still follow
@@ -308,13 +329,29 @@ Extension-specific (E1–E8, accepted for 1.0):
 - **E2:** popup-type windows cannot join a Chrome tab group.
 - **E3:** cross-origin iframe editable-rect hit-testing is unavailable; use the
   keyboard button (child sessions are swallowed by the extension).
-- **E4:** live frames require the tab in front; locked/asleep/minimized Chrome
-  may emit none. The takeover page shows an explicit unlock/foreground hint.
+- **E4:** `Page.bringToFront` switches the visible tab in the user's Chrome
+  (expected and accepted). Locked/asleep/minimized Chrome may emit no frames;
+  the takeover page shows the explicit unlock/foreground hint, not a black screen.
 - **E5:** no new tabs from the takeover page.
 - **E6:** protected pages (`chrome://`, Web Store, other extensions) and tabs
   with DevTools open cannot be attached.
 - **E7:** the machine must be awake and the daemon reachable.
 - **E8:** extension changes require Chrome Web Store review before release.
+
+#156's E4 probe on Linux Xvfb with a window manager received **46 frames in 7 s
+while minimized** and **47 frames in 7 s behind another focused Chrome window**.
+It checked actual window state via `chrome.windows.get`, using only the test
+harness's CDP attachment to the extension service worker to minimize/restore
+and focus its windows. This does not establish Mac lock/sleep behavior, which
+cannot be reproduced on Linux. The repeatable probe and measurement artifact
+are `tests/daemon/e2e/test_takeover_extension.py` and `_artifacts/extension-e4.json`.
+Subsequent visibility measurements reported `visible` while minimized, covered,
+and even when Chrome confirmed the session tab was inactive. Thus Linux proves
+neither a natural hidden transition nor Mac lock/sleep recovery. The hidden →
+visible transition is covered by a fake-channel unit test; the phone's immediate
+hint is also checked with an explicitly synthetic incoming hidden notice when
+this platform never reports hidden. Mac lock/sleep remains on the real-device
+checklist.
 
 All backends: a JavaScript dialog already open **before the handoff starts**
 is not replayed or adopted. Chromium's `Page.enable` does not re-emit it, and
@@ -324,8 +361,8 @@ A brand-new popup's synchronous-on-load alert/confirm/prompt is likewise not gua
 Dialogs raised after watchers are armed at handoff start, including before the first
 viewer connects or while all viewers are disconnected, remain captured and
 answerable through their owner channel. Native browser UI other than JS dialogs
-(file chooser, permissions, HTTP Basic Auth, passkeys/WebAuthn, credential-save
-bubbles) is not represented in the live view.
+(file chooser, permission prompts, HTTP Basic Auth, passkey/WebAuthn, Chrome's
+password-save bubble) is not represented in the live view.
 
 ### 4e. Phone keyboard input (#155, slice 4)
 
@@ -369,6 +406,22 @@ page and the daemon never branch on backend (ADR-0003).
   rejected with *"Focus moved; tap the field again"*. Retired CDP waits cannot
   hold up a new focus. The Keyboard fallback sends an explicit `bind` queue
   barrier when it has no just-flushed tap; it cannot resurrect a failed click.
+- **Dispatch-time membership.** Before sending an insert, each key phase or
+  each tap phase, the backend-agnostic input worker rechecks `list_tabs`.
+  A result is cached for at most **300 ms measured from query send** (query
+  latency counts toward that budget). An already-expired reply cannot authorise
+  even its first dispatch and is rejected. Thus a tab that leaves the session's
+  group/owned set may still receive
+  input within the remaining **≤300 ms** cache window; this bounded window is
+  accepted for typing cost. A negative result synchronously revokes the shown
+  channel and binding, rejects with the usual tap-again notice, and counts
+  already-accepted queued text as undelivered. An unknown/failed query rejects
+  input without treating unknown membership as an empty set or destroying tabs
+  or watchers. If the failed query belongs to a focus tap, that tap's binding is
+  revoked too, and already-accepted text for it remains undelivered. The shared
+  membership helper runs directly before each `Input.*` send; the focus watch's
+  combined isolated-world check-and-mark can follow it without another await
+  between that final authorisation and dispatch.
 - **Local ack buffer.** The proxy still focuses synchronously in the gesture,
   but commits/keys remain in memory until the binding acknowledgement and are
   then sent FIFO. A quick Hand back/Decline waits for that local flush. Nothing

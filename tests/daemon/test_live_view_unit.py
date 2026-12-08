@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 from types import SimpleNamespace
@@ -208,6 +209,14 @@ class _FakeRelay:
     def remove_event_listener(self, handler) -> None:
         self.listeners.discard(handler)
 
+    async def attach_tab(self, tab_id: int, **kwargs) -> None:
+        pass  # this fixture represents an already available debugger tab
+
+    @contextlib.asynccontextmanager
+    async def page_attachment(self, tab_id: int, **kwargs):
+        await self.attach_tab(tab_id, **kwargs)
+        yield
+
     async def send_cdp(self, tab_id: int, method: str, params: dict[str, Any], *, timeout=None) -> dict:
         self.cdp_calls.append((tab_id, method, dict(params)))
         return {"ok": True, "tab": tab_id, "method": method}
@@ -226,7 +235,14 @@ async def test_extension_page_channel_tab_filtering_send_and_close():
     from browserwright.daemon.server.upstream import PageChannel
 
     # Brief: keep the six blocked browser-level methods unchanged.
-    assert len(_UNSUPPORTED_BROWSER_METHODS) == 6
+    assert _UNSUPPORTED_BROWSER_METHODS == {
+        "Browser.crash",
+        "Browser.close",
+        "Browser.setDownloadBehavior",
+        "Browser.getWindowForTarget",
+        "Browser.getWindowBounds",
+        "Browser.setWindowBounds",
+    }
 
     async def _noop(_v: str) -> None:
         return None
@@ -302,6 +318,45 @@ async def test_extension_page_channel_requires_session_group_membership():
     upstream.target_belongs_to_session = stranger  # type: ignore[method-assign]
     with pytest.raises(RuntimeError, match="does not belong"):
         await upstream.open_page_channel("s1", "ext-tab-42")
+
+
+@pytest.mark.asyncio
+async def test_extension_live_tabs_include_unattached_members_without_changing_facade_targets():
+    from browserwright.daemon.server.extension_upstream import ExtensionUpstream
+    from types import SimpleNamespace
+
+    class MembershipRelay(_FakeRelay):
+        def __init__(self):
+            super().__init__()
+            self.attaches = []
+
+        async def query_group_tabs(self, **kwargs):
+            return {"groupId": 7, "tabs": [
+                {"tabId": 1, "url": "https://one.test/", "title": "One"},
+                {"tabId": 2, "url": "https://two.test/", "title": "Two"},
+            ]}
+
+        def list_ghost_targets(self):
+            return [SimpleNamespace(target_id="ext-tab-1", type="page", url="about:blank", title="")]
+
+        async def attach_tab(self, tab_id, **kwargs):
+            self.attaches.append(tab_id)
+
+    async def noop(_value):
+        pass
+
+    relay = MembershipRelay()
+    upstream = ExtensionUpstream(relay, noop, noop)
+    tabs = await upstream.list_tabs("s1")
+    assert {t["targetId"] for t in tabs} == {"ext-tab-1", "ext-tab-2"}
+    assert relay.attaches == [], "enumerating live tabs must not attach them"
+    targets = await upstream.get_targets({}, "s1")
+    assert [t["targetId"] for t in targets["result"]["targetInfos"]] == ["ext-tab-1"]
+    channel = await upstream.open_page_channel("s1", "ext-tab-2")
+    assert relay.attaches == [2], "an unattached group member needs on-demand debugger attachment"
+    await channel.send("Page.enable", {})
+    assert relay.cdp_calls[-1] == (2, "Page.enable", {})
+    await channel.close()
 
 
 # ---- 3. LiveView screencast service ----------------------------------------
@@ -590,6 +645,157 @@ async def test_live_view_fanout_switch_to_last_viewer_and_nav_events():
     await mgr.stop("h-2")
     assert channels[0].closed
     assert channels[1].closed
+
+
+@pytest.mark.asyncio
+async def test_visibility_probe_hidden_gap_recovers_on_frame_and_deduplicates(monkeypatch):
+    from browserwright.daemon.server import live_view
+
+    monkeypatch.setattr(live_view, "VISIBILITY_POLL_INTERVAL_S", 0.03, raising=False)
+    monkeypatch.setattr(live_view, "EDITABLES_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(live_view, "EDITABLES_MIN_RESCAN_S", 0.01)
+
+    class VisibilityChannel(_FakePageChannel):
+        visibility = "unknown"
+        probes: list[str]
+
+        def __init__(self):
+            super().__init__("t-1")
+            self.probes = []
+
+        async def send(self, method, params=None, *, timeout=10.0):
+            await super().send(method, params, timeout=timeout)
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main"}}}
+            if method == "Page.createIsolatedWorld":
+                return {"executionContextId": 17}
+            if method == "Runtime.evaluate":
+                if params.get("expression") == "document.visibilityState":
+                    assert params["contextId"] == 17
+                    assert params["returnByValue"] is True
+                    self.probes.append(self.visibility)
+                    if self.visibility == "timeout":
+                        raise asyncio.TimeoutError
+                    return {"result": {"value": self.visibility}}
+                return {"result": {"value": []}}
+            return {}
+
+    async def until(predicate):
+        async with asyncio.timeout(1):
+            while not predicate():
+                await asyncio.sleep(0.005)
+
+    ch = VisibilityChannel()
+
+    async def open_channel(_sid, _tid):
+        return ch
+
+    async def front(_sid):
+        return {"targetId": "t-1", "url": "https://app.example/", "title": "App"}
+
+    mgr = live_view.LiveViewManager(open_channel=open_channel, resolve_front_tab=front)
+    conn = _FakeViewerConn()
+
+    def gaps():
+        return [json.loads(m) for m in conn.messages
+                if isinstance(m, str) and json.loads(m)["type"] == "stream"]
+
+    try:
+        viewer = await mgr.add_viewer("h-visible", "s1", conn)
+        await until(lambda: len(ch.probes) >= 2)
+        assert gaps() == [], "unknown visibility must not hide an ordinary static page"
+        ch.visibility = "timeout"
+        await until(lambda: "timeout" in ch.probes)
+        assert gaps() == [], "a failed probe is unknown, not hidden"
+        ch.emit("Page.screencastFrame", {
+            "data": base64.b64encode(b"BEFORE-GAP").decode(), "sessionId": 100,
+            "metadata": {"deviceWidth": 800, "deviceHeight": 600},
+        })
+        await asyncio.wait_for(conn.binary_received.wait(), 1)
+        ch.visibility = "hidden"
+        await until(lambda: len(gaps()) == 1)
+        assert gaps() == [{"type": "stream", "active": False, "reason": "hidden"}]
+        await until(lambda: ch.probes.count("hidden") >= 3)
+        assert len(gaps()) == 1
+        assert [m for m, _ in ch.sent].count("Page.bringToFront") == 2  # start + hidden transition
+        ch.visibility = "visible"
+        await until(lambda: "visible" in ch.probes)
+        late = _FakeViewerConn()
+        late_viewer = await mgr.add_viewer("h-visible", "s1", late)
+        await asyncio.sleep(0.05)
+        assert b"BEFORE-GAP" not in late.messages, "visible is not recovery: only a post-gap JPEG may replay"
+        await until(lambda: any(isinstance(m, str) and json.loads(m).get("reason") == "hidden"
+                                for m in late.messages))
+        ch.emit("Page.screencastFrame", {
+            "data": base64.b64encode(b"RESUMED").decode(), "sessionId": 101,
+            "metadata": {"deviceWidth": 800, "deviceHeight": 600},
+        })
+        await until(lambda: b"RESUMED" in conn.messages and b"RESUMED" in late.messages)
+        ch.visibility = "hidden"
+        await until(lambda: len(gaps()) == 2)
+        assert gaps()[1]["reason"] == "hidden"
+        await until(lambda: [m for m, _ in ch.sent].count("Page.bringToFront") == 3)
+        await mgr.remove_viewer("h-visible", late_viewer)
+        await mgr.remove_viewer("h-visible", viewer)
+        probes = len(ch.probes)
+        await asyncio.sleep(0.1)
+        assert len(ch.probes) == probes, "no visibility probing without a viewer"
+    finally:
+        await mgr.stop("h-visible")
+
+
+@pytest.mark.asyncio
+async def test_received_pre_gap_frame_waiting_for_ack_cannot_recover_or_replay():
+    from browserwright.daemon.server.live_view import LiveViewManager
+
+    class AckGateChannel(_FakePageChannel):
+        def __init__(self):
+            super().__init__("t-1")
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.acked = []
+
+        async def send(self, method, params=None, *, timeout=10):
+            if method == "Page.screencastFrameAck":
+                if params["sessionId"] == 1:
+                    self.entered.set()
+                    await self.release.wait()
+                self.acked.append(params["sessionId"])
+            return await super().send(method, params, timeout=timeout)
+
+    ch = AckGateChannel()
+
+    async def open_channel(_sid, _tid):
+        return ch
+
+    async def front(_sid):
+        return {"targetId": "t-1", "url": "https://one.test/", "title": "One"}
+
+    async def until(predicate):
+        async with asyncio.timeout(1):
+            while not predicate():
+                await asyncio.sleep(0.005)
+
+    mgr = LiveViewManager(open_channel=open_channel, resolve_front_tab=front)
+    first = _FakeViewerConn()
+    try:
+        await mgr.add_viewer("h-gap-receipt", "s1", first)
+        ch.emit("Page.screencastFrame", {"data": base64.b64encode(b"FIRST").decode(), "sessionId": 1})
+        await asyncio.wait_for(ch.entered.wait(), 1)
+        ch.emit("Page.screencastFrame", {"data": base64.b64encode(b"QUEUED-OLD").decode(), "sessionId": 2})
+        mgr.get("h-gap-receipt")._announce_stream_gap(reason="hidden")
+        ch.release.set()
+        await until(lambda: 2 in ch.acked)  # stale frames still release Chrome's backpressure
+        late = _FakeViewerConn()
+        await mgr.add_viewer("h-gap-receipt", "s1", late)
+        await asyncio.sleep(0.05)
+        assert not any(isinstance(m, bytes) for m in late.messages), "pre-gap receipt became false recovery"
+        assert any(isinstance(m, str) and json.loads(m).get("reason") == "hidden" for m in late.messages)
+        ch.emit("Page.screencastFrame", {"data": base64.b64encode(b"POST-GAP").decode(), "sessionId": 3})
+        await until(lambda: b"POST-GAP" in late.messages)
+    finally:
+        ch.release.set()
+        await mgr.stop("h-gap-receipt")
 
 
 @pytest.mark.asyncio
