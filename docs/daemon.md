@@ -262,9 +262,9 @@ takeover 页的 **Vault** 面板用 `approved-secret list --json` 搜 secretary 
 - 每次用户点一次 fill 只跑**一次** `approved-secret exec`（退出码 75 = 尚未批准 → 页面给出 **Retry**，绝不自动重试，因为每次 exec 都会生成一张新的 Telegram 卡）。
 - 值通道：daemon 在 `XDG_RUNTIME_DIR`（无则 `BS_HOME`）下建 0700 私有目录和一次性 Unix socket，把 `"<socket path>\t<token>"` 一行写进 `approved-secret` 的 **stdin**；子进程 `browserwright.daemon.vault_child` 从 `BROWSERWRIGHT_VAULT_VALUE` 读值并写回 socket。argv 保持固定（reason 只含 item/field/domain），所以 secretary 的「首次命令通知」不会每次填值都打扰用户；值不进 argv、stdout/stderr、日志或磁盘。
 - `exec` 的 cwd 固定为 daemon state dir（`BS_HOME`，默认 `~/.browserwright`），使 secretary 的 grant（按 caller/client/repo/item/field）在服务方式启动时也能复用。
-- 每次填值前 daemon 先等该 viewer 的 focus tap 完成并确认；值真正插入前（FIFO 最终发送点）再跑一次 #155 的 focus check，并把 handoff 仍 pending 作为硬条件。Tab / 页面脚本在审批期间挪走焦点时，值被丢弃，页面提示重新 tap。handoff 结束时先冻结输入、清掉排队的 vault 值，再取消 exec。
-- 页面可能把字段值回显进 title 或 URL hash；本 handoff 内已填入的确切值（含 URL 编码形式）在 `tab` / `tabs` / `state` 等出站字符串中替换为 `•••`，handoff 结束即丢弃。该清洗只覆盖 vault 值；手机手打文本的同类回显不在 #157 范围。
-- `browserwright-daemon install` 在未显式给 `--secretary-bin` 时会自动解析并写入找到的绝对路径（没有则什么都不存，运行时回退 PATH + `~/.local/bin`）；`install --force` 继续沿用已安装值。
+- 每次填值前 daemon 先等该 viewer 的 focus tap 完成并确认；值真正插入前（FIFO 最终发送点）再跑一次 #155 focus check，并由 `PageChannel.send(guard=…)` 在写 socket/relay 前的最后一个同步步骤复核 handoff 仍 pending、binding 仍当前。Tab / 页面脚本在审批期间挪走焦点时，值被丢弃，页面提示重新 tap。handoff 结束时先冻结输入、清掉排队的 vault 值，再取消 exec。
+- 页面可能把字段值回显进 title 或 URL hash；已填入的确切值保存在 Handoff 记录（仅内存，随记录清理）中，所有出站 ws 文本（tab/tabs/state/editables/dialog 等）和 HTTP 页面在发送边界统一清洗：字段含原值或 `unquote`/`unquote_plus` 后含原值时整体替换，URL 变成 origin + `/•••`，其他字符串变成 `•••`。该清洗只覆盖 vault 值；手机手打文本的同类回显不在 #157 范围。
+- `browserwright-daemon install` 优先使用已加载的 `cfg.secretary_bin`（flag > env > toml），未设置时才自动解析并写入找到的绝对路径（没有则什么都不存，运行时回退 PATH + `~/.local/bin`）；`install --force` 继续沿用已安装值。
 - handoff 结束（hand back / decline / cancel / 过期）会取消等待中的搜索/填值并杀掉 daemon 自己启动的进程组；结束后的 `vault-*` 消息被中央 pending gate 拒绝。
 - 日志只有消息类型和退出码；收到的值只在内存里存在到 `Input.insertText` 为止。
 

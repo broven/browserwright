@@ -580,9 +580,12 @@ same pending gate and the same `PageChannel`; no backend branching (ADR-0003).
   with the matching token, rejects wrong-token and later connections without
   reading further, holds the value in memory, closes and unlinks the listener
   and directory, then inserts through #155's FIFO insert path. On the fill
-  deadline the daemon cancels the connection tasks, closes the listener and
-  removes the directory in that order, without waiting for the peer; a timeout
-  (exec's ~100 s + slack) therefore cannot be extended by an open client.
+  deadline the daemon cancels every registered connection task, closes every
+  writer, closes the listener, then removes the directory, in that order and
+  without waiting for the peer. The connection callback registers its task and
+  writer as its first statements, before any await; a callback accepted at the
+  deadline sees the closed flag and closes without reading. A timeout (exec's
+  ~100 s + slack) therefore cannot be extended by an open client.
 - **One exec per tap, no auto-retry.** A fill tap starts exactly one `exec`
   (a running fill blocks a second). States shown on the page: `waiting`
   ("Waiting for your approval in Telegram…"), `pending-approval` on exit 75
@@ -607,17 +610,28 @@ same pending gate and the same `PageChannel`; no backend branching (ADR-0003).
   is discarded and the same "tap the field and fill again" message is shown.
 - **No insertion after handoff end.** The FIFO worker checks that the handoff
   is still pending immediately before every insert (typed text and vault
-  values). The state-change hook freezes input admission, purges queued vault
-  inserts (resolving their fill receipt), and only then awaits cancellation of
-  the exec task; the live view's stop drains any remaining queue.
+  values), and the transport re-checks at the wire. `PageChannel.send` takes an
+  optional `guard`; both adapters call it synchronously as the very last step
+  before the socket/relay write, with no await after it, and raise instead of
+  writing when it returns False. Inserts pass
+  `guard=lambda: handoff is pending and binding is current`. The state-change
+  hook freezes input admission, purges queued vault inserts (resolving their
+  fill receipt), and only then awaits cancellation of the exec task; the live
+  view's stop drains any remaining queue.
 - **Metadata echo scrubbing.** A page can copy a field's value into its title
-  or URL (hash), and those strings appear in `tab`, `tabs`, and `state`
-  messages. After a vault fill the exact value (raw and percent-encoded) is
-  held in daemon memory for the rest of that handoff and replaced with `•••`
-  in every outgoing URL/title/domain/state/dialog string, including the final
-  handback state. The list is dropped when the handoff ends and is never
-  logged. Typed text is not covered by this scrub (out of scope for #157) and
-  has the same page-echo exposure.
+  or URL (hash), and those strings appear in outgoing takeover messages/pages.
+  The exact filled values live on the **Handoff record** (daemon memory only,
+  dropped when the registry prunes the handoff). One scratch function runs at
+  the send boundary on every ws text payload (tab, tabs, state, final,
+  editables, dialog, all of them) and every HTTP page (pending list, handoff
+  page, ended page, `/api/handoffs`). A field is replaced whole when it
+  contains a value raw, after `urllib.parse.unquote`, or after
+  `unquote_plus`: a URL becomes its origin plus `/•••`, any other string
+  becomes `•••`. Matching therefore covers `encodeURIComponent` and form
+  encoding of values containing `/`, `!`, spaces and `+`. A viewer that
+  reconnects during hand-back gets the same scrubbed `state`. This does not
+  depend on the live view. Typed text is not covered by this scrub (out of
+  scope for #157) and has the same page-echo exposure.
 - **Endpoints only while pending.** `{"type":"vault-search","query"}` →
   `{"type":"vault-results","items":[…]}` and
   `{"type":"vault-fill","item","field"}` → `{"type":"vault-status","state",…}`
