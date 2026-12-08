@@ -103,7 +103,11 @@ The local target is fine. Before serving, in the admin console:
   3. The Service's page: decide this host's ($(hostname)) approval. If it is still
      approved from an earlier run, serving goes live at once; revoke it first to
      start closed, and approve it after serving.
-Then run:  $0 --publish
+A serve left from an earlier run (see \`tailscale serve status\`) is live whenever a
+listener is up on its port and the host is approved: to start closed, run
+\`$0 --remove\` and revoke the host before starting the dev daemon.
+Then run (this pins the port just checked):
+  BROWSERWRIGHT_DEV_TAKEOVER_PORT=$PORT $0 --publish
 EOF
   exit 0
 fi

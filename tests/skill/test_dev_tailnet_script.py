@@ -171,3 +171,34 @@ def test_remove_only_clears_this_hosts_serve(tmp_path):
     assert rc == 0, out
     assert calls == [f"tailscale serve clear {SVC}"]
     assert "revoke this host" in out
+
+
+def test_the_printed_publish_command_serves_the_port_that_was_checked(tmp_path):
+    """Copy the check's "Then run" line into a fresh shell without the port variable."""
+    async def main():
+        registry = HandoffRegistry()
+        server = TakeoverServer(cfg=Config(takeover_port=0, takeover_public_url=PUBLIC),
+                                daemon=SimpleNamespace(handoffs=registry))
+        await server.start()
+        try:
+            rc, out, _calls = await run_script(tmp_path, server.port)
+            assert rc == 0, out
+            lines = out.splitlines()
+            command = lines[lines.index("Then run (this pins the port just checked):") + 1].strip()
+            log = tmp_path / "calls.log"
+            log.write_text("")
+            env = {k: v for k, v in os.environ.items() if k != "BROWSERWRIGHT_DEV_TAKEOVER_PORT"}
+            env.update(PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}", FAKE_LOG=str(log))
+            p = await asyncio.create_subprocess_shell(
+                command, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out2, _ = await p.communicate()
+            calls = [c for c in log.read_text().splitlines() if not c.startswith("tailscale status")]
+            return server.port, p.returncode, out2.decode(), calls
+        finally:
+            await server.stop()
+            await registry.aclose()
+
+    port, rc, out, calls = asyncio.run(main())
+    assert port != 21992
+    assert rc == 0, out
+    assert calls == [f"tailscale serve --bg --service={SVC} --https=443 http://127.0.0.1:{port}"]
