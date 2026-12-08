@@ -115,6 +115,57 @@ FOCUS_VERDICT_FN = r"""function () { try {
 } catch (e) { return "unknown"; } }"""
 
 
+#: Focus watch for an active input binding, kept in the editables isolated
+#: world (the page can't see or change it). After a verified tap (or an
+#: explicit Keyboard bind) it remembers the focused element; before each
+#: insert/key it checks focus is still there. Focus may *follow our own
+#: input* (phone Tab, OTP boxes that jump on their own, also via
+#: setTimeout): a focus change within FOLLOW_MS after our last input
+#: started is adopted. Any other change (desktop Tab, a page script later) revokes the
+#: binding. Reads no values.
+FOCUS_WATCH_JS = r"""(() => {
+  if (!globalThis.__bwFocusWatch) {
+    const deep = () => {
+      let a = document.activeElement;
+      for (let i = 0; i < 64 && a; i++) {
+        if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+        if (a.tagName === "IFRAME") {
+          let d = null;
+          try { d = a.contentDocument; } catch (e) { d = null; }
+          if (d && d.activeElement && d.activeElement !== d.body) { a = d.activeElement; continue; }
+        }
+        break;
+      }
+      return a;
+    };
+    const w = { bound: null, id: null, changedAt: -1e9, inputAt: -1e9, deep };
+    document.addEventListener("focusin", () => { w.changedAt = performance.now(); }, true);
+    globalThis.__bwFocusWatch = w;
+  }
+  return true;
+})()"""
+FOCUS_FOLLOW_MS = 1000
+
+
+def focus_watch_call(op: str, binding_id: int) -> str:
+    """Expression for one focus-watch operation (``capture``/``check``/``input``)."""
+    bid = int(binding_id)
+    if op == "capture":
+        body = f"w.bound = w.deep(); w.id = {bid}; w.inputAt = -1e9; return !!w.bound;"
+    elif op == "input":
+        body = f"if (w.id === {bid}) w.inputAt = performance.now(); return true;"
+    else:  # check
+        body = (
+            f"if (w.id !== {bid} || !w.bound) return false;"
+            " const a = w.deep(); if (a === w.bound) return true;"
+            " const dt = w.changedAt - w.inputAt;"
+            f" if (dt >= 0 && dt <= {FOCUS_FOLLOW_MS} && a && a !== document.body)"
+            " { w.bound = a; return true; }"
+            " return false;"
+        )
+    return f"(() => {{ const w = globalThis.__bwFocusWatch; if (!w) return false; {body} }})()"
+
+
 async def focus_verdict(send: Callable[..., Awaitable[Any]], x: float, y: float) -> str:
     """"match" | "mismatch" | "unknown" for a tap at viewport CSS (x, y).
 
@@ -862,8 +913,33 @@ class HandoffLiveView:
             verdict = await self._tap_focus_verdict(action, x, y)
             if verdict != "match":
                 raise _FocusNotConfirmed(verdict)
+            if not await self._focus_watch(action, "capture"):
+                raise _FocusNotConfirmed("unknown")
+        elif self._action_binding_is_current(action):
+            # A plain tap's binding types into whatever the click focused;
+            # it follows the same focus watch from here on.
+            await self._focus_watch(action, "capture")
         if self._current_binding is action.binding:
             self._focus_failed = False
+
+    async def _focus_watch(self, action: QueuedInput, op: str) -> bool:
+        """Run one focus-watch op in the isolated world; any doubt is False."""
+        ctx_id = await self._ensure_editables_context(
+            action.channel_gen, self._editables_doc_gen, action.channel,
+        )
+        if ctx_id is None:
+            return False
+        try:
+            for expression in (FOCUS_WATCH_JS, focus_watch_call(op, action.binding.id)):
+                res = await action.channel.send("Runtime.evaluate", {
+                    "expression": expression, "contextId": ctx_id, "returnByValue": True,
+                }, timeout=EDITABLES_EVAL_TIMEOUT_S)
+                value = (res.get("result") or {}).get("value") if isinstance(res, dict) else None
+                if value is not True:
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - treated as "not proven"
+            return False
 
     async def _tap_focus_verdict(self, action: QueuedInput, x: float, y: float) -> str:
         """Did the click focus the editable under it? (see ``focus_verdict``)"""
@@ -961,17 +1037,31 @@ class HandoffLiveView:
                             self._focus_moved(action)
                             continue
                         self._activate_binding(action.binding)
+                        # The Keyboard fallback types into whatever is focused
+                        # now; from here on it follows the same focus watch.
+                        await self._focus_watch(action, "capture")
                         self._ack_binding(action.binding, action.request_id)
                         continue
                     if not self._action_binding_is_current(action):
                         self._focus_moved(action)
                         continue
                     self._active_input_action = action
+                    if action.kind in ("insert", "key") and not await self._focus_watch(action, "check"):
+                        # Focus left the field this binding was verified for
+                        # (and not as a result of our own input): revoke.
+                        if self._current_binding is action.binding:
+                            self._current_binding = None
+                        self._focus_moved(action)
+                        continue
                     if action.kind == "tap":
                         await self._run_tap(action)
                     elif action.kind == "insert":
+                        # Mark *before* sending: the page may move focus inside
+                        # its input handler, i.e. during insertText.
+                        await self._focus_watch(action, "input")
                         await action.channel.send("Input.insertText", {"text": action.args[0]}, timeout=10.0)
                     else:
+                        await self._focus_watch(action, "input")
                         await self._dispatch_key(action)
                 except asyncio.CancelledError:
                     raise

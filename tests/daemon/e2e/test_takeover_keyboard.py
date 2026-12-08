@@ -118,6 +118,37 @@ class _KeyboardSite:
                         "<input id='popup-field' autofocus autocomplete='off' "
                         "style='margin:40px;width:300px;height:50px;font-size:20px'>"
                     )
+                if self.path == "/otp":
+                    # Two one-time-code rows: one advances in the input handler,
+                    # one via setTimeout(0); plus a field the page focuses by
+                    # itself 4 s after `armSteal()` (a stand-in for a desktop Tab).
+                    boxes = "".join(
+                        f"<input id='{row}{i}' class='otp' maxlength='1' autocomplete='otp-{row}{i}'"
+                        f" style='position:absolute;left:{40 + i * 70}px;top:{top}px;width:50px;"
+                        "height:50px;font-size:28px'>"
+                        for row, top in (("s", 40), ("t", 140)) for i in range(4)
+                    )
+                    body = (
+                        "<!doctype html><title>OTP Stage</title><body style='margin:0'>" + boxes +
+                        "<input id='other' autocomplete='other-field' style='position:absolute;"
+                        "left:40px;top:260px;width:300px;height:40px'>"
+                        "<input id='steal-src' autocomplete='steal-src' style='position:absolute;"
+                        "left:40px;top:330px;width:300px;height:40px'>"
+                        "<script>"
+                        "for (const row of ['s','t']) for (let i = 0; i < 4; i++) {"
+                        "  const el = document.getElementById(row + i);"
+                        "  el.addEventListener('input', () => {"
+                        "    const next = document.getElementById(row + (i + 1));"
+                        "    if (!next || !el.value) return;"
+                        "    if (row === 's') next.focus(); else setTimeout(() => next.focus(), 0);"
+                        "  });"
+                        "}"
+                        # The first keystroke in #steal-src makes the page move focus
+                        # to #other 3 s later: well outside the follow window.
+                        "document.getElementById('steal-src').addEventListener('input', () =>"
+                        " setTimeout(() => document.getElementById('other').focus(), 3000), {once: true});"
+                        "</script></body>"
+                    )
                 if self.path.startswith("/suggest?"):
                     site.suggest_queries.extend(
                         urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("q", [])
@@ -1036,6 +1067,70 @@ def test_click_that_does_not_take_focus_never_types_into_the_previous_field(
             note = phone.page.evaluate(
                 "() => (document.getElementById('status-note') || {}).textContent || ''")
             assert "tap" in note.lower(), note
+            phone.decline()
+            phone.wait_for_ws_closed()
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+def _wait_otp_editables(phone) -> None:
+    phone.wait_for_frames(1, timeout=25.0)
+    phone.wait_for_editables(
+        lambda rs: any(r.get("autocomplete") == "otp-s0" for r in rs), timeout=20.0)
+
+
+def _otp_session(runtime_dir: str, site: _KeyboardSite, name: str) -> str:
+    sid = _open_session(runtime_dir, site, name)
+    nav = _cli(["-s", sid, "-e", f"page.goto({site.base_url + '/otp'!r})"], runtime_dir)
+    assert nav.returncode == 0, nav.stderr
+    return sid
+
+
+@pytest.mark.parametrize("row", ["s", "t"])
+def test_typing_follows_one_time_code_boxes_that_advance_on_their_own(
+    e2e_cdp_daemon, kb_site, takeover_phone, row,
+):
+    sid = _otp_session(e2e_cdp_daemon, kb_site, f"kb-otp-{row}")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Enter the code")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_otp_editables(phone)
+            phone.tap_editable(autocomplete=f"otp-{row}0")
+            for digit in "4721":
+                phone.type_text(digit)
+                phone.page.wait_for_timeout(250)
+            for i, digit in enumerate("4721"):
+                _wait_remote_value(sid, e2e_cdp_daemon, f"#{row}{i}", digit)
+            phone.decline()
+            phone.wait_for_ws_closed()
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+def test_focus_moved_by_the_page_later_revokes_the_binding(
+    e2e_cdp_daemon, kb_site, takeover_phone,
+):
+    sid = _otp_session(e2e_cdp_daemon, kb_site, "kb-steal")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Focus watch")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_otp_editables(phone)
+            phone.tap_editable(autocomplete="steal-src")
+            phone.type_text("9")
+            _wait_remote_value(sid, e2e_cdp_daemon, "#steal-src", "9")
+            phone.page.wait_for_timeout(4500)   # the page moved focus to #other meanwhile
+            phone.type_text("X")
+            phone.page.wait_for_function(
+                "() => (document.getElementById('status-note') || {}).textContent"
+                ".toLowerCase().includes('tap')", timeout=10000)
+            assert _read_value(sid, e2e_cdp_daemon, "#other") == "", "typed into a field focus moved to later"
+            assert _read_value(sid, e2e_cdp_daemon, "#steal-src") == "9"
             phone.decline()
             phone.wait_for_ws_closed()
         finally:

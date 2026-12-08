@@ -260,3 +260,27 @@ async def test_keyboard_fallback_is_offered_only_when_focus_is_unknown():
         await asyncio.wait_for(page.inserted.wait(), 1)
         # The explicit fallback types into whatever the page has focused.
         assert page.delivery_focus == [("Z", page.focused)]
+
+
+async def test_focus_moved_by_someone_else_after_a_verified_tap_revokes_the_binding():
+    async with takeover() as (_server, _registry, _handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        binding = await editable_tap(ws, context, 101, x=10)
+        await ws.send(json.dumps({"type": "insert", "text": "a", **binding}))
+        await asyncio.wait_for(page.inserted.wait(), 1)
+        page.inserted.clear()
+        page.watch_after_input = False      # some time passes
+        page.focused = "desktop-tabbed-field"  # the desktop user presses Tab
+        await ws.send(json.dumps({"type": "insert", "text": "X", **binding}))
+        await receive(ws, lambda msg: msg.get("code") == "focus_moved")
+        assert page.delivery_focus == [("a", "field-at-10.0")]
+
+
+async def test_focus_moved_by_our_own_tab_is_followed():
+    async with takeover() as (_server, _registry, _handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        binding = await editable_tap(ws, context, 102, x=10)
+        await ws.send(json.dumps({"type": "key", "key": "Tab", **binding}))
+        await ws.send(json.dumps({"type": "insert", "text": "next", **binding}))
+        await asyncio.wait_for(page.inserted.wait(), 1)
+        assert page.delivery_focus == [("next", "next-field")]

@@ -442,6 +442,41 @@ page and the daemon never branch on backend (ADR-0003).
   read and a suggestion request echoing it, and scans logs plus state/runtime
   files with `grep -r` before and after session shutdown.
 
+### 4f. Where typed text goes: focus verdict + focus watch (#155 review outcome)
+
+Text goes to whatever the remote page has focused (`Input.insertText`), so
+the daemon has to keep that equal to the field the user tapped:
+
+- **After a tap on an editable rect:** Chromium hit-tests the point
+  (`DOM.getNodeForLocation`; frames, transforms and shadow DOM included), and
+  `FOCUS_VERDICT_FN`, called on that node, compares its field (exact native
+  control, label control, editing host, `role=textbox`) with the deepest
+  focused element. The verdict is `match`, `mismatch` or `unknown`. Only
+  `match` lets text follow. A verified `mismatch` refuses the Keyboard
+  fallback until a new tap succeeds. Only `unknown` (for example a
+  cross-origin frame) offers the explicit Keyboard fallback (E3).
+- **Focus watch (in the editables isolated world):** a verified tap, a plain
+  tap or a Keyboard bind captures the focused element. Before every insert
+  or key, focus must still be on it. A focus change within 1 s after our own
+  input started is followed: phone Tab, and OTP boxes that jump on their own,
+  synchronously or via `setTimeout`. Any other change revokes the binding
+  ("Focus moved; tap the field again"), and already accepted text counts as
+  undelivered. This covers a desktop user pressing Tab and a page moving focus
+  later.
+
+**Accepted residual (Q29: a convention, not a guarantee against the page).**
+`FOCUS_VERDICT_FN` runs in the page's main world, so a page that wants to
+can make its own verdict say `match`. Examples: replacing prototype methods,
+or rearranging its DOM during the click (an element that hides on click, a
+sub-pixel boundary). A focus change that lands within the 1 s follow window
+of our own input is also adopted. **In those cases a page can make the
+user's typing land in another field of the same page.** The text never
+leaves that page or site, and the user sees it in the live view. Six review
+rounds kept finding new layouts of this kind. Rather than keep chasing them,
+we stopped here; an oracle reviewed that decision. Vault fills (#157) add
+their own guards on top: no fill on an unverified (Keyboard) binding, and a
+plaintext confirmation before a password goes into a non-password field.
+
 ## Consequences
 
 - Agents never wedge the executor waiting for a human and never lose `state`

@@ -37,6 +37,8 @@ class SlowPage:
         # A page that cancels mousedown: the click "succeeds" but focus stays.
         self.cancel_focus = False
         self.unknown_focus = False  # e.g. a cross-origin frame: can't tell
+        self.watch_bound = None
+        self.watch_after_input = False
         self.fail_keys = False
 
     async def send(self, method, params=None, *, timeout=10):
@@ -86,8 +88,29 @@ class SlowPage:
                 return {"result": {"value": "unknown"}}
             return {"result": {"value": "match" if self.focused.startswith("field-at-") else "mismatch"}}
         elif method == "Runtime.evaluate":
+            expr = params.get("expression", "")
+            if "__bwFocusWatch" in expr:
+                return {"result": {"value": self._focus_watch(expr)}}
             return {"result": {"value": []}}
         return {}
+
+    def _focus_watch(self, expr):
+        # Mirrors live_view.FOCUS_WATCH_JS: bound field, follow focus moves
+        # caused by our own input, revoke on any other change.
+        if "w.bound = w.deep()" in expr:
+            self.watch_bound, self.watch_after_input = self.focused, False
+            return True
+        if "w.inputAt = performance.now()" in expr:
+            self.watch_after_input = True
+            return True
+        if "const a = w.deep()" in expr:
+            if self.focused == self.watch_bound:
+                return True
+            if self.watch_after_input:
+                self.watch_bound, self.watch_after_input = self.focused, False
+                return True
+            return False
+        return True  # install
 
     def subscribe(self, callback):
         self.subscribers.append(callback)
