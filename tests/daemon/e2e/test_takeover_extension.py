@@ -7,6 +7,8 @@ no production extension hook or blocked browser method is needed.
 from __future__ import annotations
 
 import json
+import os
+import platform
 import time
 
 import pytest
@@ -40,6 +42,12 @@ def _new_session(runtime, url, name):
     return sid
 
 
+def _environment():
+    return {"platform": platform.platform(), "display": os.environ.get("DISPLAY"),
+            "wayland_display": os.environ.get("WAYLAND_DISPLAY"),
+            "headless": os.environ.get("BW_E2E_HEADLESS") == "1"}
+
+
 def _visibility(worker, tab_id):
     return worker.eval(
         f"chrome.debugger.sendCommand({{tabId:{tab_id}}}, 'Runtime.evaluate', "
@@ -55,6 +63,7 @@ def _measure(phone, seconds=7):
             "hint_visible": phone.page.locator("#no-frames-hint").is_visible()}
 
 
+@pytest.mark.skipif(os.environ.get("BW_E2E_HEADLESS") == "1", reason="E4 window measurements require headful Chrome")
 def test_01_e4_minimized_and_unfocused_frames(
     extension_workspace, e2e_chrome, patched_ext_dir, interactive_site,
     takeover_phone, e2e_artifacts_dir,
@@ -62,7 +71,7 @@ def test_01_e4_minimized_and_unfocused_frames(
     runtime = extension_workspace
     sid = _new_session(runtime, interactive_site.base_url + "/stage", "extension-e4")
     worker = _Worker(e2e_chrome, _extension_id_from_path(patched_ext_dir))
-    record = {"platform": "Linux Xvfb", "control": "test CDP -> extension service worker",
+    record = {"environment": _environment(), "control": "test CDP -> extension service worker",
               "mac_lock_sleep": "not reproducible on Linux; not measured"}
     phone = None
     window_id = None
@@ -121,6 +130,7 @@ def test_01_e4_minimized_and_unfocused_frames(
         _cli(["session", "end", sid], runtime)
 
 
+@pytest.mark.skipif(os.environ.get("BW_E2E_HEADLESS") == "1", reason="Visibility measurements require headful Chrome")
 def test_background_visibility_measurement_and_hidden_notice_ui(
     extension_workspace, e2e_chrome, patched_ext_dir, interactive_site, takeover_phone,
     e2e_artifacts_dir,
@@ -166,6 +176,7 @@ def test_background_visibility_measurement_and_hidden_notice_ui(
         notices = phone.page.evaluate("() => __hiddenNotices")
         state = worker.eval(f"chrome.tabs.get({tab_id}).then(t => ({{active:t.active}}))")
         (e2e_artifacts_dir / "extension-visibility-probe.json").write_text(json.dumps({
+            "environment": _environment(),
             "background_tab_visibility": measured, "session_tab_state": state,
             "hidden_notices": notices,
         }, indent=2) + "\n")
@@ -189,6 +200,7 @@ def test_background_visibility_measurement_and_hidden_notice_ui(
         phone.wait_for_frames(phone.frame_count() + 3)
         assert not phone.page.locator("#no-frames-hint").is_visible()
         (e2e_artifacts_dir / "extension-visibility.json").write_text(json.dumps({
+            "environment": _environment(),
             "background_tab_visibility": measured, "hidden_notices": notices,
             "ui_notice_source": "real" if notices else "synthetic",
             "recovered_visibility": _visibility(worker, tab_id),

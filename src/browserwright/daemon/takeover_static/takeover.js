@@ -46,6 +46,7 @@
   let lastFrameFocusGen = 0;
   let lastFrameMeta = null;
   let pendingFrameMeta = null;
+  let gapEpoch = 0;
   let currentTab = { targetId: "", focusGen: 0, url: "", title: "" };
   let sessionTabs = [];
   let activeDialog = null;
@@ -248,6 +249,7 @@
   // first frame) starts the no-frames countdown; the next frame clears it.
   function applyStreamUpdate(msg) {
     if (msg.active) return;
+    gapEpoch += 1;
     if (msg.reason === "hidden") {
       showNoFramesHintNow();
       return;
@@ -425,9 +427,11 @@
     currentBlobUrl = nextUrl;
 
     const header = pendingFrameMeta;
+    const receivedGapEpoch = gapEpoch;
     pendingFrameMeta = null;
     frameImg.onload = function () {
-      if (frameImg.src !== nextUrl || !header) return;
+      if (frameImg.src !== nextUrl || !header || receivedGapEpoch !== gapEpoch ||
+          header.gapEpoch !== gapEpoch) return;
       // Commit routing metadata only with the JPEG that actually loaded, not
       // with newer tab/editable state or a still-decoding replacement frame.
       frameImg.hidden = false;
@@ -1267,7 +1271,7 @@
         } else if (msg.type === "tabs") {
           renderTabs(msg.tabs);
         } else if (msg.type === "frame") {
-          pendingFrameMeta = msg;
+          pendingFrameMeta = { ...msg, gapEpoch };
         } else if (msg.type === "editables") {
           applyEditables(msg);
         } else if (msg.type === "binding") {
