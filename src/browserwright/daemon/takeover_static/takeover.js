@@ -41,6 +41,7 @@
   const vaultResults = document.getElementById("vault-results");
   const vaultStatus = document.getElementById("vault-status");
   const vaultRetry = document.getElementById("vault-retry");
+  const vaultConfirm = document.getElementById("vault-confirm");
   let vaultBinding = null;
   let vaultSelection = null;
   let vaultWaiting = false;
@@ -1268,10 +1269,11 @@
       vaultStatus.textContent = msg.message || "";
     }
     if (vaultRetry) vaultRetry.hidden = msg.state !== "pending-approval";
+    if (vaultConfirm) vaultConfirm.hidden = msg.state !== "confirm";
     if (vaultResults) vaultResults.querySelectorAll("button").forEach(b => { b.disabled = vaultWaiting; });
   }
 
-  function fillVault(item, field) {
+  function fillVault(item, field, confirmPlaintext) {
     if (vaultWaiting) return;
     if (!vaultBinding || !Number.isInteger(vaultBinding.bindingId)) {
       applyVaultStatus({state: "error", message: STALE_INPUT_MESSAGE});
@@ -1279,7 +1281,9 @@
     }
     vaultSelection = {item: item, field: field};
     applyVaultStatus({state: "waiting", message: "Waiting for your approval in Telegram…"});
-    if (!sendJson(Object.assign({type: "vault-fill", item: item, field: field}, vaultBinding))) {
+    var payload = Object.assign({type: "vault-fill", item: item, field: field}, vaultBinding);
+    if (confirmPlaintext) payload.confirmPlaintext = true;
+    if (!sendJson(payload)) {
       applyVaultStatus({state: "error", message: "Connection closed. Refresh to check status."});
     }
   }
@@ -1338,6 +1342,9 @@
     });
     vaultRetry.addEventListener("click", function() {
       if (vaultSelection) fillVault(vaultSelection.item, vaultSelection.field);
+    });
+    vaultConfirm.addEventListener("click", function() {
+      if (vaultSelection) fillVault(vaultSelection.item, vaultSelection.field, true);
     });
   }
 

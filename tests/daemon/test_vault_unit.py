@@ -189,9 +189,83 @@ async def test_receiver_cleanup_races_a_connection_at_the_deadline(tmp_path, mon
     writer.close()
 
 
+async def test_vault_fill_requires_a_verified_tap_binding():
+    from .test_takeover_keyboard_unit import receive, takeover
+
+    async with takeover() as (server, _registry, _handoff, ws, _pages, _tabs, binding):
+        stub = _VaultStub()
+        server._vault = stub
+        await ws.send(json.dumps({"type": "vault-search", "query": "example"}))
+        await receive(ws, lambda msg: msg.get("type") == "vault-results")
+        # The fixture binding is a Keyboard fallback: no tap verdict, no card.
+        await ws.send(json.dumps({"type": "vault-fill", "item": "Example Login",
+                                  "field": "username", **binding}))
+        status = await receive(ws, lambda msg: msg.get("type") == "vault-status")
+        assert status["state"] == "error"
+        assert "tap the field" in status["message"]
+        assert stub.fills == []
+
+
+async def test_vault_fill_requires_a_verified_tap_verdict():
+    from .test_takeover_binding_unit import tap_binding
+    from .test_takeover_keyboard_unit import receive, takeover
+
+    async with takeover() as (server, _registry, _handoff, ws, pages, _tabs, binding):
+        stub = _VaultStub()
+        server._vault = stub
+        pages["a"].cancel_focus = True  # click succeeds, focus verdict is mismatch
+        tapped = await tap_binding(ws, binding, 20, editable=True)
+        await ws.send(json.dumps({"type": "vault-search", "query": "example"}))
+        await receive(ws, lambda msg: msg.get("type") == "vault-results")
+        await ws.send(json.dumps({"type": "vault-fill", "item": "Example Login",
+                                  "field": "username", **tapped}))
+        status = await receive(ws, lambda msg: msg.get("type") == "vault-status")
+        assert status["state"] == "error"
+        assert "tap the field" in status["message"]
+        assert stub.fills == []
+
+
+async def test_plaintext_confirmation_before_filling_the_password_field():
+    from .test_takeover_binding_unit import tap_binding
+    from .test_takeover_keyboard_unit import receive, takeover
+
+    async with takeover() as (server, _registry, _handoff, ws, pages, _tabs, binding):
+        stub = _VaultStub()
+        server._vault = stub
+        pages["a"].focused_type = "text"
+        tapped = await tap_binding(ws, binding, 21, editable=True)
+        await ws.send(json.dumps({"type": "vault-search", "query": "example"}))
+        await receive(ws, lambda msg: msg.get("type") == "vault-results")
+        fill = {"type": "vault-fill", "item": "Example Login",
+                "field": "password", **tapped}
+        await ws.send(json.dumps(fill))
+        status = await receive(ws, lambda msg: msg.get("type") == "vault-status")
+        assert status["state"] == "confirm"
+        assert status["message"] == "This field will show the password in plain text. Fill anyway?"
+        assert stub.fills == []  # nothing runs before the user confirms
+        await ws.send(json.dumps({**fill, "confirmPlaintext": True}))
+        await receive(ws, lambda msg: msg.get("type") == "vault-status"
+                      and msg.get("state") == "pending-approval")
+        assert len(stub.fills) == 1
+
+    async with takeover() as (server, _registry, _handoff, ws, pages, _tabs, binding):
+        stub = _VaultStub()
+        server._vault = stub
+        pages["a"].focused_type = "password"
+        tapped = await tap_binding(ws, binding, 22, editable=True)
+        await ws.send(json.dumps({"type": "vault-search", "query": "example"}))
+        await receive(ws, lambda msg: msg.get("type") == "vault-results")
+        await ws.send(json.dumps({"type": "vault-fill", "item": "Example Login",
+                                  "field": "password", **tapped}))
+        status = await receive(ws, lambda msg: msg.get("type") == "vault-status"
+                               and msg.get("state") == "pending-approval")
+        assert len(stub.fills) == 1
+
+
 async def test_failed_vault_insert_marks_the_value_undelivered():
     from .test_takeover_binding_unit import tap_binding
     from .test_takeover_keyboard_unit import receive, takeover
+
 
     class StubVault:
         binary = "/fake/approved-secret"
@@ -225,7 +299,8 @@ class _VaultStub:
         self.fills = []
 
     async def search(self, _query):
-        return [{"name": "Example Login", "description": "", "fields": ["username"]}]
+        return [{"name": "Example Login", "description": "",
+                 "fields": ["username", "password"]}]
 
     async def fill(self, item, field, domain):
         self.fills.append((item, field, domain))

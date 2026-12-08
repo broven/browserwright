@@ -255,6 +255,30 @@ INPUT_DRAIN_TIMEOUT_S = 2.0
 EDITABLES_MIN_RESCAN_S = 0.25
 
 
+#: Reads only the focused editable's *type* (never its value): a password
+#: fill may land in a password input directly, but any other field needs an
+#: explicit plaintext confirmation on the phone.
+FOCUSED_TYPE_JS = r"""/*bw-focused-type*/(() => { try {
+  let a = document.activeElement;
+  for (let i = 0; i < 16 && a; i++) {
+    if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+    if (String(a.tagName || "").toLowerCase() === "iframe") {
+      let inner = null;
+      try { inner = a.contentDocument && a.contentDocument.activeElement; } catch (e) { inner = null; }
+      if (inner) { a = inner; continue; }
+      return null;  // cross-origin: cannot verify the type
+    }
+    break;
+  }
+  if (!a) return null;
+  const tag = String(a.tagName || "").toLowerCase();
+  if (tag === "input") return String(a.getAttribute("type") || "text").toLowerCase();
+  if (tag === "textarea") return "textarea";
+  if (a.isContentEditable) return "contenteditable";
+  return null;
+} catch (e) { return null; } })()"""
+
+
 def stale_input_payload(
     target_id: Any, focus_gen: Any, binding_id: int | None = None, request_id: Any = None,
 ) -> dict[str, Any]:
@@ -1088,6 +1112,28 @@ class HandoffLiveView:
         async def send(method: str, params: dict[str, Any]) -> Any:
             return await action.channel.send(method, params, timeout=EDITABLES_EVAL_TIMEOUT_S)
         return await focus_verdict(send, x, y)
+
+    async def focused_field_type(self, target_id: Any, focus_gen: Any) -> str | None:
+        """Type of the focused editable (``input[type]``, textarea, ...).
+
+        Never reads the field's value. ``None`` means "not proven", which the
+        vault treats like a non-password field (ask before a plaintext fill).
+        """
+        if not self.matches_input_focus(target_id, focus_gen):
+            return None
+        ctx_id = await self._ensure_editables_context(
+            self._channel_gen, self._editables_doc_gen, self._channel,
+        )
+        if ctx_id is None or self._channel is None:
+            return None
+        try:
+            res = await self._channel.send("Runtime.evaluate", {
+                "expression": FOCUSED_TYPE_JS, "contextId": ctx_id, "returnByValue": True,
+            }, timeout=EDITABLES_EVAL_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - not proven
+            return None
+        value = (res.get("result") or {}).get("value") if isinstance(res, dict) else None
+        return value if isinstance(value, str) else None
 
     # ---- phone keyboard input (#155) --------------------------------------
 

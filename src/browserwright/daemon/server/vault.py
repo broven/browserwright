@@ -30,6 +30,10 @@ FILL_TIMEOUT_S = 120.0
 MAX_VALUE_BYTES = 1024 * 1024
 MISSING_MESSAGE = "secretary (approved-secret) isn't installed or configured on this machine"
 PENDING_MESSAGE = "Approve the latest card in Telegram and choose a time window (not 'once'), then tap Retry."
+PASSWORD_FIELD = "password"
+PLAINTEXT_CONFIRM_MESSAGE = (
+    "This field will show the password in plain text. Fill anyway?"
+)
 
 
 def domain_keywords(url: str) -> str:

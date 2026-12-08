@@ -597,8 +597,9 @@ same pending gate and the same `PageChannel`; no backend branching (ADR-0003).
 - **Binding contract.** A fill carries the requesting viewer's current #155
   `bindingId`/`targetId`/`focusGen`. Stale or non-owned requests are rejected
   *before* any exec/card. The fill waits for that binding's focus tap to
-  finish and be confirmed; a Keyboard-only binding carries no tap coordinates
-  and cannot vault-fill, and a failed tap rejects without a card. If the
+  finish with a `match` verdict; a Keyboard-only binding (no tap coordinates)
+  and a mismatch/unknown verdict get no exec and no card, only a note asking
+  the user to tap the field. A failed tap rejects without a card. If the
   binding goes stale while exec waits, the value is discarded without
   insertion and the page says "Focus moved while waiting; tap the field and
   fill again". A failed insert sets #155's undelivered flag (the next
@@ -608,6 +609,13 @@ same pending gate and the same `PageChannel`; no backend branching (ADR-0003).
   insert re-runs #155's `FOCUS_CHECK_JS` for those coordinates: if focus moved
   to another field (Tab, a page script) while approval was pending, the value
   is discarded and the same "tap the field and fill again" message is shown.
+- **Plaintext confirmation.** "Fill password" runs directly only when the
+  focused element is `input[type=password]` (checked by reading the `type`
+  attribute only, never the value). Any other focused field shows
+  "This field will show the password in plain text. Fill anyway?" and
+  nothing runs until the user taps **Fill anyway** (the retried `vault-fill`
+  carries `confirmPlaintext: true`). Unknown/cross-origin focus is treated as
+  a non-password field.
 - **No insertion after handoff end.** The FIFO worker checks that the handoff
   is still pending immediately before every insert (typed text and vault
   values), and the transport re-checks at the wire. `PageChannel.send` takes an

@@ -61,7 +61,15 @@ from .live_view import (
     stale_input_payload,
 )
 
-from .vault import MISSING_MESSAGE, VaultClient, VaultError, domain_keywords, exit_status
+from .vault import (
+    MISSING_MESSAGE,
+    PASSWORD_FIELD,
+    PLAINTEXT_CONFIRM_MESSAGE,
+    VaultClient,
+    VaultError,
+    domain_keywords,
+    exit_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -784,6 +792,7 @@ class TakeoverServer:
             '<button id="vault-search" type="submit" class="btn-go">Search</button></form>\n'
             '<div id="vault-status" class="status-note" role="status" data-state=""></div>\n'
             '<button id="vault-retry" type="button" class="btn-primary" hidden>Retry</button>\n'
+            '<button id="vault-confirm" type="button" class="btn-primary" hidden>Fill anyway</button>\n'
             '<div id="vault-results"></div>\n'
             '</section></div>\n'
             '<script src="/static/takeover_geom.js" defer></script>\n'
@@ -1217,6 +1226,13 @@ class TakeoverServer:
         if not await lv.wait_vault_binding(conn, binding_id, target_id, focus_gen):
             await self._vault_status(h, conn, "error", "Focus moved; tap the field again")
             return
+        if field == PASSWORD_FIELD and msg.get("confirmPlaintext") is not True:
+            # Type only, never the value: only a password input gets a
+            # direct fill; anything else needs the explicit plaintext warning.
+            focused_type = await lv.focused_field_type(target_id, focus_gen)
+            if focused_type != PASSWORD_FIELD:
+                await self._vault_status(h, conn, "confirm", PLAINTEXT_CONFIRM_MESSAGE)
+                return
         domain = _domain_from_url(lv.tab_url)
 
         def still_bound() -> bool:

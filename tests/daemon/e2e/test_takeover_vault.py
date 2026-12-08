@@ -370,6 +370,37 @@ def test_tab_during_pending_approval_discards_the_value(
         _cli(["session", "end", sid], e2e_cdp_daemon)
 
 
+def test_vault_password_fill_into_a_text_field_needs_plaintext_confirmation(
+    e2e_cdp_daemon, kb_site, takeover_phone, fake_secretary,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "vault-confirm-text")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Vault plaintext confirmation test")
+        phone = takeover_phone(h["url"])
+        try:
+            _wait_editables_pipeline(phone, sid, e2e_cdp_daemon)
+            # Focus the username text field, then ask for the password field.
+            phone.tap_editable(autocomplete="username")
+            phone.wait_for_proxy(lambda s: s.get("bindingId", 0) > 0)
+            phone.open_vault()
+            phone.vault_query("example")
+            _wait_results(phone)
+            phone.vault_fill("Example Login", "password")
+            assert phone.vault_status("confirm")["message"] == (
+                "This field will show the password in plain text. Fill anyway?"
+            )
+            assert _calls(fake_secretary) == []  # nothing runs before confirmation
+            phone.vault_confirm()
+            phone.vault_status("filled")
+            _wait_remote_value(sid, e2e_cdp_daemon, "#text-field", fake_secretary["marker"])
+            assert _read_value(sid, e2e_cdp_daemon, "#pass-field") == ""
+            assert len(_calls(fake_secretary)) == 1
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
 def test_page_metadata_echo_cannot_leak_the_vault_value(
     e2e_cdp_daemon, echo_site, takeover_phone, fake_secretary,
 ):

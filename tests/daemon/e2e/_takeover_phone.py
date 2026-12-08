@@ -702,6 +702,9 @@ class TakeoverPhone:
     def vault_retry(self) -> None:
         self.page.locator("#vault-retry").tap()
 
+    def vault_confirm(self) -> None:
+        self.page.locator("#vault-confirm").tap()
+
     def text_frames(self) -> list[str]:
         return list(self._text_frames)
 

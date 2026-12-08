@@ -33,6 +33,7 @@ class SlowPage:
         self.fail_insert = False
         self.fail_texts = set()
         self.focused = "previous-field"
+        self.focused_type = "text"
         self.delivery_focus = []
         # A page that cancels mousedown: the click "succeeds" but focus stays.
         self.cancel_focus = False
@@ -93,6 +94,8 @@ class SlowPage:
             return {"result": {"value": "match" if self.focused.startswith("field-at-") else "mismatch"}}
         elif method == "Runtime.evaluate":
             expr = params.get("expression", "")
+            if "bw-focused-type" in expr:
+                return {"result": {"value": self.focused_type}}
             if "__bwFocusWatch" in expr:
                 return {"result": {"value": self._focus_watch(expr)}}
             return {"result": {"value": []}}
