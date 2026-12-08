@@ -23,6 +23,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import re as _re
 import secrets
 import time
 import urllib.parse
@@ -57,12 +58,48 @@ ReadFrontTabFn = Callable[[str], Awaitable[dict[str, str]]]
 HandoffHook = Callable[["Handoff"], Any]
 
 
-#: Daemon-made fields of takeover / control messages; never page-derived.
-PROTOCOL_FIELDS = frozenset({
-    "type", "state", "id", "code", "dialogId", "dialogType", "targetId",
-    "bindingId", "requestId", "focusGen", "gen", "seq", "created", "guard_id",
-    "active", "reason_code", "session_id", "expires_at", "timeout_s",
+#: Top-level message fields that are daemon-made protocol, kept verbatim only
+#: when their value is from a fixed vocabulary (or a number/bool). Everything
+#: else, and everything nested, is scrubbed: a key name says nothing about
+#: where nested data came from (an editable's `type` is page data).
+_MESSAGE_TYPES = frozenset({
+    "binding", "dialog", "dialog-closed", "editables", "error", "frame",
+    "state", "stream", "tab", "tabs", "vault-results", "vault-status",
 })
+_PROTOCOL_ENUMS: dict[str, frozenset[str]] = {
+    "type": _MESSAGE_TYPES,
+    "state": frozenset({
+        "pending", "handed_back", "declined", "expired", "cancelled",
+        # vault-status states
+        "waiting", "pending-approval", "filled", "error", "confirm",
+    }),
+    "dialogType": frozenset({"alert", "confirm", "prompt", "beforeunload"}),
+}
+#: Protocol enums that only apply to one message type.
+_TYPED_ENUMS: dict[tuple[str, str], frozenset[str]] = {
+    ("stream", "reason"): frozenset({"hidden"}),
+}
+#: Daemon-made identifiers / numbers at the top level of a message.
+_PROTOCOL_IDS = frozenset({
+    "id", "code", "targetId", "dialogId", "bindingId", "requestId", "focusGen",
+    "gen", "seq", "created", "guard_id", "active", "session_id", "expires_at",
+    "timeout_s",
+})
+_ID_RE = _re.compile(r"[A-Za-z0-9_.:-]{1,80}")
+
+
+def _is_protocol_value(msg_type: Any, key: str, value: Any) -> bool:
+    if value is None or isinstance(value, (bool, int, float)):
+        return key in _PROTOCOL_ENUMS or key in _PROTOCOL_IDS or (msg_type, key) in _TYPED_ENUMS
+    if not isinstance(value, str):
+        return False
+    if key in _PROTOCOL_ENUMS:
+        return value in _PROTOCOL_ENUMS[key]
+    if (msg_type, key) in _TYPED_ENUMS:
+        return value in _TYPED_ENUMS[(msg_type, key)]
+    if key in _PROTOCOL_IDS:
+        return bool(_ID_RE.fullmatch(value))
+    return False
 
 
 @dataclass
@@ -157,13 +194,22 @@ class Handoff:
         page text, and a value that happens to equal one ('pending') must not
         change the protocol.
         """
+        return self._scrub(value, top=True)
+
+    def _scrub(self, value: Any, *, top: bool) -> Any:
         if isinstance(value, str):
             return self.scrub_field(value)
         if isinstance(value, dict):
-            return {key: (item if key in PROTOCOL_FIELDS else self.scrub_payload(item))
-                    for key, item in value.items()}
+            msg_type = value.get("type") if top else None
+            out: dict[str, Any] = {}
+            for key, item in value.items():
+                if top and _is_protocol_value(msg_type, key, item):
+                    out[key] = item  # fixed vocabulary / daemon id: never page text
+                else:
+                    out[key] = self._scrub(item, top=False)
+            return out
         if isinstance(value, (list, tuple)):
-            return [self.scrub_payload(item) for item in value]
+            return [self._scrub(item, top=False) for item in value]
         return value
 
     def to_dict(self, *, base_url: str | None = None, now: float | None = None) -> dict[str, Any]:

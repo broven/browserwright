@@ -390,3 +390,30 @@ async def test_viewer_of_a_later_handoff_gets_scrubbed_echoes_and_the_real_state
         assert "zz9echo" not in json.dumps(seen)
         states = [m["state"] for m in seen if m.get("type") == "state"]
         assert states and all(s == "pending" for s in states), states
+
+
+def test_nested_page_data_named_like_protocol_fields_is_still_scrubbed():
+    h = _handoff()
+    h.remember_sensitive_value("email")          # a legitimate input type, filled as a value
+    msg = {"type": "editables", "targetId": "t1", "rects": [{"type": "email", "x": 1}]}
+    out = h.scrub_payload(msg)
+    assert out["type"] == "editables"           # top-level message type kept
+    assert out["rects"][0]["type"] == "•••"     # page data scrubbed
+
+
+def test_client_echoed_ids_are_kept_only_when_id_shaped():
+    h = _handoff()
+    h.remember_sensitive_value("zz9echo")
+    out = h.scrub_payload({"type": "error", "code": "focus_moved",
+                           "requestId": {"note": "zz9echo"}, "bindingId": 7})
+    assert "zz9echo" not in json.dumps(out)
+    assert out["code"] == "focus_moved" and out["bindingId"] == 7
+
+
+def test_stream_hidden_reason_survives_an_inherited_value_equal_to_it():
+    h = _handoff()
+    h.remember_sensitive_value("hidden")
+    assert h.scrub_payload({"type": "stream", "active": False, "reason": "hidden"}) == {
+        "type": "stream", "active": False, "reason": "hidden"}
+    # ...but a state message's free-text reason is still scrubbed.
+    assert h.scrub_payload({"type": "state", "state": "pending", "reason": "hidden"})["reason"] == "•••"
