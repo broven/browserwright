@@ -2,6 +2,99 @@
 
 reviewer 审本仓库的 diff 时逐条对照。每次返工或事故后，把根因追加一条。
 
+## 人审区域
+
+A PR that touches any area below must be flagged in the reviewer's verdict
+(`人审区域（门禁 ④）: <area> <files>`) and named in the PR's 概述. This section is
+bound to gate ④ of auto-merge to `main`: a hit forbids auto-merge and moves the
+PR to `Needs You` for the user to look at before merging.
+
+- **Agent-facing CLI contract**: flags, stdout/stderr split, the error envelope
+  and exit codes that agents and `pi-extension/` parse (ADR-0008, ADR-0014,
+  ADR-0018 §2) — `src/browserwright/cli.py`, `src/browserwright/errors.py`
+  (`exit_code`), `pi-extension/browserwright.ts`.
+- **Daemon wire protocols**: the endpoint's `/cdp` `/control` `/exec` surfaces
+  and verbs, the executor protocol, the extension ↔ relay messages, the takeover
+  page's HTTP/ws wire format — `src/browserwright/daemon/server/listener.py`,
+  `facade.py`, `verbs.py`, `exec_relay.py`, `relay.py`, `takeover.py`;
+  `src/browserwright/daemon/_rpc.py`; `src/browserwright/_executor/protocol.py`;
+  the message handlers in `chrome-extension/background.js`.
+- **Extension permissions and store listing**: any change to `permissions`,
+  `host_permissions` or other privileged keys triggers a Chrome Web Store
+  re-review and changes what the user granted —
+  `chrome-extension/manifest.json`, `docs/cws/listing.md`, `docs/cws/privacy-policy.md`.
+- **Network security boundary**: the endpoint has no app-layer auth by decision
+  (ADR-0011); loopback default bind, `facade_host` / `takeover_host` non-loopback
+  opt-in, Origin validation on ws upgrades, and the takeover listener's
+  allowed-host / Origin checks are the whole gate —
+  `src/browserwright/daemon/config.py`, `src/browserwright/daemon/server/facade.py`,
+  `relay.py`, `takeover.py`.
+- **Takeover / handoff authorisation and secrets**: who may tap, type, answer a
+  dialog or switch tabs on a pending handoff (membership, focus binding, the
+  central pending gate), typed text and Bark endpoints never reaching logs, and
+  any vault work (#157) — `src/browserwright/daemon/server/takeover.py`,
+  `handoff.py`, `live_view.py`, `notify.py`,
+  `src/browserwright/daemon/takeover_static/`.
+- **Durable session state**: the ledger record shape and its `0600` /
+  credential-redaction guarantees (attach URLs can carry tokens) —
+  `src/browserwright/session_registry.py`.
+- **Default ports**: 19989 relay, 19990 endpoint, 19991 takeover are coexistence
+  decisions with playwriter (AGENTS.md "Related projects") —
+  `DEFAULT_RELAY_PORT` in `src/browserwright/daemon/server/relay.py`,
+  `DEFAULT_FACADE_PORT` / `DEFAULT_TAKEOVER_PORT` in `src/browserwright/daemon/config.py`.
+- **Release pipeline and the user's global install**: publishing, trusted
+  publishers (pinned to the `release.yml` filename), store credentials, version
+  placeholders, and the code that replaces the machine-global daemon —
+  `.github/workflows/release.yml`, `scripts/bump-version.sh`,
+  `scripts/release-chore.sh`, the `upgrade-global` task in `mise.toml`, the
+  `version` lines of `pyproject.toml` / `chrome-extension/manifest.json` /
+  `pi-extension/package.json`, `src/browserwright/daemon/launchagent.py`,
+  `src/browserwright/daemon/systemd_unit.py`.
+
+## 架构红线
+
+Long-lived invariants of this repo. Think-track wave tickets cite them; the
+independent reviewer checks each one in the architecture pass. Specific
+regression traps go in the entries below, not here.
+
+- **Layer 2 talks to the daemon, never to the browser.** Code under
+  `src/browserwright/` outside `daemon/` must not open a CDP websocket to Chrome;
+  raw CDP lives in Layer 1 (`docs/architecture.md` "TL;DR rules").
+- **One daemon, one TCP endpoint.** All downstream traffic, local or remote, goes
+  through the endpoint's `/cdp` `/control` `/exec` surfaces; no unix sockets, no
+  executor direct-connect, no per-session daemon names (`BD_NAME`) (ADR-0011,
+  `docs/session-workspaces.md`).
+- **Downstream never branches on backend.** Backend differences are absorbed
+  inside the daemon and answered in the same shape; the daemon never picks a
+  backend — the agent does at `session new`, and it is immutable for the
+  session (ADR-0003, ADR-0004).
+- **The session is the isolation key, per backend.** extension: exactly one tab
+  group per session, bound only by its title `<name>-BW<sid>`; every tab of the
+  session stays in that group; a sessionless cdp-surface connection gets its own
+  auto group and sees nothing else (ADR-0009, ADR-0010). cdp: never create or
+  simulate tab groups. cdp `--attach`: a session never adopts a tab it did not
+  open, and ending it never closes the external browser (ADR-0017). The relay
+  synthesis layer is extension-only; never route raw-CDP paths through it.
+- **Users' daily Chrome is driven only through the extension relay**, never
+  `--remote-debugging-port` (ADR-0001). The extension backend shares the user's
+  one profile: its isolation is tab membership, never cookies or login state
+  (ADR-0005).
+- **One session, one resident FIFO executor.** A deadline or reset recycles that
+  executor and waits for its confirmed death; it never closes the session's tabs.
+  There is one caller deadline propagated end to end (ADR-0014), and recovery has
+  one owner — the daemon's per-session state machine behind
+  `Daemon.ensure_session_drivable` (ADR-0013).
+- **Human handoff waits outside the executor**, and the takeover UI is served by
+  a separate listener that never exposes `/cdp`, `/control` or `/exec` (ADR-0018).
+- **Development never touches the global daemon, the global binary or the daily
+  Chrome**; tests and dev daemons isolate ports, runtime/config/cache dirs and
+  the Chrome profile (ADR-0012, `docs/architecture.md`).
+- **The tag is the only version source.** `pyproject.toml`, the extension
+  manifest and `pi-extension/package.json` stay at `0.0.0` in git; CI stamps them
+  from the tag (`RELEASING.md`, `tests/skill/test_release_versioning.py`).
+
+## 踩坑条目
+
 - teardown 里临时打开的连接（如 `CdpUpstream.end_session` 冷路径的短连接）：清理用的 `try/finally` 必须紧接在成功 `open()` 之后，覆盖后面所有 enumerate / close 以及取消（deadline 到期）路径，不能只包住关 tab 的循环，否则取消时 websocket / reader / heartbeat 泄漏。（#150 审查返工）
 - E2E / dev daemons must isolate XDG_CACHE_HOME, not just XDG_RUNTIME_DIR: the startup orphan sweep SIGTERMs live Chrome found via SingletonLock in the shared profiles/bs-s* dir. (#152 review rework)
 - HandoffActive (and any control exception) must never be classified as 'tab gone' by liveness probes or trigger a rebind; E2E must run several blocked/read calls back to back. (#152 review rework)

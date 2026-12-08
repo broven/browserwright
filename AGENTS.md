@@ -48,6 +48,20 @@ See [docs/agents/triage-labels.md](docs/agents/triage-labels.md).
 Single-context: `CONTEXT.md` + `docs/adr/` at the repo root.
 See [docs/agents/domain.md](docs/agents/domain.md).
 
+### Review footguns
+
+Reviewers read [docs/agents/review-footguns.md](docs/agents/review-footguns.md)
+in full: `## 人审区域` (auto-merge gate ④), `## 架构红线`, and the regression
+entries. Append an entry when a review rework or incident has a root cause that
+could recur.
+
+### Release handbook
+
+[docs/agents/release.md](docs/agents/release.md) — what a release is here
+(`合并即生效：否`, auto-merge gate ③), the questions to ask, steps with
+rollback, verification, and known traps. Mechanics stay in
+[RELEASING.md](RELEASING.md).
+
 ## Related projects (prior art)
 
 Two adjacent open-source projects browserwright deliberately borrows from. Read
