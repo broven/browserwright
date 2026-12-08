@@ -72,6 +72,16 @@ TAGS=$(python3 -I -c 'import json,sys; print(",".join(json.load(sys.stdin)["Self
 [ "$PORT" -ne "$GLOBAL_TAKEOVER_PORT" ] || {
   echo "Port $PORT is the machine-global daemon's takeover listener; only a DEV daemon may be published."; exit 2; }
 PUBLIC_HOST="browserwright-dev.${SUFFIX}"
+printf -v SELF '%q' "$0"   # replayable as one shell word
+
+leftover_warning() {
+  cat <<EOF
+Before you start or restart the dev daemon: a serve left from an earlier run
+(see \`tailscale serve status\`) is live as soon as a listener is up on its port,
+if this host is still approved. To start closed, first run
+\`${SELF} --remove\` and revoke this host on the Service's page.
+EOF
+}
 
 echo "== local target: http://127.0.0.1:${PORT} as ${PUBLIC_HOST}"
 body=$(mktemp)
@@ -81,12 +91,15 @@ code_public=$(curl -sS -o "$body" -w '%{http_code}' -H "Host: ${PUBLIC_HOST}" "h
 code_other=$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: not-this-host.invalid" "http://127.0.0.1:${PORT}/" || true)
 if [ "$code_public" = "403" ] && [ "$code_other" = "403" ]; then
   echo "The takeover listener on ${PORT} refuses Host ${PUBLIC_HOST}: its public URL isn't set."
-  echo "Restart the dev daemon with BD_TAKEOVER_PUBLIC_URL=https://${PUBLIC_HOST} and run this again."; exit 2
+  leftover_warning
+  echo "Then restart the dev daemon with BD_TAKEOVER_PUBLIC_URL=https://${PUBLIC_HOST} and run this again."; exit 2
 fi
 if [ "$code_public" != "200" ] || ! grep -q '<title>Browserwright Handoffs</title>' "$body" \
    || [ "$code_other" != "403" ]; then
   echo "127.0.0.1:${PORT} doesn't answer as a browserwright takeover listener for ${PUBLIC_HOST}"
-  echo "(HTTP ${code_public} for it, ${code_other} for a foreign Host). Start the dev daemon first:"
+  echo "(HTTP ${code_public} for it, ${code_other} for a foreign Host)."
+  leftover_warning
+  echo "Then start the dev daemon:"
   echo "  mise run dev-link; BD_TAKEOVER_PUBLIC_URL=https://${PUBLIC_HOST} browserwright-daemon-dev serve"
   exit 2
 fi
@@ -103,11 +116,9 @@ The local target is fine. Before serving, in the admin console:
   3. The Service's page: decide this host's ($(hostname)) approval. If it is still
      approved from an earlier run, serving goes live at once; revoke it first to
      start closed, and approve it after serving.
-A serve left from an earlier run (see \`tailscale serve status\`) is live whenever a
-listener is up on its port and the host is approved: to start closed, run
-\`$0 --remove\` and revoke the host before starting the dev daemon.
+$(leftover_warning)
 Then run (this pins the port just checked):
-  BROWSERWRIGHT_DEV_TAKEOVER_PORT=$PORT $0 --publish
+  BROWSERWRIGHT_DEV_TAKEOVER_PORT=$PORT ${SELF} --publish
 EOF
   exit 0
 fi
