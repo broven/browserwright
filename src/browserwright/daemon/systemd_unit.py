@@ -30,6 +30,7 @@ from .service_common import (
     daemon_log_tail as _daemon_log_tail,
     live_daemon_version as _live_daemon_version,
     resolve_daemon_bin,
+    resolve_secretary_bin,
     restart_endpoint,
     restart_failure_message as _shared_restart_failure_message,
     session_states_text as _session_states_text,
@@ -326,6 +327,8 @@ def install(*, extension_port: int | None,
         if secretary_bin is None and not reset_secretary_bin and "secretary_bin" in previous:
             secretary_bin = previous["secretary_bin"]
             carried["secretary_bin"] = secretary_bin
+    if secretary_bin is None and not reset_secretary_bin:
+        secretary_bin = resolve_secretary_bin()
 
     path.parent.mkdir(parents=True, exist_ok=True)
     os.makedirs(os.path.expanduser(LOG_DIR), exist_ok=True)

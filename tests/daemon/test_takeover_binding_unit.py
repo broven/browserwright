@@ -11,8 +11,8 @@ import websockets
 from .test_takeover_keyboard_unit import receive, takeover
 
 
-async def tap_binding(ws, context, request_id, x=10):
-    await ws.send(json.dumps({"type": "tap", "x": x, "y": 10,
+async def tap_binding(ws, context, request_id, x=10, *, editable=False):
+    await ws.send(json.dumps({"type": "tap", "x": x, "y": 10, "editable": editable,
         "requestId": request_id, "targetId": context["targetId"], "focusGen": context["focusGen"]}))
     reply = await receive(ws, lambda msg: msg.get("type") == "binding" and msg.get("requestId") == request_id)
     return {"targetId": reply["targetId"], "focusGen": reply["focusGen"], "bindingId": reply["bindingId"]}

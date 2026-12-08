@@ -22,24 +22,14 @@ from urllib.parse import urlsplit
 
 from browserwright.memory.global_mem import home_dir
 
+from ..service_common import resolve_secretary_bin
+
 logger = logging.getLogger(__name__)
 VALUE_ENV = "BROWSERWRIGHT_VAULT_VALUE"
 FILL_TIMEOUT_S = 120.0
 MAX_VALUE_BYTES = 1024 * 1024
 MISSING_MESSAGE = "secretary (approved-secret) isn't installed or configured on this machine"
 PENDING_MESSAGE = "Approve the latest card in Telegram and choose a time window (not 'once'), then tap Retry."
-
-
-def resolve_secretary_bin(explicit: str | None = None) -> str | None:
-    """Explicit config fails closed; otherwise PATH, then ~/.local/bin fallback."""
-    if explicit:
-        candidate = shutil.which(os.path.expanduser(explicit))
-        return str(Path(candidate).absolute()) if candidate else None
-    candidate = shutil.which("approved-secret")
-    if candidate:
-        return str(Path(candidate).absolute())
-    fallback = Path.home() / ".local/bin/approved-secret"
-    return str(fallback.absolute()) if fallback.is_file() and os.access(fallback, os.X_OK) else None
 
 
 def domain_keywords(url: str) -> str:
@@ -143,25 +133,21 @@ class ValueReceiver:
             self._connections.discard(task)
 
     async def __aexit__(self, *_exc):
-        # This exit runs on the timeout path too, where a pending cancellation
-        # can interrupt awaits; the socket and directory must still be gone.
-        try:
-            if self.server is not None:
-                self.server.close()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self.server.wait_closed()
-            for task in list(self._connections):
-                task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.gather(*self._connections, return_exceptions=True)
-        finally:
-            if self.value.done() and not self.value.cancelled():
-                buffer = self.value.result()
-                buffer[:] = b"\0" * len(buffer)
-            else:
-                self.value.cancel()
-            if self.directory is not None:
-                shutil.rmtree(self.directory, ignore_errors=True)
+        # Deadline path, in this order: cancel connection tasks, close the
+        # listener, remove the directory. Never wait for the peer: a client
+        # that holds the socket open must not extend the fill deadline.
+        for task in list(self._connections):
+            task.cancel()
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        if self.server is not None:
+            self.server.close()
+        if self.directory is not None:
+            shutil.rmtree(self.directory, ignore_errors=True)
+        if self.value.done() and not self.value.cancelled():
+            buffer = self.value.result()
+            buffer[:] = b"\0" * len(buffer)
+        else:
+            self.value.cancel()
 
 
 class VaultClient:

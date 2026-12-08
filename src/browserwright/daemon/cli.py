@@ -1297,7 +1297,7 @@ def _cmd_install(args, cfg: Config) -> int:
     if secretary_bin:
         # Store an absolute path: the service PATH does not include
         # ~/.local/bin, and a future daemon start must not re-derive it.
-        from .server.vault import resolve_secretary_bin
+        from .service_common import resolve_secretary_bin
         resolved = resolve_secretary_bin(secretary_bin)
         if resolved is None:
             print(f"error: approved-secret not found or not executable: {secretary_bin}",

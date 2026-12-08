@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import stat
@@ -158,9 +159,24 @@ def test_child_never_prints_value_on_failure(monkeypatch, capsys, tmp_path):
     assert "child-private-marker" not in captured.out + captured.err
 
 
-async def test_failed_vault_insert_marks_the_value_undelivered():
-    import json
+async def test_receiver_timeout_cleanup_does_not_wait_for_the_peer(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    receiver = ValueReceiver()
+    await receiver.__aenter__()
+    assert receiver.path is not None and receiver.directory is not None
+    reader, writer = await asyncio.open_unix_connection(receiver.path)
+    writer.write(receiver.token.encode() + b"\n")  # claims, then stays silent
+    await writer.drain()
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(receiver.__aexit__(None, None, None), 1.0)
+    assert asyncio.get_running_loop().time() - started < 1.0
+    assert not receiver.directory.exists()
+    writer.close()
+    del reader
 
+
+async def test_failed_vault_insert_marks_the_value_undelivered():
+    from .test_takeover_binding_unit import tap_binding
     from .test_takeover_keyboard_unit import receive, takeover
 
     class StubVault:
@@ -173,6 +189,7 @@ async def test_failed_vault_insert_marks_the_value_undelivered():
             return 0, bytearray(b"vault-value")
 
     async with takeover() as (server, _registry, handoff, ws, pages, _tabs, binding):
+        binding = await tap_binding(ws, binding, 7, editable=True)
         server._vault = StubVault()
         await ws.send(json.dumps({"type": "vault-search", "query": "example"}))
         await receive(ws, lambda msg: msg.get("type") == "vault-results")
@@ -186,3 +203,81 @@ async def test_failed_vault_insert_marks_the_value_undelivered():
         warning = await receive(ws, lambda msg: msg.get("code") == "undelivered_input")
         assert warning["message"] == "Some input didn't reach the page — check it, then hand back again"
         assert handoff.state == "pending"
+
+
+class _VaultStub:
+    binary = "/fake/approved-secret"
+    def __init__(self):
+        self.fills = []
+
+    async def search(self, _query):
+        return [{"name": "Example Login", "description": "", "fields": ["username"]}]
+
+    async def fill(self, item, field, domain):
+        self.fills.append((item, field, domain))
+        return 75, bytearray()
+
+
+async def test_vault_fill_waits_for_the_focus_tap_and_creates_no_card_on_failure():
+    from .test_takeover_binding_unit import tap_binding
+    from .test_takeover_keyboard_unit import receive, takeover
+
+    async with takeover() as (server, _registry, _handoff, ws, pages, _tabs, binding):
+        stub = _VaultStub()
+        server._vault = stub
+        page = pages["a"]
+        page.mouse_gate = asyncio.Event()
+        tapped = await tap_binding(ws, binding, 11, editable=True)
+        await ws.send(json.dumps({"type": "vault-search", "query": "example"}))
+        await receive(ws, lambda msg: msg.get("type") == "vault-results")
+        await ws.send(json.dumps({"type": "vault-fill", "item": "Example Login",
+                                  "field": "username", **tapped}))
+        await asyncio.sleep(0.1)
+        assert stub.fills == []  # tap is still queued/running: no approval card
+        page.mouse_gate.set()
+        await receive(ws, lambda msg: msg.get("type") == "vault-status"
+                      and msg.get("state") == "pending-approval")
+        assert len(stub.fills) == 1
+
+    async with takeover() as (server, _registry, _handoff, ws, pages, _tabs, binding):
+        stub = _VaultStub()
+        server._vault = stub
+        pages["a"].fail_mouse = "mousePressed"
+        tapped = await tap_binding(ws, binding, 12, editable=True)
+        await ws.send(json.dumps({"type": "vault-search", "query": "example"}))
+        await receive(ws, lambda msg: msg.get("type") == "vault-results")
+        await ws.send(json.dumps({"type": "vault-fill", "item": "Example Login",
+                                  "field": "username", **tapped}))
+        status = await receive(ws, lambda msg: msg.get("type") == "vault-status")
+        assert status["state"] == "error"
+        assert stub.fills == []
+
+
+async def test_queued_vault_value_never_sends_after_handoff_ends():
+    from .test_takeover_binding_unit import tap_binding
+    from .test_takeover_keyboard_unit import takeover
+
+    async with takeover() as (server, registry, handoff, ws, pages, _tabs, binding):
+        tapped = await tap_binding(ws, binding, 13, editable=True)
+        page = pages["a"]
+        page.release = asyncio.Event()
+        live = server._live_views.get(handoff.id)
+        assert live is not None
+        owner = live._current_binding.owner
+        assert live.enqueue_insert(
+            "slow-text", target_id=tapped["targetId"], focus_gen=tapped["focusGen"],
+            binding_id=tapped["bindingId"], owner=owner,
+        )
+        await asyncio.wait_for(page.insert_started.wait(), 1.0)
+        queued = asyncio.create_task(live.insert_and_wait(
+            "vault-secret", target_id=tapped["targetId"], focus_gen=tapped["focusGen"],
+            binding_id=tapped["bindingId"], owner=owner,
+        ))
+        await asyncio.sleep(0.05)
+        registry.decline(handoff.id)
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while handoff.is_pending and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+        page.release.set()
+        assert await asyncio.wait_for(queued, 2.0) == "error"
+        assert "vault-secret" not in page.delivered

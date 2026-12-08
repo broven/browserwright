@@ -315,9 +315,30 @@ def test_systemd_unit_carries_takeover_flags(tmp_path, monkeypatch):
     assert third["takeover_port"] == 20111
 
 
+def test_install_discovers_secretary_bin_when_no_flag_is_given(tmp_path, monkeypatch):
+    from browserwright.daemon import systemd_unit
+
+    monkeypatch.setattr(systemd_unit, "resolve_daemon_bin", lambda: "/usr/local/bin/browserwright-daemon")
+    monkeypatch.setattr(systemd_unit, "require_linux", lambda _verb: None)
+    monkeypatch.setattr(systemd_unit, "unit_dir", lambda: tmp_path)
+    monkeypatch.setattr(systemd_unit, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(systemd_unit, "systemctl", lambda *_args: (0, "", ""))
+    monkeypatch.setattr(systemd_unit, "resolve_secretary_bin",
+                        lambda explicit=None: "/found/bin/approved-secret")
+
+    first = systemd_unit.install(extension_port=None)
+    assert first["secretary_bin"] == "/found/bin/approved-secret"
+    assert "--secretary-bin /found/bin/approved-secret" in systemd_unit.unit_path().read_text()
+
+    # Discovery is silent when nothing is installed.
+    monkeypatch.setattr(systemd_unit, "resolve_secretary_bin", lambda explicit=None: None)
+    cleared = systemd_unit.install(extension_port=None, secretary_bin="", force=True)
+    assert cleared["secretary_bin"] is None
+    discovered = systemd_unit.install(extension_port=None, force=True)
+    assert discovered["secretary_bin"] is None
+
+
 # ---- 3. Errors & skill doc -------------------------------------------------
-
-
 def test_handoff_active_error_and_authwall_captcha_fixes():
     from browserwright.errors import AuthWall, Captcha, HandoffActive, serialize
 

@@ -304,6 +304,9 @@ class TakeoverServer:
                 open_channel=open_ch,
                 resolve_front_tab=resolve_tab,
                 list_tabs=list_tabs,
+                is_pending=lambda hid: (
+                    (h := self._registry.get(hid)) is not None and h.is_pending
+                ),
             )
             if callable(open_ch) and callable(resolve_tab)
             else None
@@ -836,18 +839,26 @@ class TakeoverServer:
     def _state_message(self, h: Handoff, *, tab: dict[str, str] | None = None) -> dict[str, Any]:
         url = (tab or {}).get("url") or ((h.final or {}).get("url") if h.final else "") or ""
         title = (tab or {}).get("title") or ((h.final or {}).get("title") if h.final else "") or ""
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        scrub = lv.scrub_metadata if lv is not None else (lambda value: value)
+        final = None
+        if h.final:
+            final = {
+                "url": scrub(h.final.get("url") or ""),
+                "title": scrub(h.final.get("title") or ""),
+            }
         return {
             "type": "state",
             "id": h.id,
             "state": h.state,
             "reason": h.reason,
             "session_name": h.session_name,
-            "domain": _domain_from_url(url),
-            "url": url,
-            "title": title,
+            "domain": scrub(_domain_from_url(url)),
+            "url": scrub(url),
+            "title": scrub(title),
             "expires_at": h.expires_at,
             "remaining_s": round(h.remaining_s(), 2),
-            "final": h.final,
+            "final": final,
         }
 
     async def _handle_ws(self, conn: ServerConnection) -> None:
@@ -992,7 +1003,10 @@ class TakeoverServer:
                 # anchor; this preserves popup hand-back semantics (F5).
                 final = None
                 if lv is not None and lv.target_id:
-                    final = {"url": lv.tab_url, "title": lv.tab_title}
+                    final = {
+                        "url": lv.scrub_metadata(lv.tab_url),
+                        "title": lv.scrub_metadata(lv.tab_title),
+                    }
                 await self._registry.hand_back(h.id, final=final)
 
         if lv is None:
@@ -1190,6 +1204,11 @@ class TakeoverServer:
             await self._vault_status(h, conn, "error", "Choose a field from the vault results")
             return
         binding_id, target_id, focus_gen = msg["bindingId"], msg["targetId"], msg["focusGen"]
+        # No approval card while the focus tap is still queued/running, and no
+        # card for a tap that failed to focus the field.
+        if not await lv.wait_vault_binding(conn, binding_id, target_id, focus_gen):
+            await self._vault_status(h, conn, "error", "Focus moved; tap the field again")
+            return
         domain = _domain_from_url(lv.tab_url)
 
         def still_bound() -> bool:
@@ -1216,6 +1235,9 @@ class TakeoverServer:
                     return
                 text = value.decode("utf-8")
                 value[:] = b"\0" * len(value)
+                # Any metadata echo of this value is scrubbed from now until
+                # the handoff ends, including if the insert itself fails.
+                lv.remember_sensitive_value(text)
                 receipt = asyncio.create_task(lv.insert_and_wait(
                     text, target_id=target_id, focus_gen=focus_gen, binding_id=binding_id, owner=conn,
                 ))
@@ -1402,14 +1424,22 @@ class TakeoverServer:
 
     async def _on_handoff_state_change(self, h: Handoff) -> None:
         """Stop live screencast, broadcast final state, and close all sockets for ``h``."""
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is not None:
+            # Freeze admission and purge not-yet-sent vault values *before*
+            # awaiting the fill task; the FIFO must never land one after this.
+            lv.freeze_inputs()
+            lv.drop_queued_vault_actions()
         await self._cancel_vault(h.id)
+        # Build the final state while the live view still holds the exact
+        # values it must scrub; stopping the view drops them.
+        payload = json.dumps(self._state_message(h))
         if self._live_views is not None:
             with contextlib.suppress(Exception):
                 await self._live_views.stop(h.id)
         conns = list(self._sockets.get(h.id, ()))
         if not conns:
             return
-        payload = json.dumps(self._state_message(h))
         for conn in conns:
             with contextlib.suppress(Exception):
                 await conn.send(payload)

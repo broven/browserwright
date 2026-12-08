@@ -46,6 +46,7 @@ import contextlib
 import json
 import logging
 import math
+import urllib.parse
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -271,6 +272,18 @@ class FocusBinding:
     owner: Any
     target_id: str
     focus_gen: int
+    # Viewport CSS coordinates of the accepted focus tap. Keyboard claims have
+    # none; a vault fill needs this to re-prove focus at the final send point.
+    tap_xy: tuple[float, float] | None = None
+    tap_editable: bool = False
+
+
+class _FocusMoved(Exception):
+    """The field the vault fill targeted is no longer the focused element."""
+
+
+class _HandoffEnded(Exception):
+    """The handoff ended between accepting input and its final send point."""
 
 
 class _FocusNotConfirmed(Exception):
@@ -443,6 +456,7 @@ class HandoffLiveView:
         resolve_front_tab: ResolveFrontTabFn,
         list_tabs: ListTabsFn | None = None,
         tab_poll_interval_s: float = TAB_POLL_INTERVAL_S,
+        is_pending: Callable[[], bool] | None = None,
     ) -> None:
         self.handoff_id = handoff_id
         self.session_id = session_id
@@ -450,6 +464,7 @@ class HandoffLiveView:
         self._resolve_front_tab = resolve_front_tab
         self._list_tabs = list_tabs
         self._tab_poll_interval_s = max(0.1, float(tab_poll_interval_s))
+        self._is_pending = is_pending
         self._lock = asyncio.Lock()
         self._viewers: set[LiveViewViewer] = set()
         self._channel: PageChannel | None = None
@@ -517,6 +532,12 @@ class HandoffLiveView:
         self._binding_counter = 0
         self._current_binding: FocusBinding | None = None
         self._bindings: dict[int, FocusBinding] = {}
+        # A binding is confirmed only after its queue barrier (focus tap or
+        # explicit Keyboard claim) actually ran and succeeded.
+        self._binding_tap_futures: dict[int, asyncio.Future[bool]] = {}
+        # Exact vault values present in the remote page for this handoff;
+        # metadata echoes (title/url/state) are scrubbed with them.
+        self._sensitive_values: list[str] = []
         self._accepted_input_seq = 0
         self._undelivered_input = False
         self._undelivered_warned = False
@@ -606,8 +627,8 @@ class HandoffLiveView:
             "type": "tab",
             "targetId": self._target_id,
             "focusGen": self._focus_gen,
-            "url": self._tab_url,
-            "title": self._tab_title,
+            "url": self.scrub_metadata(self._tab_url),
+            "title": self.scrub_metadata(self._tab_title),
         })
 
     def _broadcast_control(self, payload_json: str) -> None:
@@ -625,8 +646,8 @@ class HandoffLiveView:
         formatted = [
             {
                 "targetId": t["targetId"],
-                "url": t["url"],
-                "title": t["title"],
+                "url": self.scrub_metadata(t["url"]),
+                "title": self.scrub_metadata(t["title"]),
                 "shown": t["targetId"] == self._target_id,
             }
             for t in self._tabs
@@ -643,8 +664,8 @@ class HandoffLiveView:
             "type": "dialog",
             "dialogId": f"d{self._dialog_seq}",
             "dialogType": str(params.get("type") or "alert"),
-            "message": str(params.get("message") or ""),
-            "defaultPrompt": str(params.get("defaultPrompt") or ""),
+            "message": self.scrub_metadata(str(params.get("message") or "")),
+            "defaultPrompt": self.scrub_metadata(str(params.get("defaultPrompt") or "")),
             "targetId": target_id,
         }
 
@@ -862,6 +883,9 @@ class HandoffLiveView:
     def _focus_moved(self, action: QueuedInput) -> None:
         if action.completion is not None and not action.completion.done():
             action.completion.set_result("focus-moved")
+        tap_future = self._binding_tap_futures.get(action.binding.id)
+        if tap_future is not None and not tap_future.done():
+            tap_future.set_result(False)
         if action.kind in ("insert", "key"):
             self._mark_undelivered()
         binding = action.binding
@@ -869,9 +893,16 @@ class HandoffLiveView:
             binding.target_id, binding.focus_gen, binding.id, action.request_id,
         ))
 
-    def _new_binding(self, owner: Any, target_id: str, focus_gen: int) -> FocusBinding:
+    def _new_binding(
+        self, owner: Any, target_id: str, focus_gen: int,
+        tap_xy: tuple[float, float] | None = None, tap_editable: bool = False,
+    ) -> FocusBinding:
         self._binding_counter += 1
-        return FocusBinding(self._binding_counter, owner, target_id, focus_gen)
+        binding = FocusBinding(
+            self._binding_counter, owner, target_id, focus_gen, tap_xy, tap_editable,
+        )
+        self._binding_tap_futures[binding.id] = asyncio.get_running_loop().create_future()
+        return binding
 
     def _activate_binding(self, binding: FocusBinding) -> None:
         self._current_binding = binding
@@ -930,7 +961,9 @@ class HandoffLiveView:
         """The last accepted focus tap wins across all viewers of this handoff."""
         if not self._accepting_inputs or not self.matches_input_focus(target_id, focus_gen):
             return False
-        binding = self._new_binding(owner, target_id, focus_gen)
+        binding = self._new_binding(
+            owner, target_id, focus_gen, (float(x), float(y)), bool(verify_focus),
+        )
         self._retire_input_worker()
         self._activate_binding(binding)
         channel = self._channel
@@ -1027,6 +1060,9 @@ class HandoffLiveView:
             await self._focus_watch(action, "capture")
         if self._current_binding is action.binding:
             self._focus_failed = False
+        tap_future = self._binding_tap_futures.get(action.binding.id)
+        if tap_future is not None and not tap_future.done():
+            tap_future.set_result(self._current_binding is action.binding)
 
     async def _focus_watch(self, action: QueuedInput, op: str) -> bool:
         """Run one focus-watch op in the isolated world; any doubt is False."""
@@ -1067,10 +1103,105 @@ class HandoffLiveView:
     ) -> str:
         """Vault delivery receipt on the same FIFO and never-logged insert path."""
         completion = asyncio.get_running_loop().create_future()
-        if not self._enqueue_action("insert", (text,), owner, binding_id, target_id, focus_gen, completion):
+        if not self._enqueue_action("vault_insert", (text,), owner, binding_id, target_id, focus_gen, completion):
             return "focus-moved"
         del text
         return await completion
+
+    async def wait_vault_binding(
+        self, owner: Any, binding_id: Any, target_id: Any, focus_gen: Any,
+        timeout: float = 10.0,
+    ) -> bool:
+        """True only when this binding's focus barrier finished successfully.
+
+        A vault fill must not create an approval card while its tap is still
+        queued/running, or after that tap failed to focus the field.
+        """
+        if not self.matches_binding(owner, binding_id, target_id, focus_gen):
+            return False
+        binding = self._current_binding
+        if binding is None or binding.tap_xy is None or not binding.tap_editable:
+            return False
+        future = self._binding_tap_futures.get(binding_id)
+        if future is None:
+            return False
+        if not future.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(future), timeout)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                return False
+        return (
+            future.result() and future.done()
+            and self.matches_binding(owner, binding_id, target_id, focus_gen)
+        )
+
+    async def _run_vault_insert(self, action: QueuedInput) -> None:
+        """Final focus proof, then insert — both immediately before the send.
+
+        A page script can move focus while exec waits for Telegram approval;
+        landing the value in whatever field happens to be focused would put a
+        credential in the wrong place.
+        """
+        binding = action.binding
+        if binding.tap_xy is None:
+            raise _FocusMoved
+        if not self._still_pending():
+            raise _HandoffEnded
+        # #155's check-and-mark first, then the tapped-field verdict, then
+        # membership as the last await (#156), then the guarded send.
+        if not await self._focus_watch(action, "check"):
+            raise _FocusMoved
+        if await self._tap_focus_verdict(action, binding.tap_xy[0], binding.tap_xy[1]) != "match":
+            raise _FocusMoved
+        if not self._still_pending():
+            raise _HandoffEnded
+        if not await self._input_member_is_current(action):
+            raise _FocusMoved
+        await action.channel.send(
+            "Input.insertText", {"text": action.args[0]}, timeout=10.0,
+            guard=lambda: self._send_allowed(action),
+        )
+
+    def _still_pending(self) -> bool:
+        return not self._stopped and (self._is_pending is None or self._is_pending())
+
+    def freeze_inputs(self) -> None:
+        """Called on handoff end before any teardown await."""
+        self._accepting_inputs = False
+
+    def drop_queued_vault_actions(self) -> None:
+        """Remove not-yet-sent vault inserts, preserving the rest of the FIFO."""
+        kept: list[QueuedInput] = []
+        while True:
+            try:
+                action = self._action_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if action.kind == "vault_insert":
+                if action.completion is not None and not action.completion.done():
+                    action.completion.set_result("error")
+                self._action_queue.task_done()
+            else:
+                kept.append(action)
+        for action in kept:
+            # Balance the get_nowait above; put_nowait re-registers the item.
+            self._action_queue.task_done()
+            self._action_queue.put_nowait(action)
+
+    def remember_sensitive_value(self, value: str) -> None:
+        """Metadata echoes of this exact value are scrubbed while the handoff lives."""
+        if value and value not in self._sensitive_values:
+            self._sensitive_values.append(value)
+
+    def scrub_metadata(self, text: Any) -> Any:
+        if not isinstance(text, str) or not text or not self._sensitive_values:
+            return text
+        for value in self._sensitive_values:
+            text = text.replace(value, "•••")
+            encoded = urllib.parse.quote(value, safe="")
+            if encoded != value:
+                text = text.replace(encoded, "•••")
+        return text
 
     def enqueue_key(
         self, key: str, shift: bool = False, *, target_id: str, focus_gen: int,
@@ -1166,6 +1297,9 @@ class HandoffLiveView:
                                 self._current_binding = None
                                 self._focus_moved(action)
                             continue
+                        tap_future = self._binding_tap_futures.get(action.binding.id)
+                        if tap_future is not None and not tap_future.done():
+                            tap_future.set_result(True)
                         self._ack_binding(action.binding, action.request_id)
                         continue
                     if not self._action_binding_is_current(action):
@@ -1179,24 +1313,42 @@ class HandoffLiveView:
                             self._current_binding = None
                         self._focus_moved(action)
                         continue
+                    if action.kind in ("insert", "vault_insert") and not self._still_pending():
+                        raise _HandoffEnded
                     if action.kind == "tap":
                         await self._run_tap(action)
                     elif action.kind == "insert":
                         # Order: the focus watch's check-and-mark, then
                         # membership as the *last* await (its sample is ≤300 ms
-                        # old when it returns), then the send.
+                        # old when it returns), then the guarded send.
                         if not await self._focus_watch(action, "check"):
                             if self._current_binding is action.binding:
                                 self._current_binding = None
                             self._focus_moved(action)
                             continue
                         if await self._input_member_is_current(action):
-                            await action.channel.send("Input.insertText", {"text": action.args[0]}, timeout=10.0)
+                            await action.channel.send(
+                                "Input.insertText", {"text": action.args[0]}, timeout=10.0,
+                                guard=lambda: self._send_allowed(action),
+                            )
+                    elif action.kind == "vault_insert":
+                        await self._run_vault_insert(action)
                     else:
                         await self._dispatch_key(action)
                     delivered = True
                 except asyncio.CancelledError:
                     raise
+                except _HandoffEnded:
+                    # The handoff ended between acceptance and the final send:
+                    # nothing may land after that transition.
+                    logger.debug("live_view(%s): input %s dropped at handoff end",
+                                 self.handoff_id, action.kind)
+                except _FocusMoved:
+                    if self._current_binding is action.binding:
+                        self._current_binding = None
+                    self._focus_moved(action)
+                    logger.debug("live_view(%s): input %s lost remote focus",
+                                 self.handoff_id, action.kind)
                 except Exception as error:  # noqa: BLE001 - input errors never log payloads
                     if action.kind == "tap":
                         if self._current_binding is action.binding:
@@ -1216,7 +1368,7 @@ class HandoffLiveView:
                                 "message": "Couldn't confirm that field has focus. Tap it again,"
                                            " or use Keyboard to type into whatever the page has focused.",
                             })
-                    elif action.kind in ("insert", "key"):
+                    elif action.kind in ("insert", "key", "vault_insert"):
                         self._mark_undelivered()
                         # Revoke: after a failed Tab/Enter/insert, remote focus
                         # (or the text) is no longer what the user saw; queued
@@ -2227,6 +2379,11 @@ class HandoffLiveView:
         self._current_binding = None
         self._active_input_action = None
         self._bindings.clear()
+        for future in self._binding_tap_futures.values():
+            if not future.done():
+                future.set_result(False)
+        self._binding_tap_futures.clear()
+        self._sensitive_values.clear()
         while not self._action_queue.empty():
             with contextlib.suppress(asyncio.QueueEmpty):
                 action = self._action_queue.get_nowait()
@@ -2464,10 +2621,12 @@ class LiveViewManager:
         open_channel: OpenChannelFn,
         resolve_front_tab: ResolveFrontTabFn,
         list_tabs: ListTabsFn | None = None,
+        is_pending: Callable[[str], bool] | None = None,
     ) -> None:
         self._open_channel = open_channel
         self._resolve_front_tab = resolve_front_tab
         self._list_tabs = list_tabs
+        self._is_pending = is_pending
         self._views: dict[str, HandoffLiveView] = {}
 
     def get(self, handoff_id: str) -> HandoffLiveView | None:
@@ -2496,6 +2655,9 @@ class LiveViewManager:
                 open_channel=self._open_channel,
                 resolve_front_tab=self._resolve_front_tab,
                 list_tabs=self._list_tabs,
+                is_pending=(
+                    (lambda: self._is_pending(handoff_id)) if self._is_pending is not None else None
+                ),
             )
             self._views[handoff_id] = lv
         return lv

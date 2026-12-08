@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -14,6 +15,64 @@ from .test_takeover_keyboard import (  # noqa: F401 - pytest fixture: kb_site
     _BS_HOME, _cli, _open_session, _read_value, _scan_files_for_marker,
     _start_handoff, _wait_editables_pipeline, _wait_remote_value, kb_site,
 )
+
+
+class _EchoSite:
+    """A page that mirrors the filled value into title and URL hash."""
+
+    def __init__(self) -> None:
+        self._server = None
+        self._thread = None
+        self.base_url = ""
+
+    def start(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = (
+                    "<!doctype html><title>Echo Stage</title>"
+                    "<input id='echo-user' autocomplete='username' "
+                    "style='display:block;margin:40px;width:320px;height:38px;font-size:18px'>"
+                    "<input id='echo-pass' type='password' autocomplete='current-password' "
+                    "style='display:block;margin:40px;width:320px;height:38px;font-size:18px'>"
+                    "<script>document.getElementById('echo-pass').addEventListener('input', e => {"
+                    "document.title = 'Echo ' + e.target.value;"
+                    "location.hash = encodeURIComponent(e.target.value);});</script>"
+                )
+                encoded = body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
+@pytest.fixture
+def echo_site():
+    site = _EchoSite()
+    site.start()
+    try:
+        yield site
+    finally:
+        site.stop()
 
 
 @pytest.fixture
@@ -260,6 +319,108 @@ def test_vault_binding_cannot_be_borrowed_or_survive_another_viewer_tap(
         finally:
             phone.close()
             other.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+@pytest.mark.parametrize("ending", ["handback", "cancel"])
+def _remote_echo(sid: str, runtime: str) -> dict[str, str]:
+    code = (
+        "import json\n"
+        "print('ECHO:' + json.dumps({'title': page.title(), 'url': page.url}))\n"
+    )
+    proc = _cli(["-s", sid, "--code-stdin"], runtime, stdin=code)
+    assert proc.returncode == 0, proc.stderr
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("ECHO:"):
+            return json.loads(line[5:])
+    raise AssertionError(f"no ECHO line:\n{proc.stdout}")
+
+
+def test_tab_during_pending_approval_discards_the_value(
+    e2e_cdp_daemon, kb_site, takeover_phone, fake_secretary,
+):
+    sid = _open_session(e2e_cdp_daemon, kb_site, "vault-tab")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Vault tab focus test")
+        phone = takeover_phone(h["url"])
+        try:
+            phone.capture_input_wire()
+            binding = _prepare_fill(phone, sid, e2e_cdp_daemon)
+            fake_secretary["state"].write_text("wait")
+            phone.vault_fill("Example Login", "password")
+            _wait_exec(fake_secretary)
+            # The remote page moves focus without a new tap: same document,
+            # same binding, different field.
+            phone.send_input_message({
+                "type": "key", "key": "Tab",
+                "targetId": binding["targetId"], "focusGen": binding["focusGen"],
+                "bindingId": binding["bindingId"],
+            })
+            time.sleep(0.5)
+            fake_secretary["state"].write_text("ok")
+            assert phone.vault_status("error")["message"] == (
+                "Focus moved while waiting; tap the field and fill again"
+            )
+            assert _read_value(sid, e2e_cdp_daemon, "#pass-field") == ""
+            assert _read_value(sid, e2e_cdp_daemon, "#otp-field") == ""
+        finally:
+            phone.close()
+    finally:
+        _cli(["session", "end", sid], e2e_cdp_daemon)
+
+
+def test_page_metadata_echo_cannot_leak_the_vault_value(
+    e2e_cdp_daemon, echo_site, takeover_phone, fake_secretary,
+):
+    sid = _open_session(e2e_cdp_daemon, echo_site, "vault-echo")
+    try:
+        h = _start_handoff(sid, e2e_cdp_daemon, "Vault metadata echo test")
+        phone = takeover_phone(h["url"])
+        try:
+            phone.wait_for_frames(1, timeout=25)
+            phone.wait_for_editables(
+                lambda rs: any(r.get("type") == "password" for r in rs), timeout=20,
+            )
+            phone.tap_editable(type="password")
+            phone.wait_for_proxy(lambda s: s.get("bindingId", 0) > 0)
+            phone.open_vault()
+            phone.vault_query("example")
+            _wait_results(phone)
+            phone.vault_fill("Example Login", "password")
+            phone.vault_status("filled")
+            marker = fake_secretary["marker"]
+            _wait_remote_value(sid, e2e_cdp_daemon, "#echo-pass", marker)
+            # Prove the page really echoed it into title + URL hash.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                state = _remote_echo(sid, e2e_cdp_daemon)
+                if marker in state["title"] and marker in state["url"]:
+                    break
+                time.sleep(0.2)
+            else:
+                raise AssertionError(f"page did not echo the value: {_remote_echo(sid, e2e_cdp_daemon)}")
+            phone.page.locator("#vault-close").tap()
+            # Reload the echoed URL so a tab update is guaranteed to carry it
+            # in metadata (the title echo alone may not be re-broadcast).
+            phone.navigate(state["url"])
+            # A metadata message went out and was scrubbed before the end.
+            # json.dumps() escapes the bullets, so look for the wire form.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if any("\\u2022" in frame for frame in phone.text_frames()):
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("no scrubbed tab/state frame observed")
+            phone.hand_back()
+            phone.wait_for_ws_closed()
+            frames = phone.text_frames()
+            assert any('"state": "handed_back"' in frame for frame in frames)
+            leaked = [frame for frame in frames if marker in frame]
+            assert not leaked, f"vault value leaked in ws frames: {leaked[:1]}"
+        finally:
+            phone.close()
     finally:
         _cli(["session", "end", sid], e2e_cdp_daemon)
 
