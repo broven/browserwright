@@ -438,6 +438,7 @@ async def test_live_view_ack_after_handoff_to_queues_and_wire_format():
     assert tab_msg == {
         "type": "tab",
         "targetId": "t-1",
+        "focusGen": 1,
         "url": "https://app.example/login",
         "title": "Login",
     }
@@ -575,6 +576,7 @@ async def test_live_view_fanout_switch_to_last_viewer_and_nav_events():
     assert c2_tabs[-1] == {
         "type": "tab",
         "targetId": "t-2",
+        "focusGen": 3,
         "url": "https://two.example/",
         "title": "Two",
     }

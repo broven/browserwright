@@ -556,6 +556,16 @@ and HTTP is GET-only — every interactive action travels over the WebSocket,
 through the central pending gate, and logs **message types only** (never tap
 coordinates, URLs, dialog text, or typed text).
 
+### focus binding
+The current right of one takeover viewer to send keyboard input to the remote
+field it focused. A new accepted tap replaces it; another viewer cannot reuse
+it. It ends when focus moves, the shown document changes, the focus tap fails,
+or the handoff ends.
+
+**Trap:** a viewer's local keyboard being open is not proof that its remote
+focus is still current. A stale viewer must tap again rather than type into a
+field another viewer selected.
+
 ### dialog guard
 The executor-side protection that keeps a human's JavaScript dialog open while
 a handoff is pending. Playwright auto-dismisses a dialog whenever it believes

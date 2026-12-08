@@ -81,6 +81,14 @@ from .ws_liveness import connect_kwargs as liveness_kwargs, keep_alive
 
 logger = logging.getLogger(__name__)
 
+# CDP frame bodies can carry typed text and field values, including browser
+# events echoing input (revision Q29: never in logs). Protect BOTH resident
+# bridge legs from websockets' generic DEBUG payload dumps, even at root DEBUG.
+_SERVER_WS_LOGGER = logging.getLogger(f"{__name__}.ws.server")
+_CLIENT_WS_LOGGER = logging.getLogger(f"{__name__}.ws.client")
+for _ws_logger in (_SERVER_WS_LOGGER, _CLIENT_WS_LOGGER):
+    _ws_logger.setLevel(logging.INFO)
+
 
 # DEFAULT_FACADE_PORT now lives in ``config`` (no import cycle there) and is
 # re-exported here for the existing call sites / tests that import it from this
@@ -163,10 +171,12 @@ class PlaywrightFacade:
 
     async def _serve_on(self, host: str, port: int) -> Any:
         """Bind one ws+HTTP listener for this facade on ``host:port``."""
+        _SERVER_WS_LOGGER.setLevel(max(logging.INFO, _SERVER_WS_LOGGER.level))
         return await serve(
             self._handle_client,
             host,
             port,
+            logger=_SERVER_WS_LOGGER,
             process_request=self._process_request,
             compression=None,
             ping_interval=20,
@@ -691,8 +701,10 @@ class PlaywrightFacade:
         on a slow remote link a pong stuck behind one big reply used to close
         this bridge mid-transfer, which the Playwright client can only read as
         its whole browser closing."""
+        _CLIENT_WS_LOGGER.setLevel(max(logging.INFO, _CLIENT_WS_LOGGER.level))
         upstream = await websockets.connect(
             upstream_url,
+            logger=_CLIENT_WS_LOGGER,
             max_size=100 * 1024 * 1024,
             compression=None,
             # Exactly the session's proxy, or None for direct — never

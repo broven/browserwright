@@ -1323,7 +1323,7 @@ class RelayServer:
                 try:
                     msg = json.loads(text)
                 except (ValueError, TypeError):
-                    logger.warning("extension sent non-JSON: %s", text[:80])
+                    logger.warning("extension sent non-JSON frame")
                     continue
                 if not isinstance(msg, dict):
                     continue
@@ -1553,7 +1553,7 @@ class RelayServer:
                 msg, generation=ext.connection_generation)
             return
 
-        logger.debug("extension sent unknown type %r: %s", kind, str(msg)[:100])
+        logger.debug("extension sent unknown type %r", kind)
 
     async def _app_ping_loop(self, ext: _ExtensionConn) -> None:
         try:

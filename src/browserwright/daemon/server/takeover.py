@@ -13,7 +13,10 @@ Wire format contract (recorded in ADR-0018):
       * ``GET /static/<name>``— packaged JS/CSS assets
   - WebSocket ``GET /h/<id>/ws``:
       * text frames: JSON control messages (``{"type": ...}``)
-      * binary frames: reserved for #159's live screencast frames
+      * binary frames: live screencast frames (#159)
+      * phone keyboard actions (#155): ``insert`` (committed text),
+        ``key`` (Backspace/Enter/Tab only); typed text never enters a log
+        record — the ws handler logs the message type only
       * future vault actions (#157) also travel as ws JSON messages (no POST)
   - Security (ADR-0011): no app-layer auth; the network boundary is the gate,
     paired with an **allowed-host set** checked against ``Host`` on every
@@ -50,7 +53,13 @@ from ..config import (
     needs_loopback_cobind,
 )
 from .handoff import Handoff, HandoffRegistry
-from .live_view import LiveViewManager, LiveViewViewer
+from .live_view import (
+    KEY_WHITELIST,
+    HandoffLiveView,
+    LiveViewManager,
+    LiveViewViewer,
+    stale_input_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -299,6 +308,9 @@ class TakeoverServer:
         self.register_ws_handler("handback", self._on_ws_handback)
         self.register_ws_handler("decline", self._on_ws_decline)
         self.register_ws_handler("tap", self._on_ws_tap)
+        self.register_ws_handler("bind", self._on_ws_bind)
+        self.register_ws_handler("insert", self._on_ws_insert)
+        self.register_ws_handler("key", self._on_ws_key)
         self.register_ws_handler("switch", self._on_ws_switch)
         self.register_ws_handler("navigate", self._on_ws_navigate)
         self.register_ws_handler("dialog-answer", self._on_ws_dialog_answer)
@@ -712,11 +724,16 @@ class TakeoverServer:
             '<img id="live-frame" class="live-frame" draggable="false" alt="Live browser view" hidden>\n'
             '</div>\n'
             '<button type="button" id="zoom-reset" class="zoom-reset" hidden>1&times; Reset</button>\n'
+            '<button type="button" id="keyboard-btn" class="keyboard-btn" aria-label="Show keyboard">Keyboard</button>\n'
             '<div id="no-frames-hint" class="no-frames-hint" hidden>'
             'No picture from the browser. If this is your own Chrome, unlock the Mac / bring Chrome to the front.'
             '</div>\n'
             '<div id="stage-loading" class="stage-loading">Connecting to browser&hellip;</div>\n'
             '</div>\n'
+            '<div id="proxy-focus-ring" class="proxy-focus-ring" aria-hidden="true" hidden></div>\n'
+            '<input id="proxy-input" class="proxy-input" type="text" autocomplete="off" '
+            'autocorrect="off" autocapitalize="off" spellcheck="false" '
+            'aria-hidden="true" tabindex="-1">\n'
             '<div id="action-buttons" class="actions">'
             '<button type="button" data-action="handback">Hand back</button>'
             '<button type="button" data-action="decline">Decline</button>'
@@ -926,21 +943,93 @@ class TakeoverServer:
                 self._sockets.pop(hid, None)
 
     async def _on_ws_handback(
-        self, h: Handoff, _msg: dict[str, Any], _conn: ServerConnection
+        self, h: Handoff, _msg: dict[str, Any], conn: ServerConnection
     ) -> None:
-        # Hand back must report the tab the user was actually looking at, not
-        # the ledger's stale anchor (F5): after following a popup, the shown
-        # tab is the popup. Fall back to the front tab when no live view is up.
-        final: dict[str, str] | None = None
-        lv = self._live_views.get(h.id) if self._live_views is not None else None
-        if lv is not None and lv.target_id:
-            final = {"url": lv.tab_url, "title": lv.tab_title}
-        await self._registry.hand_back(h.id, final=final)
+        await self._finish_from_page(h, conn, decline=False)
 
     async def _on_ws_decline(
-        self, h: Handoff, _msg: dict[str, Any], _conn: ServerConnection
+        self, h: Handoff, _msg: dict[str, Any], conn: ServerConnection
     ) -> None:
-        self._registry.decline(h.id)
+        await self._finish_from_page(h, conn, decline=True)
+
+    async def _finish_from_page(
+        self, h: Handoff, conn: ServerConnection, *, decline: bool,
+    ) -> None:
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+
+        async def finish() -> None:
+            if decline:
+                self._registry.decline(h.id)
+            else:
+                # Snapshot the shown tab AFTER draining, not the ledger's old
+                # anchor; this preserves popup hand-back semantics (F5).
+                final = None
+                if lv is not None and lv.target_id:
+                    final = {"url": lv.tab_url, "title": lv.tab_title}
+                await self._registry.hand_back(h.id, final=final)
+
+        if lv is None:
+            await finish()
+            return
+        async with lv.finishing_inputs() as drained:
+            if not drained:
+                await self._input_busy(conn)
+                return
+            if not decline and not lv.confirm_undelivered_handback():
+                await conn.send(json.dumps({
+                    "type": "error", "code": "undelivered_input",
+                    "message": "Some input didn't reach the page — check it, then hand back again",
+                }))
+                return
+            # Keep admission frozen through the registry's final URL/title read.
+            await finish()
+
+    @staticmethod
+    async def _input_busy(conn: ServerConnection) -> None:
+        await conn.send(json.dumps({
+            "type": "error", "code": "input_busy",
+            "message": "Still sending input; try again",
+        }))
+
+    async def _bound_input_view(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection, *, require_binding: bool = False,
+    ) -> HandoffLiveView | None:
+        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        if lv is None:
+            await conn.send(json.dumps({
+                "type": "error", "code": "live_view_unavailable",
+                "message": "live view is not active",
+            }))
+            return None
+        target_id, focus_gen = msg.get("targetId"), msg.get("focusGen")
+        if (
+            not lv.matches_input_focus(target_id, focus_gen)
+            or (require_binding and not lv.matches_binding(conn, msg.get("bindingId"), target_id, focus_gen))
+        ):
+            if require_binding:
+                lv.record_rejected_input(conn, msg.get("bindingId"))
+            await conn.send(json.dumps(stale_input_payload(
+                target_id, focus_gen, msg.get("bindingId"), msg.get("requestId"),
+            )))
+            return None
+        return lv
+
+    async def _on_ws_bind(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection,
+    ) -> None:
+        lv = await self._bound_input_view(h, msg, conn)
+        if lv is None:
+            return
+        if lv.keyboard_needs_a_tap:
+            # The last focus tap failed: "type into whatever is focused" would
+            # mean the previously focused field. Ask for a tap instead.
+            await conn.send(json.dumps({
+                "type": "error", "code": "focus_failed", "requestId": msg.get("requestId"),
+                "message": "Couldn't focus that field; tap it again",
+            }))
+            return
+        if not lv.request_binding(conn, msg["targetId"], msg["focusGen"], msg.get("requestId")):
+            await self._input_busy(conn)
 
     async def _on_ws_tap(
         self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
@@ -964,11 +1053,64 @@ class TakeoverServer:
                 "message": "tap requires finite x, y, and non-empty targetId",
             }))
             return
-        lv = self._live_views.get(h.id) if self._live_views is not None else None
+        lv = await self._bound_input_view(h, msg, conn)
         if lv is None:
             return
-        # Silently ignore taps whose targetId is no longer the shown tab.
-        lv.dispatch_tap(float(x), float(y), target_id)
+        # `editable` = the phone hit-tested an editable rect: the daemon then
+        # proves the click really focused it before any text is accepted.
+        if not lv.dispatch_tap(float(x), float(y), target_id, msg["focusGen"],
+                               owner=conn, request_id=msg.get("requestId"),
+                               verify_focus=msg.get("editable") is True):
+            await self._input_busy(conn)
+
+    async def _on_ws_insert(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        """Committed phone text -> ``Input.insertText`` on the shown tab.
+
+        The text never enters a log line: this handler logs nothing, and the
+        live-view/relay layers log message types and counts only.
+        """
+        text = msg.get("text")
+        if not isinstance(text, str) or not text:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_insert",
+                "message": "insert requires non-empty text",
+            }))
+            return
+        lv = await self._bound_input_view(h, msg, conn, require_binding=True)
+        if lv is None:
+            return
+        if not lv.enqueue_insert(text, target_id=msg["targetId"], focus_gen=msg["focusGen"],
+                                 binding_id=msg["bindingId"], owner=conn):
+            await self._input_busy(conn)
+
+    async def _on_ws_key(
+        self, h: Handoff, msg: dict[str, Any], conn: ServerConnection
+    ) -> None:
+        key = msg.get("key")
+        if not isinstance(key, str) or key not in KEY_WHITELIST:
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_key",
+                "message": "key must be one of Backspace, Enter, Tab",
+            }))
+            return
+        shift = msg.get("shift", False)
+        if not isinstance(shift, bool):
+            await conn.send(json.dumps({
+                "type": "error",
+                "code": "invalid_key",
+                "message": "shift must be a boolean",
+            }))
+            return
+        lv = await self._bound_input_view(h, msg, conn, require_binding=True)
+        if lv is None:
+            return
+        if not lv.enqueue_key(key, shift, target_id=msg["targetId"], focus_gen=msg["focusGen"],
+                              binding_id=msg["bindingId"], owner=conn):
+            await self._input_busy(conn)
 
     async def _on_ws_switch(
         self, h: Handoff, msg: dict[str, Any], conn: ServerConnection

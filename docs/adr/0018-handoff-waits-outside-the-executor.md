@@ -187,7 +187,7 @@ page and the daemon never branch on backend (ADR-0003).
   natural size. A tap at client point P on the displayed (possibly
   CSS-zoomed/panned) image maps to remote CSS pixels through the image's
   *rendered content rect* (letterboxing from `object-fit: contain` is removed
-  via `takeover_geom.js`) and sends `{"type":"tap","x","y","targetId"}`. The
+  via `takeover_geom.js`) and sends `{"type":"tap","x","y","targetId","focusGen"}`. The
   daemon dispatches `Input.dispatchMouseEvent` `mouseMoved` →
   `mousePressed` → `mouseReleased` (left, `clickCount:1`) on the shown tab via
   its channel, in a background task so a click that opens `alert()` cannot
@@ -326,6 +326,156 @@ viewer connects or while all viewers are disconnected, remain captured and
 answerable through their owner channel. Native browser UI other than JS dialogs
 (file chooser, permissions, HTTP Basic Auth, passkeys/WebAuthn, credential-save
 bubbles) is not represented in the live view.
+
+### 4e. Phone keyboard input (#155, slice 4)
+
+Everything below rides the same `PageChannel` and the same pending gate; the
+page and the daemon never branch on backend (ADR-0003).
+
+- **Editable rects.** A small collector script is evaluated in the shown tab
+  through the page channel, in an **isolated world** on the main frame
+  (`Page.getFrameTree` → `Page.createIsolatedWorld`, world name
+  `browserwright-editables`, then `Runtime.evaluate{returnByValue:true}`), so
+  the page's own JavaScript can neither observe nor tamper with it. It returns
+  the visible editable elements of the top document — non-hidden/non-button
+  `input`, `textarea`,
+  `[contenteditable]:not([contenteditable="false"])`, `[role=textbox]` — as
+  viewport CSS-pixel rects `{x,y,w,h}` with `type`, `autocomplete`,
+  `inputmode`, `enterkeyhint`, `disabled` and `readonly` (including effective
+  `:disabled` state inherited from a disabled fieldset and ARIA readonly/disabled).
+  Expensive style/layout checks cover the first 500 candidates in DOM order;
+  the keyboard button remains available beyond that cap. Same-origin iframes
+  are not collected; cross-origin frames are a known limitation (E3) where the
+  keyboard button is the fallback.
+- **Refresh & wire.** While ≥ 1 viewer is connected the daemon refreshes the
+  list: the execution context is dropped and re-created after a main-frame
+  `Page.frameNavigated` (retiring in-flight old-document results too); a refresh
+  is poked on `Page.loadEventFired`, on every
+  `Page.screencastFrame` whose scroll/size/scale metadata changed, and by a
+  ~750 ms timer (covers DOM changes). Frame-triggered rescans are coalesced to
+  at most one full scan per 250 ms. `{"type":"editables","targetId","focusGen",
+  "rects":[...]}` is broadcast only when the list changed (and replayed from
+  the cached payload to a joining viewer). A stale-context `Runtime.evaluate`
+  error just drops the context; the next tick recreates it.
+- **Input binding.** `tab`, `editables`, and each JPEG's `frame` header carry
+  `focusGen`, a monotonically increasing generation of the shown
+  target/document. It is independent of the executor-guard `gen`. Taps use the
+  target/generation of the JPEG actually displayed, never newer rects or tab
+  messages. Every accepted tap creates a per-viewer `bindingId` and returns
+  `{"type":"binding","requestId","bindingId","targetId","focusGen"}` only
+  to its owner connection. The last accepted focus tap wins across viewers;
+  inserts and keys require that current token **and** its owner. A focus-tap
+  CDP failure invalidates its token. Stale/superseded/failed-focus input is
+  rejected with *"Focus moved; tap the field again"*. Retired CDP waits cannot
+  hold up a new focus. The Keyboard fallback sends an explicit `bind` queue
+  barrier when it has no just-flushed tap; it cannot resurrect a failed click.
+- **Local ack buffer.** The proxy still focuses synchronously in the gesture,
+  but commits/keys remain in memory until the binding acknowledgement and are
+  then sent FIFO. A quick Hand back/Decline waits for that local flush. Nothing
+  in the buffer is logged or persisted. Superseding a local composition retains
+  its old binding identity, so its commit can never borrow the new focus.
+- **Proxy input.** One hidden-but-focusable `<input id="proxy-input">` sits on
+  the takeover page: `opacity: 0.01`, `font-size: 16px` (iOS must not zoom),
+  `pointer-events: none`, `position: fixed` over the mapped field. A tap is
+  hit-tested locally against the rects. On a non-disabled/non-readonly hit the
+  `pointerup` handler synchronously mirrors the attributes and calls
+  `.focus()` **inside the user gesture** (iOS only raises the keyboard then),
+  and sends the remote click right there (not through the double-tap delay) so
+  the remote field is focused before any keyboard input that follows. The
+  `touchend` that trails the gesture is canceled so the synthesized mouse
+  events cannot blur the proxy again. A miss stays a plain click; any deferred
+  plain tap is flushed before a following editable tap, never sent after it.
+  A content-free focus ring marks the mapped field and follows local zoom/pan;
+  navigation/blur clears the ring. Ring mapping is the inverse of tap mapping:
+  JPEG row zero is remote y=0, both axes scale by rendered width/deviceWidth,
+  and `offsetTop` is not subtracted.
+  - Attribute mapping: `password` stays password; email / tel / url
+    stay themselves; number becomes `type=text` + `inputmode=numeric` unless
+    the field declares its own `inputmode`; everything else is `type=text`.
+    `autocomplete`, `inputmode` and `enterkeyhint` are mirrored verbatim, so
+    `autocomplete=one-time-code` keeps `inputmode=numeric` and iOS offers SMS
+    codes.
+  - A fixed **keyboard button** focuses the proxy with
+    defaults (`type=text`) for canvas editors and cross-origin frames.
+- **Text pipeline (IME-safe).** The proxy is kept empty between commits; its
+  value is never exposed by the test hook. While a `compositionstart` …
+  `compositionend` cycle is active, `input` events are ignored;
+  `compositionend` sends `e.data` once and the browser's follow-up `input`
+  echo of the same string is de-duped within that event task (never with a
+  time window that could discard a new, identical commit). Outside composition,
+  `input`/`beforeinput` with `insertText` / `insertReplacementText` sends the
+  inserted data and clears the proxy. Paste
+  (`clipboardData.getData('text')`) sends the same way and is
+  `preventDefault`ed. Each commit travels as
+  `{"type":"insert","text","targetId","focusGen","bindingId"}`.
+- **Keys.** The proxy's `keydown` sends
+  `{"type":"key","key","shift","targetId","focusGen","bindingId"}` for a
+  **whitelist of three keys**. Backspace also accepts `beforeinput
+  deleteContentBackward` (some soft keyboards swallow the keydown) and de-dupes
+  the pair. The daemon rejects anything outside the whitelist and dispatches
+  `Input.dispatchKeyEvent`: `rawKeyDown` + `keyUp` with `key`, `code`,
+  `windowsVirtualKeyCode` / `nativeVirtualKeyCode` (8 / 13 / 9) and the Shift
+  modifier, plus a `char` event with `text="\r"` for Enter so forms submit.
+  Inserts and keys share one FIFO worker per live view, so typing order is
+  preserved and a send blocked by a JS dialog cannot reorder later input.
+- **Hand back / decline drain.** Before either page action ends the handoff,
+  input admission is frozen and accepted input is drained for at most 2 s,
+  before the final URL/title read and before stopping the worker. On timeout
+  the handoff stays pending, the page says *"Still sending input; try again"*,
+  and both actions are re-enabled. Admission remains frozen through a
+  successful final read so another viewer cannot race in new accepted input.
+  Cancel and expiry still stop immediately.
+- **Delivery failure.** A failed insert/key is not delivery: the owner sees
+  *"Some typed text didn't reach the page; check the field"*. Accepted input
+  dropped by a failed/superseded focus also marks undelivered input. The next
+  Hand back is refused with *"Some input didn't reach the page — check it,
+  then hand back again"*; a second explicit press acknowledges it. A fresh
+  successful re-type clears the flag, but already-queued successes do not.
+  Decline is never blocked by this warning; the 2 s drain bound still applies.
+- **Logging.** The takeover ws handler logs the message **type only**. Typed
+  text, key payloads and `Input.insertText` params never reach a log record at
+  any level, and nothing is written to disk. The takeover socket, raw-CDP
+  upstream, extension relay, and both facade WebSocket legs use dedicated
+  loggers clamped to INFO so enabling root DEBUG cannot dump command/event
+  bodies. The E2E launches a daemon at root DEBUG (the serve CLI's `-v` flag
+  does not do that), commits a whole unique marker, performs a guarded field
+  read and a suggestion request echoing it, and scans logs plus state/runtime
+  files with `grep -r` before and after session shutdown.
+
+### 4f. Where typed text goes: focus verdict + focus watch (#155 review outcome)
+
+Text goes to whatever the remote page has focused (`Input.insertText`), so
+the daemon has to keep that equal to the field the user tapped:
+
+- **After a tap on an editable rect:** Chromium hit-tests the point
+  (`DOM.getNodeForLocation`; frames, transforms and shadow DOM included), and
+  `FOCUS_VERDICT_FN`, called on that node, compares its field (exact native
+  control, label control, editing host, `role=textbox`) with the deepest
+  focused element. The verdict is `match`, `mismatch` or `unknown`. Only
+  `match` lets text follow. A verified `mismatch` refuses the Keyboard
+  fallback until a new tap succeeds. Only `unknown` (for example a
+  cross-origin frame) offers the explicit Keyboard fallback (E3).
+- **Focus watch (in the editables isolated world):** a verified tap, a plain
+  tap or a Keyboard bind captures the focused element. Before every insert
+  or key, focus must still be on it. A focus change within 1 s after our own
+  input started is followed: phone Tab, and OTP boxes that jump on their own,
+  synchronously or via `setTimeout`. Any other change revokes the binding
+  ("Focus moved; tap the field again"), and already accepted text counts as
+  undelivered. This covers a desktop user pressing Tab and a page moving focus
+  later.
+
+**Accepted residual (Q29: a convention, not a guarantee against the page).**
+`FOCUS_VERDICT_FN` runs in the page's main world, so a page that wants to
+can make its own verdict say `match`. Examples: replacing prototype methods,
+or rearranging its DOM during the click (an element that hides on click, a
+sub-pixel boundary). A focus change that lands within the 1 s follow window
+of our own input is also adopted. **In those cases a page can make the
+user's typing land in another field of the same page.** The text never
+leaves that page or site, and the user sees it in the live view. Six review
+rounds kept finding new layouts of this kind. Rather than keep chasing them,
+we stopped here; an oracle reviewed that decision. Vault fills (#157) add
+their own guards on top: no fill on an unverified (Keyboard) binding, and a
+plaintext confirmation before a password goes into a non-password field.
 
 ## Consequences
 

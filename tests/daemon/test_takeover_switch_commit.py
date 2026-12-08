@@ -27,7 +27,7 @@ async def test_old_tab_takes_no_tap_or_navigation_while_the_switch_stops_it():
         switch = asyncio.create_task(workspace.live.switch_to_session_tab("b"))
         await asyncio.wait_for(old.stop_entered.wait(), timeout=2)
         # The phone still shows A; its tap and URL must not reach A any more.
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         with pytest.raises(RuntimeError):
             workspace.live.dispatch_navigate("https://evil.example/")
         await workspace.drain()
@@ -184,7 +184,7 @@ async def test_old_tab_takes_no_tap_while_the_new_tab_channel_is_still_opening()
         switch = asyncio.create_task(workspace.live.switch_to_session_tab("c"))
         try:
             await asyncio.wait_for(entered.wait(), timeout=2)
-            assert workspace.live.dispatch_tap(10, 10, "a") is False
+            assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
             await workspace.drain()
         finally:
             gate.set()
@@ -210,7 +210,7 @@ async def test_abandoned_auto_switch_never_restores_a_tab_that_left_the_session(
         shown.resume_stop.set()
         await workspace.drain()
         assert workspace.live._channel is not shown, "restored a tab that left the session"
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         assert _clicks(shown) == []
     finally:
         await workspace.close()
@@ -233,7 +233,7 @@ async def test_cancelled_switch_restores_the_healthy_previous_tab():
         await workspace.live.refresh_tabs()
         assert workspace.live.target_id == "a"
         assert workspace.live._channel is old
-        assert workspace.live.dispatch_tap(10, 10, "a") is True
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is True
         assert workspace.live._streaming, "poll did not restart the stream"
     finally:
         await workspace.close()
@@ -310,10 +310,10 @@ async def test_tab_leaving_during_the_stop_is_not_regranted_input_after_an_aband
         shown.resume_stop.set()
         await workspace.drain()
         # Before any poll re-queries membership, A must not be re-granted input.
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         await workspace.live.refresh_tabs()
         assert workspace.live.target_id == "b"
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         await workspace.drain()
         assert _clicks(shown) == []
     finally:
@@ -400,7 +400,7 @@ async def test_heal_never_regrants_a_tab_that_left_while_another_watcher_was_syn
             await poll
         assert workspace.live.target_id != "a"
         assert workspace.live._channel is not a
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
     finally:
         await workspace.close()
 
@@ -468,7 +468,7 @@ async def test_manual_switch_target_leaving_during_the_stop_is_not_published():
             await switch
         assert workspace.live.target_id != "b"
         assert workspace.live._channel is not workspace.channels["b"]
-        assert workspace.live.dispatch_tap(10, 10, "b") is False
+        assert workspace.live.dispatch_tap(10, 10, "b", workspace.live.focus_generation) is False
     finally:
         await workspace.close()
 
@@ -581,7 +581,7 @@ async def test_reselecting_a_shown_tab_that_left_revokes_its_input():
         async with workspace.live._lock:
             published = await workspace.live._attach_target_locked("a")
         assert published is False
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         await workspace.drain()
         assert _clicks(a) == []
     finally:
@@ -653,7 +653,7 @@ async def test_phone_reselecting_a_shown_tab_that_left_revokes_it():
         workspace.tabs = [t for t in workspace.tabs if t["targetId"] != "a"]
         with pytest.raises(ValueError):
             await workspace.live.switch_to_session_tab("a")
-        assert workspace.live.dispatch_tap(10, 10, "a") is False
+        assert workspace.live.dispatch_tap(10, 10, "a", workspace.live.focus_generation) is False
         await workspace.drain()
         assert _clicks(a) == []
     finally:
@@ -677,7 +677,7 @@ async def test_first_attach_withdraws_a_front_tab_the_tab_list_says_left():
     try:
         live = workspace.live
         assert "a" not in live._known_tab_ids
-        assert live.dispatch_tap(10, 10, "a") is False
+        assert live.dispatch_tap(10, 10, "a", live.focus_generation) is False
     finally:
         await workspace.close()
 

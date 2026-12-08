@@ -22,6 +22,13 @@ A ``HandoffLiveView`` belongs to each pending handoff, with zero or more viewers
     and JS dialogs (``Page.javascriptDialogOpening`` / ``Closed`` +
     ``Page.handleJavaScriptDialog``, including switching to a non-shown session
     tab that raises a dialog).
+  - Phone keyboard input (#155): an isolated-world collector on the main frame
+    reports the visible editable rects, refreshed on scroll metadata changes,
+    navigation/load and a ~750 ms timer and sent as ``{"type":"editables",...}``
+    only when changed. Taps, ``insert`` (``Input.insertText``) and the
+    Backspace/Enter/Tab whitelist (``Input.dispatchKeyEvent``) share one FIFO
+    worker so a tap's remote focus lands before the text typed after it. Typed
+    text is never logged or persisted.
   - Backpressure: each ``Page.screencastFrame`` is acked with
     ``Page.screencastFrameAck`` **after** handing the frame to every viewer's
     single-slot send queue (slow viewers drop older unsent frames rather than
@@ -38,7 +45,9 @@ import base64
 import contextlib
 import json
 import logging
+import math
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from .upstream import PageChannel
@@ -51,6 +60,280 @@ SCREENCAST_MAX_WIDTH = 1280
 SCREENCAST_MAX_HEIGHT = 1280
 SCREENCAST_EVERY_NTH_FRAME = 1
 TAB_POLL_INTERVAL_S = 0.75
+EDITABLES_POLL_INTERVAL_S = 0.75
+EDITABLES_EVAL_TIMEOUT_S = 3.0
+EDITABLES_WORLD_NAME = "browserwright-editables"
+
+#: After a tap on an editable field, decide whether the click focused the
+#: field under it. The *browser* picks the node at the point
+#: (DOM.getNodeForLocation: frames, CSS transforms and shadow DOM included);
+#: this function, called on that node, compares its field with the focused
+#: element. Verdicts: "match" (text may follow), "mismatch" (focus is
+#: verifiably elsewhere: re-tap), "unknown" (can't tell, e.g. a cross-origin
+#: frame: the explicit Keyboard fallback is allowed). Reads no values.
+FOCUS_VERDICT_FN = r"""function () { try {
+  const E = Element.prototype;
+  const tagOf = (el) => String(Object.getOwnPropertyDescriptor(E, "tagName").get.call(el)).toLowerCase();
+  const isNative = (el) => { const t = tagOf(el); return t === "input" || t === "textarea" || t === "select"; };
+  const editable = (el) => el && el.isContentEditable === true;
+  const closest = (el, sel) => E.closest.call(el, sel);
+  let hit = this;
+  if (hit && hit.nodeType !== 1) hit = hit.parentElement;
+  if (!hit) return "unknown";
+  // The hit's frame must hold focus all the way to the top (same-origin).
+  let w = hit.ownerDocument.defaultView;
+  for (let i = 0; i < 64 && w && w !== w.parent; i++) {
+    let fe = null;
+    try { fe = w.frameElement; } catch (e) { return "unknown"; }
+    if (!fe) return "unknown";
+    for (let n = fe, j = 0; n && j < 64; j++) {
+      const r = n.getRootNode();
+      if (r.activeElement !== n) return "mismatch";
+      n = (r.nodeType === 11) ? r.host : null;
+    }
+    w = w.parent;
+  }
+  let active = hit.ownerDocument.activeElement;
+  for (let i = 0; i < 64 && active && active.shadowRoot && active.shadowRoot.activeElement; i++) {
+    active = active.shadowRoot.activeElement;
+  }
+  if (tagOf(hit) === "iframe") return active === hit ? "unknown" : "mismatch";  // E3
+  if (isNative(hit)) return active === hit ? "match" : "mismatch";
+  const label = closest(hit, "label");
+  if (label && label.control) return label.control === active ? "match" : "mismatch";
+  if (editable(hit)) {
+    let host = hit;  // editing host: the topmost editable ancestor of the hit
+    while (host.parentElement && editable(host.parentElement)) host = host.parentElement;
+    return active === host ? "match" : "mismatch";
+  }
+  const box = closest(hit, "[role=textbox]");
+  if (box) return (active === box || box.contains(active)) ? "match" : "mismatch";
+  const t = active ? tagOf(active) : "";
+  const activeIsField = active && (isNative(active) || editable(active)
+      || E.getAttribute.call(active, "role") === "textbox");
+  return activeIsField && t !== "body" && t !== "html" ? "mismatch" : "unknown";
+} catch (e) { return "unknown"; } }"""
+
+
+#: Focus watch for an active input binding, kept in the editables isolated
+#: world (the page can't see or change it). After a verified tap (or an
+#: explicit Keyboard bind) it remembers the focused element; before each
+#: insert/key it checks focus is still there. Focus may *follow our own
+#: input* (phone Tab, OTP boxes that jump on their own, also via
+#: setTimeout): a focus change within FOLLOW_MS after our last input
+#: started is adopted. Any other change (desktop Tab, a page script later) revokes the
+#: binding. Reads no values.
+FOCUS_WATCH_JS = r"""(() => {
+  if (!globalThis.__bwFocusWatch) {
+    const deep = () => {
+      let a = document.activeElement;
+      for (let i = 0; i < 64 && a; i++) {
+        if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+        if (a.tagName === "IFRAME") {
+          let d = null;
+          try { d = a.contentDocument; } catch (e) { d = null; }
+          if (d && d.activeElement && d.activeElement !== d.body) { a = d.activeElement; continue; }
+        }
+        break;
+      }
+      return a;
+    };
+    const w = { bound: null, id: null, changedAt: -1e9, inputAt: -1e9, deep, seen: new WeakSet() };
+    const mark = () => { w.changedAt = performance.now(); };
+    // focusin is composed (crosses shadow roots) but not frames: listen in
+    // every same-origin frame document too, including ones added later.
+    const on = (root) => { if (root && !w.seen.has(root)) { w.seen.add(root); root.addEventListener("focusin", mark, true); } };
+    w.listen = () => {
+      const docs = [document];
+      for (let i = 0; i < docs.length && i < 256; i++) {
+        const d = docs[i];
+        on(d);
+        for (const f of d.querySelectorAll("iframe")) {
+          let c = null;
+          try { c = f.contentDocument; } catch (e) { c = null; }
+          if (c) docs.push(c);
+        }
+      }
+      // A move between two fields of one shadow root never reaches the
+      // document (its retargeted focusin is stopped at the root): listen on
+      // every shadow root along the focused chain as well.
+      let a = document.activeElement;
+      for (let i = 0; i < 64 && a; i++) {
+        if (a.shadowRoot) { on(a.shadowRoot); if (a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; } }
+        if (a.tagName === "IFRAME") {
+          let d = null;
+          try { d = a.contentDocument; } catch (e) { d = null; }
+          // A frame inside a shadow root isn't found by querySelectorAll on
+          // the document: listen on every frame document on the chain too.
+          if (d) on(d);
+          if (d && d.activeElement) { a = d.activeElement; continue; }
+        }
+        break;
+      }
+    };
+    globalThis.__bwFocusWatch = w;
+  }
+  globalThis.__bwFocusWatch.listen();
+  return true;
+})()"""
+FOCUS_FOLLOW_MS = 1000
+
+
+def focus_watch_call(op: str, binding_id: int) -> str:
+    """Expression for one focus-watch operation (``capture`` or ``check``)."""
+    bid = int(binding_id)
+    if op == "capture":
+        body = f"w.bound = w.deep(); w.id = {bid}; w.inputAt = -1e9; return !!w.bound;"
+    else:  # check-and-mark, one step right before our input is sent
+        body = (
+            f"if (w.id !== {bid} || !w.bound) return false;"
+            " const a = w.deep();"
+            " if (a !== w.bound) {"
+            # Follow only a change that came after an input of ours started.
+            "   const dt = w.changedAt - w.inputAt;"
+            f"   if (!(w.inputAt > 0 && dt > 0 && dt <= {FOCUS_FOLLOW_MS} && a && a !== document.body))"
+            "     return false;"
+            # Never follow into a frame we can't see inside (another site).
+            "   if (a.tagName === 'IFRAME') return false;"
+            "   w.bound = a;"
+            " }"
+            " w.inputAt = performance.now(); return true;"
+        )
+    return f"(() => {{ const w = globalThis.__bwFocusWatch; if (!w) return false; {body} }})()"
+
+
+async def focus_verdict(send: Callable[..., Awaitable[Any]], x: float, y: float) -> str:
+    """"match" | "mismatch" | "unknown" for a tap at viewport CSS (x, y).
+
+    ``send(method, params)`` talks to the page (a PageChannel's send).
+    """
+    try:
+        # Taps are viewport CSS pixels; getNodeForLocation wants *document*
+        # coordinates, so add the visual viewport's scroll offset.
+        metrics = await send("Page.getLayoutMetrics", {})
+        vv = (metrics or {}).get("cssVisualViewport") or {}
+        px, py = float(vv.get("pageX") or 0.0), float(vv.get("pageY") or 0.0)
+        loc = await send("DOM.getNodeForLocation", {
+            "x": int(round(x + px)), "y": int(round(y + py)),
+            "includeUserAgentShadowDOM": False, "ignorePointerEventsNone": False,
+        })
+        backend = loc.get("backendNodeId") if isinstance(loc, dict) else None
+        if not isinstance(backend, int):
+            return "unknown"
+        obj = await send("DOM.resolveNode", {
+            "backendNodeId": backend, "objectGroup": "bw-focus-verdict",
+        })
+        object_id = ((obj or {}).get("object") or {}).get("objectId")
+        if not object_id:
+            return "unknown"
+        try:
+            res = await send("Runtime.callFunctionOn", {
+                "objectId": object_id, "functionDeclaration": FOCUS_VERDICT_FN,
+                "returnByValue": True,
+            })
+        finally:
+            with contextlib.suppress(Exception):
+                await send("Runtime.releaseObjectGroup", {"objectGroup": "bw-focus-verdict"})
+        value = ((res or {}).get("result") or {}).get("value")
+        return value if value in ("match", "mismatch", "unknown") else "unknown"
+    except Exception:  # noqa: BLE001 - can't tell; never "match"
+        return "unknown"
+
+#: The only keys the takeover page may forward (keyboard whitelist, #155).
+#: Maps key -> (DOM ``code``, Windows virtual key code); CDP also uses the
+#: virtual key as ``nativeVirtualKeyCode``.
+KEY_WHITELIST: dict[str, tuple[str, int]] = {
+    "Backspace": ("Backspace", 8),
+    "Enter": ("Enter", 13),
+    "Tab": ("Tab", 9),
+}
+KEY_MODIFIER_SHIFT = 8  # CDP's Input modifier bitmask
+STALE_INPUT_MESSAGE = "Focus moved; tap the field again"
+INPUT_DRAIN_TIMEOUT_S = 2.0
+EDITABLES_MIN_RESCAN_S = 0.25
+
+
+def stale_input_payload(
+    target_id: Any, focus_gen: Any, binding_id: int | None = None, request_id: Any = None,
+) -> dict[str, Any]:
+    return {
+        "type": "error", "code": "focus_moved", "message": STALE_INPUT_MESSAGE,
+        "targetId": target_id, "focusGen": focus_gen,
+        "bindingId": binding_id, "requestId": request_id,
+    }
+
+
+@dataclass(frozen=True)
+class FocusBinding:
+    id: int
+    owner: Any
+    target_id: str
+    focus_gen: int
+
+
+class _FocusNotConfirmed(Exception):
+    """The click happened but the tapped field didn't verifiably get focus."""
+
+    def __init__(self, verdict: str) -> None:
+        super().__init__(verdict)
+        self.verdict = verdict
+
+
+@dataclass(frozen=True)
+class QueuedInput:
+    channel_gen: int
+    channel: PageChannel
+    binding: FocusBinding
+    kind: str
+    args: tuple[Any, ...] = ()
+    request_id: Any = None
+    predecessor_id: int | None = None
+    sequence: int = 0
+
+#: Collector evaluated in a main-frame isolated world through the page
+#: channel. Returns visible editable elements of the top document as
+#: ``{x,y,w,h,type,autocomplete,inputmode,enterkeyhint,disabled,readonly}``.
+#: Deliberately returns no element handles and never reads field values.
+EDITABLES_JS = r"""
+(() => {
+  const out = [];
+  const NON_EDITABLE_INPUT_TYPES = ["hidden", "button", "submit", "reset", "image"];
+  const round2 = (v) => Math.round(v * 100) / 100;
+  const attr = (el, name) => {
+    const v = el.getAttribute(name);
+    return typeof v === "string" ? v : "";
+  };
+  const candidates = document.querySelectorAll(
+    'input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'
+  );
+  // Bound style/layout work to the first 500 candidates in DOM order. Fields
+  // beyond the cap still work through the manual keyboard fallback.
+  let examined = 0;
+  for (const el of candidates) {
+    if (examined++ >= 500) break;
+    if (el.tagName === "INPUT" && NON_EDITABLE_INPUT_TYPES.includes(el.type)) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    if (rect.bottom <= 0 || rect.right <= 0) continue;
+    if (rect.top >= window.innerHeight || rect.left >= window.innerWidth) continue;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden") continue;
+    out.push({
+      x: round2(rect.left),
+      y: round2(rect.top),
+      w: round2(rect.width),
+      h: round2(rect.height),
+      type: el.tagName === "INPUT" ? el.type : "text",
+      autocomplete: attr(el, "autocomplete"),
+      inputmode: attr(el, "inputmode"),
+      enterkeyhint: attr(el, "enterkeyhint"),
+      disabled: el.matches(":disabled") || attr(el, "aria-disabled") === "true",
+      readonly: Boolean(el.readOnly) || attr(el, "aria-readonly") === "true",
+    });
+  }
+  return out;
+})()
+"""
 
 OpenChannelFn = Callable[[str, str], Awaitable[PageChannel]]
 ResolveFrontTabFn = Callable[[str], Awaitable[dict[str, str]]]
@@ -169,12 +452,15 @@ class HandoffLiveView:
         self._channel: PageChannel | None = None
         self._channel_gen = 0
         self._target_id = ""
+        self._focus_gen = 0
+        self._accepting_inputs = True
+        self._finish_input_lock = asyncio.Lock()
         self._tab_url = ""
         self._tab_title = ""
         self._main_frame_id: str | None = None
         self._seq = 0
         self._last_frame: tuple[str, bytes] | None = None
-        self._incoming: asyncio.Queue[tuple[int, PageChannel, dict[str, Any]] | None] = (
+        self._incoming: asyncio.Queue[tuple[int, int, PageChannel, dict[str, Any]] | None] = (
             asyncio.Queue()
         )
         self._worker_task: asyncio.Task[None] | None = None
@@ -204,6 +490,31 @@ class HandoffLiveView:
         self._started = False
         self._streaming = False
         self._gap_announced = False
+        # Editable rects for phone keyboard input (#155). The isolated-world
+        # execution context is tied to one channel generation and re-created
+        # after navigation; the last payload is replayed to joining viewers.
+        self._editables_task: asyncio.Task[None] | None = None
+        self._editables_wake = asyncio.Event()
+        self._editables_doc_gen = 0
+        self._editables_ctx: tuple[int, int, int] | None = None
+        self._last_editables_json: str | None = None
+        self._last_frame_meta_key: tuple[float, ...] | None = None
+        # Taps, inserts and whitelisted keys are serialized through ONE FIFO
+        # worker: a tap's remote click must focus the remote field before the
+        # text typed after it, without blocking the WebSocket reader on a click
+        # that opens a JS dialog.
+        self._action_queue: asyncio.Queue[QueuedInput] = asyncio.Queue()
+        self._action_worker: asyncio.Task[None] | None = None
+        self._active_input_action: QueuedInput | None = None
+        self._binding_counter = 0
+        self._current_binding: FocusBinding | None = None
+        self._bindings: dict[int, FocusBinding] = {}
+        self._accepted_input_seq = 0
+        self._undelivered_input = False
+        self._undelivered_warned = False
+        # Set when a focus tap fails; a Keyboard claim can't fall back to
+        # "whatever is focused" until a later tap establishes focus again.
+        self._focus_failed = False
         self._stopped = False
 
     @property
@@ -223,6 +534,42 @@ class HandoffLiveView:
     def tab_title(self) -> str:
         """Title of the tab the live view is currently showing ('' when none)."""
         return self._tab_title
+
+    @property
+    def focus_generation(self) -> int:
+        return self._focus_gen
+
+    def matches_input_focus(self, target_id: Any, focus_gen: Any) -> bool:
+        return (
+            not self._stopped
+            and self._channel is not None
+            and isinstance(target_id, str)
+            and bool(target_id)
+            and target_id == self._target_id
+            and isinstance(focus_gen, int)
+            and not isinstance(focus_gen, bool)
+            and focus_gen == self._focus_gen
+        )
+
+    @contextlib.asynccontextmanager
+    async def finishing_inputs(self, timeout: float = INPUT_DRAIN_TIMEOUT_S):
+        """Freeze admission and drain accepted input through the final read.
+
+        On timeout the caller leaves the handoff pending and can retry. Holding
+        this context through the registry transition prevents another viewer's
+        newly accepted input from being lost during the final URL/title read.
+        """
+        async with self._finish_input_lock:
+            self._accepting_inputs = False
+            try:
+                try:
+                    await asyncio.wait_for(self._action_queue.join(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    yield False
+                else:
+                    yield True
+            finally:
+                self._accepting_inputs = not self._stopped
 
     @property
     def viewer_count(self) -> int:
@@ -250,6 +597,7 @@ class HandoffLiveView:
         return json.dumps({
             "type": "tab",
             "targetId": self._target_id,
+            "focusGen": self._focus_gen,
             "url": self._tab_url,
             "title": self._tab_title,
         })
@@ -350,6 +698,8 @@ class HandoffLiveView:
                     active_dialog = self._open_dialogs.get(self._target_id)
                     if active_dialog is not None:
                         viewer.enqueue_control(json.dumps(active_dialog))
+                    if self._last_editables_json is not None:
+                        viewer.enqueue_control(self._last_editables_json)
                     if self._last_frame is not None:
                         viewer.enqueue_frame(*self._last_frame)
             except BaseException:
@@ -369,6 +719,14 @@ class HandoffLiveView:
             self._viewers.discard(viewer)
             await viewer.stop()
             empty = not self._viewers
+            if empty:
+                collector = self._editables_task
+                self._editables_task = None
+                if collector is not None and not collector.done():
+                    collector.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await collector
+                self._last_editables_json = None
             if empty and self._channel is not None:
                 await self._stop_screencast_locked(self._channel)
                 self._last_frame = None
@@ -454,69 +812,539 @@ class HandoffLiveView:
                 return
             await self._refresh_tabs_locked()
 
-    def dispatch_tap(self, x: float, y: float, target_id: str) -> bool:
-        """Dispatch a left click at remote CSS coordinates ``(x, y)`` on ``target_id``.
+    def _notify_input(self, owner: Any, payload: dict[str, Any]) -> None:
+        encoded = json.dumps(payload)
+        if owner is None:
+            self._broadcast_control(encoded)
+        else:
+            for viewer in list(self._viewers):
+                if viewer.conn is owner:
+                    viewer.enqueue_control(encoded)
 
-        Ignores taps whose ``target_id`` is no longer the shown tab. Runs CDP
-        dispatch in a background task so a click that triggers ``alert()`` /
-        ``confirm()`` / ``prompt()`` never blocks the WebSocket reader loop or
-        ``self._lock``.
-        """
-        if self._stopped or not target_id or target_id != self._target_id:
+    def _mark_undelivered(self) -> None:
+        if self._stopped:
+            return
+        # Cleared only by the explicit second Hand back press: no later
+        # success (another viewer, a re-type) proves this text arrived.
+        self._undelivered_input = True
+        self._undelivered_warned = False
+
+    def record_rejected_input(self, owner: Any, binding_id: Any) -> None:
+        if isinstance(binding_id, int) and not isinstance(binding_id, bool):
+            issued = self._bindings.get(binding_id)
+            if issued is not None and issued.owner is owner:
+                self._mark_undelivered()
+
+    def confirm_undelivered_handback(self) -> bool:
+        """False means refuse this press; a second explicit press acknowledges it."""
+        if not self._undelivered_input:
+            return True
+        if not self._undelivered_warned:
+            self._undelivered_warned = True
             return False
-        ch = self._channel
-        if ch is None:
-            return False
-        gen = self._channel_gen
-        self._spawn_bg(self._run_tap(gen, ch, x, y))
+        self._undelivered_input = False
+        self._undelivered_warned = False
         return True
 
-    async def _run_tap(self, gen: int, ch: PageChannel, x: float, y: float) -> None:
-        if self._stopped or gen != self._channel_gen:
-            return
-        # Schedule a quick tab-poll poke in case the tap opens a popup (even if
-        # mouseReleased stalls behind a modal dialog).
+    def _focus_moved(self, action: QueuedInput) -> None:
+        if action.kind in ("insert", "key"):
+            self._mark_undelivered()
+        binding = action.binding
+        self._notify_input(binding.owner, stale_input_payload(
+            binding.target_id, binding.focus_gen, binding.id, action.request_id,
+        ))
+
+    def _new_binding(self, owner: Any, target_id: str, focus_gen: int) -> FocusBinding:
+        self._binding_counter += 1
+        return FocusBinding(self._binding_counter, owner, target_id, focus_gen)
+
+    def _activate_binding(self, binding: FocusBinding) -> None:
+        self._current_binding = binding
+        self._bindings[binding.id] = binding
+
+    def _ack_binding(self, binding: FocusBinding, request_id: Any) -> None:
+        if binding.owner is not None:
+            self._notify_input(binding.owner, {
+                "type": "binding", "requestId": request_id, "bindingId": binding.id,
+                "targetId": binding.target_id, "focusGen": binding.focus_gen,
+            })
+
+    def matches_binding(
+        self, owner: Any, binding_id: Any, target_id: Any, focus_gen: Any,
+    ) -> bool:
+        binding = self._current_binding
+        return (
+            binding is not None and isinstance(binding_id, int)
+            and not isinstance(binding_id, bool) and binding.id == binding_id
+            and binding.owner is owner and binding.target_id == target_id
+            and binding.focus_gen == focus_gen and self.matches_input_focus(target_id, focus_gen)
+        )
+
+    @property
+    def keyboard_needs_a_tap(self) -> bool:
+        """A focus tap failed and nothing has established focus since."""
+        return self._current_binding is None and self._focus_failed
+
+    def request_binding(
+        self, owner: Any, target_id: str, focus_gen: int, request_id: Any,
+    ) -> bool:
+        """Manual Keyboard claim is a barrier behind preceding focus clicks.
+
+        It cannot resurrect a failed preceding click, or win over a newer tap
+        received while the barrier was queued. No text is buffered here.
+        """
+        if not self._accepting_inputs or not self.matches_input_focus(target_id, focus_gen):
+            return False
+        if self._current_binding is None and self._focus_failed:
+            return False
+        binding = self._new_binding(owner, target_id, focus_gen)
+        predecessor = self._current_binding.id if self._current_binding is not None else None
+        channel = self._channel
+        assert channel is not None
+        self._action_queue.put_nowait(QueuedInput(
+            self._channel_gen, channel, binding, "bind", request_id=request_id,
+            predecessor_id=predecessor,
+        ))
+        self._ensure_action_worker()
+        return True
+
+    def dispatch_tap(
+        self, x: float, y: float, target_id: str, focus_gen: int,
+        *, owner: Any = None, request_id: Any = None, verify_focus: bool = False,
+    ) -> bool:
+        """The last accepted focus tap wins across all viewers of this handoff."""
+        if not self._accepting_inputs or not self.matches_input_focus(target_id, focus_gen):
+            return False
+        binding = self._new_binding(owner, target_id, focus_gen)
+        self._retire_input_worker()
+        self._activate_binding(binding)
+        channel = self._channel
+        assert channel is not None
+        self._action_queue.put_nowait(QueuedInput(
+            self._channel_gen, channel, binding, "tap", (float(x), float(y), bool(verify_focus)),
+            request_id,
+        ))
+        self._ack_binding(binding, request_id)
+        self._ensure_action_worker()
+        return True
+
+    def _action_context_is_current(self, action: QueuedInput) -> bool:
+        return (
+            action.channel_gen == self._channel_gen
+            and self.matches_input_focus(action.binding.target_id, action.binding.focus_gen)
+        )
+
+    def _action_binding_is_current(self, action: QueuedInput) -> bool:
+        return self._action_context_is_current(action) and self._current_binding is action.binding
+
+    async def _run_tap(self, action: QueuedInput) -> None:
         self._schedule_tab_pokes()
+        x, y = action.args[0], action.args[1]
+        for phase in ("mouseMoved", "mousePressed", "mouseReleased"):
+            if not self._action_binding_is_current(action):
+                return
+            params = {"type": phase, "x": x, "y": y}
+            if phase != "mouseMoved":
+                params.update({"button": "left", "clickCount": 1})
+            # Failure propagates to the input worker: a focus-establishing
+            # click is not successful merely because its queue item finished.
+            await action.channel.send("Input.dispatchMouseEvent", params, timeout=10.0)
+        self._tab_poll_wake.set()
+        if len(action.args) > 2 and action.args[2] and self._action_binding_is_current(action):
+            # Capture first, then judge: a focus change between the two (a
+            # desktop Tab) makes the verdict compare the captured element's
+            # field with the new focus and fail, instead of binding it.
+            captured = await self._focus_watch(action, "capture")
+            verdict = await self._tap_focus_verdict(action, x, y)
+            if verdict != "match":
+                raise _FocusNotConfirmed(verdict)
+            if not captured:
+                # Verified, but no baseline to watch from: can't keep it.
+                raise _FocusNotConfirmed("unknown")
+        elif self._action_binding_is_current(action):
+            # A plain tap's binding types into whatever the click focused;
+            # it follows the same focus watch from here on.
+            await self._focus_watch(action, "capture")
+        if self._current_binding is action.binding:
+            self._focus_failed = False
+
+    async def _focus_watch(self, action: QueuedInput, op: str) -> bool:
+        """Run one focus-watch op in the isolated world; any doubt is False."""
+        ctx_id = await self._ensure_editables_context(
+            action.channel_gen, self._editables_doc_gen, action.channel,
+        )
+        if ctx_id is None:
+            return False
         try:
+            for expression in (FOCUS_WATCH_JS, focus_watch_call(op, action.binding.id)):
+                res = await action.channel.send("Runtime.evaluate", {
+                    "expression": expression, "contextId": ctx_id, "returnByValue": True,
+                }, timeout=EDITABLES_EVAL_TIMEOUT_S)
+                value = (res.get("result") or {}).get("value") if isinstance(res, dict) else None
+                if value is not True:
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - treated as "not proven"
+            return False
+
+    async def _tap_focus_verdict(self, action: QueuedInput, x: float, y: float) -> str:
+        """Did the click focus the editable under it? (see ``focus_verdict``)"""
+        async def send(method: str, params: dict[str, Any]) -> Any:
+            return await action.channel.send(method, params, timeout=EDITABLES_EVAL_TIMEOUT_S)
+        return await focus_verdict(send, x, y)
+
+    # ---- phone keyboard input (#155) --------------------------------------
+
+    def enqueue_insert(
+        self, text: str, *, target_id: str, focus_gen: int, binding_id: int, owner: Any,
+    ) -> bool:
+        if not isinstance(text, str) or not text:
+            return False
+        return self._enqueue_action("insert", (text,), owner, binding_id, target_id, focus_gen)
+
+    def enqueue_key(
+        self, key: str, shift: bool = False, *, target_id: str, focus_gen: int,
+        binding_id: int, owner: Any,
+    ) -> bool:
+        if key not in KEY_WHITELIST:
+            raise ValueError("key not in the takeover whitelist")
+        return self._enqueue_action("key", (key, bool(shift)), owner, binding_id, target_id, focus_gen)
+
+    def _enqueue_action(
+        self, kind: str, args: tuple[Any, ...], owner: Any, binding_id: int,
+        target_id: str, focus_gen: int,
+    ) -> bool:
+        if not self._accepting_inputs or not self.matches_binding(owner, binding_id, target_id, focus_gen):
+            return False
+        channel = self._channel
+        binding = self._current_binding
+        assert channel is not None and binding is not None
+        self._accepted_input_seq += 1
+        self._action_queue.put_nowait(QueuedInput(
+            self._channel_gen, channel, binding, kind, args, sequence=self._accepted_input_seq,
+        ))
+        self._ensure_action_worker()
+        return True
+
+    def _ensure_action_worker(self) -> None:
+        if self._stopped:
+            return
+        if self._action_worker is not None and not self._action_worker.done():
+            return
+        task = asyncio.create_task(self._action_worker_loop())
+        self._action_worker = task
+
+        def done(finished: asyncio.Task[None]) -> None:
+            if not finished.cancelled():
+                error = finished.exception()
+                if error is not None:
+                    logger.debug("live_view(%s): input worker ended (%s)",
+                                 self.handoff_id, type(error).__name__)
+            if self._action_worker is finished:
+                self._action_worker = None
+                if not self._stopped and not self._action_queue.empty():
+                    self._ensure_action_worker()
+
+        task.add_done_callback(done)
+
+    def _retire_input_worker(self) -> None:
+        """Retire a focus without letting its CDP wait hold the next focus."""
+        active = self._active_input_action
+        if active is not None and not self._stopped:
+            self._focus_moved(active)
+        self._current_binding = None
+        task = self._action_worker
+        if task is not None and not task.done():
+            task.cancel()
+        while not self._action_queue.empty():
+            try:
+                action = self._action_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not self._stopped:
+                self._focus_moved(action)
+            self._action_queue.task_done()
+
+    async def _action_worker_loop(self) -> None:
+        try:
+            while not self._stopped:
+                action = await self._action_queue.get()
+                try:
+                    if self._stopped:
+                        continue
+                    if not self._action_context_is_current(action):
+                        self._focus_moved(action)
+                        continue
+                    if action.kind == "bind":
+                        current_id = self._current_binding.id if self._current_binding else None
+                        if (self._binding_counter != action.binding.id
+                                or current_id != action.predecessor_id
+                                or (current_id is None and self._focus_failed)):
+                            self._focus_moved(action)
+                            continue
+                        self._activate_binding(action.binding)
+                        # The Keyboard fallback types into whatever is focused
+                        # now; from here on it follows the same focus watch.
+                        self._active_input_action = action
+                        captured = await self._focus_watch(action, "capture")
+                        if self._current_binding is not action.binding or not captured:
+                            # Superseded by another tap meanwhile (retire already
+                            # told the owner), or no baseline: answer either way.
+                            if self._current_binding is action.binding:
+                                self._current_binding = None
+                                self._focus_moved(action)
+                            continue
+                        self._ack_binding(action.binding, action.request_id)
+                        continue
+                    if not self._action_binding_is_current(action):
+                        self._focus_moved(action)
+                        continue
+                    self._active_input_action = action
+                    if action.kind in ("insert", "key") and not await self._focus_watch(action, "check"):
+                        # Focus left the field this binding was verified for
+                        # (and not as a result of our own input): revoke.
+                        if self._current_binding is action.binding:
+                            self._current_binding = None
+                        self._focus_moved(action)
+                        continue
+                    if action.kind == "tap":
+                        await self._run_tap(action)
+                    elif action.kind == "insert":
+                        # The check above also marked "our input started", so a
+                        # focus move inside the page's input handler is followed.
+                        await action.channel.send("Input.insertText", {"text": action.args[0]}, timeout=10.0)
+                    else:
+                        await self._dispatch_key(action)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # noqa: BLE001 - input errors never log payloads
+                    if action.kind == "tap":
+                        if self._current_binding is action.binding:
+                            self._current_binding = None
+                            # A click that failed outright must not be revived
+                            # by Keyboard. A click that happened but whose focus
+                            # couldn't be confirmed leaves Keyboard available:
+                            # it's the explicit "type into whatever the page
+                            # focused" fallback (E3), and the page says so.
+                            self._focus_failed = not (
+                                isinstance(error, _FocusNotConfirmed) and error.verdict == "unknown")
+                        self._focus_moved(action)
+                        if isinstance(error, _FocusNotConfirmed) and error.verdict == "unknown":
+                            self._notify_input(action.binding.owner, {
+                                "type": "error", "code": "focus_unconfirmed",
+                                "bindingId": action.binding.id, "requestId": action.request_id,
+                                "message": "Couldn't confirm that field has focus. Tap it again,"
+                                           " or use Keyboard to type into whatever the page has focused.",
+                            })
+                    elif action.kind in ("insert", "key"):
+                        self._mark_undelivered()
+                        # Revoke: after a failed Tab/Enter/insert, remote focus
+                        # (or the text) is no longer what the user saw; queued
+                        # text for this binding must not go on to some field.
+                        if self._current_binding is action.binding:
+                            self._current_binding = None
+                        self._notify_input(action.binding.owner, {
+                            "type": "error", "code": "input_failed",
+                            "message": "Some typed text didn't reach the page; check the field",
+                            "bindingId": action.binding.id,
+                        })
+                    logger.debug("live_view(%s): input %s ended (%s)",
+                                 self.handoff_id, action.kind, type(error).__name__)
+                finally:
+                    self._active_input_action = None
+                    self._action_queue.task_done()
+        except asyncio.CancelledError:
+            raise
+
+    async def _dispatch_key(self, action: QueuedInput) -> None:
+        key, shift = action.args
+        ch = action.channel
+        code, vk = KEY_WHITELIST[key]
+        base: dict[str, Any] = {
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+            "modifiers": KEY_MODIFIER_SHIFT if shift else 0,
+        }
+        async def emit(event_type: str, **extra: Any) -> bool:
+            if not self._action_binding_is_current(action):
+                return False
             await ch.send(
-                "Input.dispatchMouseEvent",
-                {"type": "mouseMoved", "x": x, "y": y},
-                timeout=10.0,
+                "Input.dispatchKeyEvent", {"type": event_type, **base, **extra}, timeout=10.0,
             )
-            if self._stopped or gen != self._channel_gen:
-                return
-            await ch.send(
-                "Input.dispatchMouseEvent",
+            return True
+
+        if not await emit("rawKeyDown"):
+            return
+        # Recheck the binding between every phase: keydown may navigate, and
+        # its char/keyup must never be transferred to the replacement document.
+        if key == "Enter" and not await emit("char", text="\r", unmodifiedText="\r"):
+            return
+        await emit("keyUp")
+
+    async def refresh_editables(self) -> None:
+        """Collect and broadcast the shown tab's visible editable rects."""
+        if self._stopped or not self._viewers:
+            return
+        ch = self._channel
+        gen = self._channel_gen
+        doc_gen = self._editables_doc_gen
+        focus_gen = self._focus_gen
+        target_id = self._target_id
+        if ch is None or not target_id:
+            return
+        ctx_id = await self._ensure_editables_context(gen, doc_gen, ch)
+        if ctx_id is None:
+            return
+        try:
+            res = await ch.send(
+                "Runtime.evaluate",
                 {
-                    "type": "mousePressed",
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": 1,
+                    "expression": EDITABLES_JS,
+                    "contextId": ctx_id,
+                    "returnByValue": True,
                 },
-                timeout=10.0,
+                timeout=EDITABLES_EVAL_TIMEOUT_S,
             )
-            if self._stopped or gen != self._channel_gen:
-                return
-            await ch.send(
-                "Input.dispatchMouseEvent",
+        except Exception:
+            # A navigation destroyed the isolated world; recreate on next tick.
+            if self._editables_ctx is not None and self._editables_ctx[:2] == (gen, doc_gen):
+                self._editables_ctx = None
+            raise
+        result = res.get("result") if isinstance(res, dict) else None
+        raw = result.get("value") if isinstance(result, dict) else None
+        if not isinstance(raw, list):
+            return
+        rects = [
+            cleaned for item in raw
+            if isinstance(item, dict)
+            for cleaned in (self._sanitize_editable(item),)
+            if cleaned is not None
+        ]
+        if self._stopped or gen != self._channel_gen or doc_gen != self._editables_doc_gen:
+            return
+        payload = json.dumps({
+            "type": "editables",
+            "targetId": target_id,
+            "focusGen": focus_gen,
+            "rects": rects,
+        })
+        if payload != self._last_editables_json:
+            self._last_editables_json = payload
+            self._broadcast_control(payload)
+
+    @staticmethod
+    def _sanitize_editable(item: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            x = float(item.get("x"))
+            y = float(item.get("y"))
+            w = float(item.get("w"))
+            h = float(item.get("h"))
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in (x, y, w, h)):
+            return None
+        if w <= 0 or h <= 0:
+            return None
+
+        def _attr(name: str) -> str:
+            value = item.get(name)
+            return value if isinstance(value, str) else ""
+
+        return {
+            "x": x,
+            "y": y,
+            "w": w,
+            "h": h,
+            "type": _attr("type") or "text",
+            "autocomplete": _attr("autocomplete"),
+            "inputmode": _attr("inputmode"),
+            "enterkeyhint": _attr("enterkeyhint"),
+            "disabled": bool(item.get("disabled")),
+            "readonly": bool(item.get("readonly")),
+        }
+
+    async def _ensure_editables_context(
+        self, gen: int, doc_gen: int, ch: PageChannel,
+    ) -> int | None:
+        cached = self._editables_ctx
+        if cached is not None and cached[:2] == (gen, doc_gen):
+            return cached[2]
+        try:
+            tree = await ch.send(
+                "Page.getFrameTree", {}, timeout=EDITABLES_EVAL_TIMEOUT_S,
+            )
+        except Exception:  # noqa: BLE001 - retried by the next refresh
+            return None
+        frame_tree = tree.get("frameTree") if isinstance(tree, dict) else None
+        frame = frame_tree.get("frame") if isinstance(frame_tree, dict) else None
+        frame_id = frame.get("id") if isinstance(frame, dict) else None
+        if not isinstance(frame_id, str) or not frame_id:
+            return None
+        if self._stopped or gen != self._channel_gen or doc_gen != self._editables_doc_gen:
+            return None
+        if self._main_frame_id is None:
+            self._main_frame_id = frame_id
+        try:
+            created = await ch.send(
+                "Page.createIsolatedWorld",
                 {
-                    "type": "mouseReleased",
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": 1,
+                    "frameId": frame_id,
+                    "worldName": EDITABLES_WORLD_NAME,
+                    "grantUniveralAccess": False,
                 },
-                timeout=10.0,
+                timeout=EDITABLES_EVAL_TIMEOUT_S,
             )
-        except Exception as e:  # noqa: BLE001 - e.g. timeout if blocked on JS dialog
-            logger.debug(
-                "live_view(%s): tap dispatch ended (%s)",
-                self.handoff_id,
-                type(e).__name__,
-            )
-        else:
-            self._tab_poll_wake.set()
+        except Exception:  # noqa: BLE001 - retried by the next refresh
+            return None
+        ctx_id = created.get("executionContextId") if isinstance(created, dict) else None
+        if not isinstance(ctx_id, int):
+            return None
+        if self._stopped or gen != self._channel_gen or doc_gen != self._editables_doc_gen:
+            return None
+        self._editables_ctx = (gen, doc_gen, ctx_id)
+        return ctx_id
+
+    def _ensure_editables_loop(self) -> None:
+        if self._stopped:
+            return
+        if self._editables_task is None or self._editables_task.done():
+            self._editables_task = asyncio.create_task(self._editables_loop())
+
+    async def _editables_loop(self) -> None:
+        # Scroll metadata may arrive every compositor frame. Coalesce wakes so
+        # full DOM/style rescans run at most once per 250 ms, not at frame rate.
+        next_scan = 0.0
+        loop = asyncio.get_running_loop()
+        try:
+            while not self._stopped:
+                if not self._viewers:
+                    return
+                delay = next_scan - loop.time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                self._editables_wake.clear()
+                next_scan = loop.time() + EDITABLES_MIN_RESCAN_S
+                try:
+                    await self.refresh_editables()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001 - the loop must survive
+                    logger.debug(
+                        "live_view(%s): editables refresh ended (%s)",
+                        self.handoff_id,
+                        type(e).__name__,
+                    )
+                if self._editables_wake.is_set():
+                    continue
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        self._editables_wake.wait(),
+                        timeout=EDITABLES_POLL_INTERVAL_S,
+                    )
+        except asyncio.CancelledError:
+            raise
 
     def dispatch_navigate(self, url: str) -> None:
         """Navigate the currently shown tab to a pre-validated ``http(s)`` URL."""
@@ -950,6 +1778,12 @@ class HandoffLiveView:
             raise
         return ch
 
+    def _reset_editables_for_target(self) -> None:
+        self._editables_doc_gen += 1
+        self._editables_ctx = None
+        self._last_editables_json = None
+        self._last_frame_meta_key = None
+
     async def _close_target_locked(self, target_id: str) -> None:
         ch = self._channels.get(target_id)
         if ch is None:
@@ -960,11 +1794,13 @@ class HandoffLiveView:
         if unsubscribe is not None:
             unsubscribe()
         if self._channel is ch:
+            self._retire_input_worker()
             self._channel = None
             self._channel_gen += 1
             self._set_streaming(False)
             self._last_frame = None
             self._main_frame_id = None
+            self._reset_editables_for_target()
         # Retain cleanup ownership if this await is cancelled. Handoff end can
         # still find and close every channel, even an interrupted retirement.
         await ch.close()
@@ -1091,6 +1927,8 @@ class HandoffLiveView:
                 self._channel = None
                 self._channel_gen += 1
                 self._last_frame = None
+                self._reset_editables_for_target()
+                self._retire_input_worker()
                 # Stop its stream first, so `_streaming` never claims a stream
                 # while no channel is shown (a later restart would no-op).
                 if previous_channel is not None:
@@ -1122,6 +1960,7 @@ class HandoffLiveView:
             self._channel = ch
             if switching:
                 self._channel_gen += 1
+                self._focus_gen += 1
                 self._main_frame_id = None
             self._target_id = target_id
             if previous_shown and previous_shown != target_id:
@@ -1171,6 +2010,8 @@ class HandoffLiveView:
         self._channel = None
         self._channel_gen += 1
         self._last_frame = None
+        self._reset_editables_for_target()
+        self._retire_input_worker()
         self._set_streaming(False)
         self._announce_stream_gap()
         self._tab_poll_wake.set()
@@ -1224,6 +2065,8 @@ class HandoffLiveView:
         )
         self._set_streaming(True)
         logger.debug("live_view(%s): screencast started", self.handoff_id)
+        self._ensure_editables_loop()
+        self._editables_wake.set()
 
     async def _stop_screencast_locked(self, ch: PageChannel) -> None:
         if self._streaming:
@@ -1239,6 +2082,20 @@ class HandoffLiveView:
             poll.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await poll
+        for task in (self._editables_task, self._action_worker):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        self._editables_task = None
+        self._action_worker = None
+        self._current_binding = None
+        self._active_input_action = None
+        self._bindings.clear()
+        while not self._action_queue.empty():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._action_queue.get_nowait()
+                self._action_queue.task_done()
         for task in list(self._bg_tasks):
             if not task.done():
                 task.cancel()
@@ -1258,6 +2115,9 @@ class HandoffLiveView:
         self._known_tab_ids.clear()
         self._followed_ids.clear()
         self._last_tabs_json = None
+        self._editables_ctx = None
+        self._last_editables_json = None
+        self._last_frame_meta_key = None
         worker = self._worker_task
         self._worker_task = None
         if worker is not None and not worker.done():
@@ -1294,7 +2154,7 @@ class HandoffLiveView:
         method = event.get("method")
         params = event.get("params") or {}
         if method == "Page.screencastFrame":
-            self._incoming.put_nowait((gen, ch, params))
+            self._incoming.put_nowait((gen, self._focus_gen, ch, params))
             return
         if method == "Page.frameNavigated":
             frame = params.get("frame") if isinstance(params, dict) else None
@@ -1302,11 +2162,31 @@ class HandoffLiveView:
                 fid = frame.get("id")
                 if isinstance(fid, str) and fid:
                     self._main_frame_id = fid
+                self._focus_gen += 1
+                self._retire_input_worker()
                 new_url = frame.get("url")
                 if isinstance(new_url, str) and new_url != self._tab_url:
                     self._tab_url = new_url
-                    self._broadcast_tab()
                     self._update_cached_tab_meta(self._target_id, url=new_url)
+                self._broadcast_tab()  # a reload also retires the old input binding
+                # The isolated world died with the old document. Retire any
+                # in-flight result too; it must not repopulate this cache.
+                self._editables_doc_gen += 1
+                self._editables_ctx = None
+                if self._last_editables_json is not None:
+                    empty = json.dumps({
+                        "type": "editables", "targetId": self._target_id,
+                        "focusGen": self._focus_gen, "rects": [],
+                    })
+                    if empty != self._last_editables_json:
+                        self._last_editables_json = empty
+                        self._broadcast_control(empty)
+                self._editables_wake.set()
+            return
+        if method == "Page.loadEventFired":
+            self._editables_doc_gen += 1
+            self._editables_ctx = None
+            self._editables_wake.set()
             return
         if method == "Page.navigatedWithinDocument":
             fid = params.get("frameId") if isinstance(params, dict) else None
@@ -1359,8 +2239,13 @@ class HandoffLiveView:
                 item = await self._incoming.get()
                 if item is None:
                     return
-                gen, ch, params = item
-                if self._stopped or gen != self._channel_gen:
+                gen, focus_gen, ch, params = item
+                if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
+                    # A stale document's queued JPEG is not relabelled as the
+                    # new document. Still ack it so the current stream can advance.
+                    if not self._stopped and params.get("sessionId") is not None:
+                        with contextlib.suppress(Exception):
+                            await ch.send("Page.screencastFrameAck", {"sessionId": params["sessionId"]}, timeout=5.0)
                     continue
                 data_b64 = params.get("data")
                 frame_sid = params.get("sessionId")
@@ -1381,12 +2266,26 @@ class HandoffLiveView:
                     "scrollOffsetY": raw_meta.get("scrollOffsetY", 0),
                     "timestamp": raw_meta.get("timestamp"),
                 }
+                # Editables are viewport-relative: any scroll/size/scale change
+                # invalidates them, so refresh as soon as the frame says so.
+                meta_key = (
+                    float(metadata["deviceWidth"] or 0),
+                    float(metadata["deviceHeight"] or 0),
+                    float(metadata["offsetTop"] or 0),
+                    float(metadata["pageScaleFactor"] or 1),
+                    float(metadata["scrollOffsetX"] or 0),
+                    float(metadata["scrollOffsetY"] or 0),
+                )
+                if meta_key != self._last_frame_meta_key:
+                    self._last_frame_meta_key = meta_key
+                    self._editables_wake.set()
                 self._seq += 1
                 header_json = json.dumps({
                     "type": "frame",
                     "seq": self._seq,
                     "metadata": metadata,
                     "targetId": self._target_id,
+                    "focusGen": focus_gen,
                 })
                 self._last_frame = (header_json, jpeg_bytes)
 
