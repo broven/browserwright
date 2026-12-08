@@ -1721,10 +1721,10 @@ class ExtensionUpstream:
         # list_tabs also exposes group members not yet represented by a ghost.
         # Page channels attach on demand; facade target enumeration stays scoped
         # to attached ghosts and is deliberately unchanged.
-        await self._relay.attach_tab(tab_id, expected_generation=self._relay_generation())
-        if session_id and not await self.target_belongs_to_session(session_id, target_id):
-            raise RuntimeError(f"target {target_id!r} does not belong to session {session_id!r}")
-        return _ExtensionPageChannel(self._relay, target_id, tab_id)
+        async with self._relay.page_attachment(tab_id, expected_generation=self._relay_generation()):
+            if session_id and not await self.target_belongs_to_session(session_id, target_id):
+                raise RuntimeError(f"target {target_id!r} does not belong to session {session_id!r}")
+            return _ExtensionPageChannel(self._relay, target_id, tab_id)
 
 
 class _ExtensionPageChannel:

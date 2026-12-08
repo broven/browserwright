@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 from types import SimpleNamespace
@@ -210,6 +211,11 @@ class _FakeRelay:
 
     async def attach_tab(self, tab_id: int, **kwargs) -> None:
         pass  # this fixture represents an already available debugger tab
+
+    @contextlib.asynccontextmanager
+    async def page_attachment(self, tab_id: int, **kwargs):
+        await self.attach_tab(tab_id, **kwargs)
+        yield
 
     async def send_cdp(self, tab_id: int, method: str, params: dict[str, Any], *, timeout=None) -> dict:
         self.cdp_calls.append((tab_id, method, dict(params)))
