@@ -1326,3 +1326,20 @@ async def test_extension_get_targets_honors_target_filter():
     }, "A")
 
     assert envelope == {"result": {"targetInfos": []}}
+
+
+@pytest.mark.asyncio
+async def test_stale_attach_reply_never_claims_a_newer_announced_attachment():
+    """A newer attachment announced while our attach waited is not ours to roll back."""
+    async with _ext_upstream() as (relay, _upstream, _captured, ext):
+        attaching = asyncio.create_task(relay._attach_tab_unlocked(42))
+        cmd = await ext.next_command()
+        assert cmd["type"] == "attach"
+        # Before our reply: the old attachment is gone and a new one announced.
+        await ext.announce_attached(tab_id=42, title="replacement")
+        await asyncio.sleep(0.05)
+        replacement = next(g for g in relay.list_ghost_targets() if g.tab_id == 42)
+        await ext.respond(cmd["id"], result={"targetInfo": {"url": "https://x/", "title": "old"}})
+        ghost, created = await asyncio.wait_for(attaching, 2)
+        assert created is False
+        assert ghost is replacement

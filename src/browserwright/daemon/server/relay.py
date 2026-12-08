@@ -699,6 +699,13 @@ class RelayServer:
             try:
                 result = await self._request(
                     ext, {"type": "attach", "tabId": tab_id}, timeout=timeout)
+                # An attached/detached notification for this tab that arrived
+                # while we waited means our reply may be stale: whatever the
+                # extension announced since is the attachment of record, and
+                # this call did not create it (so it must never roll it back).
+                current = ext.tabs.get(tab_id)
+                if current is not None:
+                    return current, False
                 # Result shape: {"targetInfo": {...}}
                 info = (result or {}).get("targetInfo") or {}
                 gt = GhostTarget(

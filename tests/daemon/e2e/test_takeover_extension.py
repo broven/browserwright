@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import platform
 import time
 
@@ -63,7 +64,20 @@ def _measure(phone, seconds=7):
             "hint_visible": phone.page.locator("#no-frames-hint").is_visible()}
 
 
+def _window_manager_running() -> bool | None:
+    """True/False when it can be told (EWMH root property), None when xprop is missing."""
+    import shutil
+    import subprocess
+    if not os.environ.get("DISPLAY") or shutil.which("xprop") is None:
+        return None
+    out = subprocess.run(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"],
+                         capture_output=True, text=True, timeout=5)
+    return out.returncode == 0 and "window id" in out.stdout
+
+
 @pytest.mark.skipif(os.environ.get("BW_E2E_HEADLESS") == "1", reason="E4 window measurements require headful Chrome")
+@pytest.mark.skipif(sys.platform.startswith("linux") and _window_manager_running() is False,
+                    reason="E4 needs a window manager to minimise/cover windows (none on this display)")
 def test_01_e4_minimized_and_unfocused_frames(
     extension_workspace, e2e_chrome, patched_ext_dir, interactive_site,
     takeover_phone, e2e_artifacts_dir,

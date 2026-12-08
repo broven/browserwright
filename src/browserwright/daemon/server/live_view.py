@@ -986,6 +986,19 @@ class HandoffLiveView:
             return False
         return True
 
+    def _input_member_still_fresh(self, action: QueuedInput) -> bool:
+        """Synchronous: the membership sample that authorised this action is
+        still within its 300 ms budget (checked right before the send, after
+        any other await such as the focus watch)."""
+        if self._list_tabs is None:
+            return True
+        cached = self._input_member_cache
+        key = (action.channel_gen, action.binding.target_id)
+        return (
+            cached is not None and cached[:2] == key and cached[3]
+            and asyncio.get_running_loop().time() - cached[2] < INPUT_MEMBERSHIP_CACHE_S
+        )
+
     async def _run_tap(self, action: QueuedInput) -> None:
         self._schedule_tab_pokes()
         x, y = action.args[0], action.args[1]
@@ -1163,6 +1176,14 @@ class HandoffLiveView:
                         # watch's one-step check-and-mark, then the send.
                         if await self._input_member_is_current(action):
                             if not await self._focus_watch(action, "check"):
+                                if self._current_binding is action.binding:
+                                    self._current_binding = None
+                                self._focus_moved(action)
+                                continue
+                            if not self._input_member_still_fresh(action):
+                                # The focus watch took too long: the membership
+                                # sample expired. Don't re-query here; count the
+                                # text as undelivered and ask for a re-tap.
                                 if self._current_binding is action.binding:
                                     self._current_binding = None
                                 self._focus_moved(action)

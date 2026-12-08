@@ -448,3 +448,22 @@ async def test_capture_failure_still_reports_a_decidable_mismatch():
             "targetId": context["targetId"], "focusGen": context["focusGen"]}))
         reply = await receive(ws, lambda msg: msg.get("requestId") == 132)
         assert reply.get("code") == "focus_failed", "Keyboard opened after a decidable mismatch"
+
+
+async def test_membership_sample_expiring_during_the_focus_watch_blocks_the_insert():
+    async with takeover() as (server, _registry, handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        live = server.live_views.get(handoff.id)
+        binding = await editable_tap(ws, context, 121, x=10)
+        send_real = page.send
+
+        async def slow_focus_check(method, params=None, *, timeout=10):
+            if method == "Runtime.evaluate" and "const a = w.deep()" in (params or {}).get("expression", ""):
+                await asyncio.sleep(0.4)   # longer than the 300 ms membership budget
+            return await send_real(method, params, timeout=timeout)
+
+        page.send = slow_focus_check
+        live._input_member_cache = None
+        await ws.send(json.dumps({"type": "insert", "text": "late", **binding}))
+        await receive(ws, lambda msg: msg.get("code") == "focus_moved")
+        assert page.delivered == []
