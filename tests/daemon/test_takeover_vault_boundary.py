@@ -434,3 +434,40 @@ def test_tab_ids_survive_while_tab_titles_are_scrubbed():
     # Only tabs[].targetId is exempt: the same key elsewhere nested is scrubbed.
     other = h.scrub_payload({"type": "editables", "rects": [{"targetId": "ext-tab-71"}]})
     assert other["rects"][0]["targetId"] == "•••"
+
+
+@pytest.mark.asyncio
+async def test_switching_with_a_colliding_tab_id_still_works_and_titles_stay_masked():
+    import websockets
+
+    async with takeover() as (server, _registry, handoff, _ws, pages, tabs, _ctx):
+        handoff.remember_sensitive_value("7")
+        handoff.remember_sensitive_value("zz9echo")
+        tabs.append({"targetId": "tab-71", "url": "https://e.test/b", "title": "B zz9echo"})
+        live = server.live_views.get(handoff.id)
+        await live.refresh_tabs()
+        async with websockets.connect(
+                f"ws://127.0.0.1:{server.port}/h/{handoff.id}/ws", proxy=None) as viewer:
+            seen = []
+
+            def is_listing(m):
+                seen.append(m.get("type"))
+                return m.get("type") == "tabs" and any(t["targetId"] == "tab-71" for t in m["tabs"])
+
+            try:
+                listing = await receive(viewer, is_listing, timeout=3)
+            except TimeoutError:
+                raise AssertionError(f"no tabs listing; saw {seen}; live tabs={live._tabs}")
+            assert "zz9echo" not in json.dumps(listing)
+            received_id = next(t["targetId"] for t in listing["tabs"] if t["url"] == "https://e.test/b")
+            assert received_id == "tab-71"
+            await live.switch_to_session_tab("a")           # move away first (auto-follow showed it)
+            assert live.target_id == "a"
+            await viewer.send(json.dumps({"type": "switch", "targetId": received_id}))
+            after = []
+            try:
+                await receive(viewer, lambda m: after.append(m) or (
+                    m.get("type") == "tab" and m.get("targetId") == "tab-71"), timeout=3)
+            except TimeoutError:
+                raise AssertionError(f"no switch; saw {after}") from None
+        assert live.target_id == "tab-71"
