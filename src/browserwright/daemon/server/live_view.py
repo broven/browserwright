@@ -64,82 +64,88 @@ EDITABLES_POLL_INTERVAL_S = 0.75
 EDITABLES_EVAL_TIMEOUT_S = 3.0
 EDITABLES_WORLD_NAME = "browserwright-editables"
 
-#: After a tap on an editable field, prove the click actually focused it: a
-#: page can cancel mousedown (focus stays where it was), and text inserted
-#: then would land in the *previous* field. Evaluated in the isolated world;
-#: reads no values. ``%X%``/``%Y%`` are the tap's CSS coordinates.
-FOCUS_CHECK_JS = r"""/*bw-focus-check*/(() => { try {
-  // Did the tap focus the field under it? Judged from the browser's own focus,
-  // erring towards "no" (the caller then refuses the text):
-  //  - a tap on a native control requires exactly that control to be focused;
-  //  - otherwise the focused element must be an editor (native control,
-  //    contenteditable host, role=textbox) that contains the tapped node, or
-  //    the tapped node's <label> control;
-  //  - anything we can't fully follow (deep nesting, cross-origin frames
-  //    beyond "the frame itself is focused") is "no".
-  // DOM reads go through prototype getters (page names can shadow members),
-  // and the script returns a boolean rather than throwing.
+#: After a tap on an editable field, decide whether the click focused the
+#: field under it. The *browser* picks the node at the point
+#: (DOM.getNodeForLocation: frames, CSS transforms and shadow DOM included);
+#: this function, called on that node, compares its field with the focused
+#: element. Verdicts: "match" (text may follow), "mismatch" (focus is
+#: verifiably elsewhere: re-tap), "unknown" (can't tell, e.g. a cross-origin
+#: frame: the explicit Keyboard fallback is allowed). Reads no values.
+FOCUS_VERDICT_FN = r"""function () { try {
   const E = Element.prototype;
   const tagOf = (el) => String(Object.getOwnPropertyDescriptor(E, "tagName").get.call(el)).toLowerCase();
-  const attr = (el, name) => E.getAttribute.call(el, name);
   const isNative = (el) => { const t = tagOf(el); return t === "input" || t === "textarea" || t === "select"; };
-  const DEPTH = 16;
-  let doc = document, x = %X%, y = %Y%, hit = null, crossOrigin = null, resolved = false;
-  for (let i = 0; i < DEPTH; i++) {
-    let el = doc.elementFromPoint(x, y);
-    let j = 0;
-    for (; el && el.shadowRoot && j < DEPTH; j++) {
-      const inner = el.shadowRoot.elementFromPoint(x, y);
-      if (!inner || inner === el) break;
-      el = inner;
+  const editable = (el) => el && el.isContentEditable === true;
+  const closest = (el, sel) => E.closest.call(el, sel);
+  let hit = this;
+  if (hit && hit.nodeType !== 1) hit = hit.parentElement;
+  if (!hit) return "unknown";
+  // The hit's frame must hold focus all the way to the top (same-origin).
+  let w = hit.ownerDocument.defaultView;
+  for (let i = 0; i < 64 && w && w !== w.parent; i++) {
+    let fe = null;
+    try { fe = w.frameElement; } catch (e) { return "unknown"; }
+    if (!fe) return "unknown";
+    for (let n = fe, j = 0; n && j < 64; j++) {
+      const r = n.getRootNode();
+      if (r.activeElement !== n) return "mismatch";
+      n = (r.nodeType === 11) ? r.host : null;
     }
-    if (j >= DEPTH) return false;
-    hit = el;
-    if (el && tagOf(el) === "iframe") {
-      let inner = null;
-      try { inner = el.contentDocument; } catch (e) { inner = null; }
-      if (!inner) { crossOrigin = el; resolved = true; break; }
-      const r = el.getBoundingClientRect();
-      let sx = el.offsetWidth ? r.width / el.offsetWidth : 1;
-      let sy = el.offsetHeight ? r.height / el.offsetHeight : 1;
-      if (Math.abs(sx - 1) < 0.01) sx = 1;   // sub-pixel layout, not a transform
-      if (Math.abs(sy - 1) < 0.01) sy = 1;
-      x = (x - r.left) / sx - el.clientLeft;
-      y = (y - r.top) / sy - el.clientTop;
-      doc = inner;
-      continue;
-    }
-    resolved = true;
-    break;
+    w = w.parent;
   }
-  if (!resolved || !hit) return false;
-  let active = document.activeElement, settled = false;
-  for (let i = 0; i < DEPTH && active; i++) {
-    if (active.shadowRoot && active.shadowRoot.activeElement) { active = active.shadowRoot.activeElement; continue; }
-    if (tagOf(active) === "iframe") {
-      let inner = null;
-      try { inner = active.contentDocument && active.contentDocument.activeElement; } catch (e) { inner = null; }
-      if (inner) { active = inner; continue; }
-    }
-    settled = true;
-    break;
+  let active = hit.ownerDocument.activeElement;
+  for (let i = 0; i < 64 && active && active.shadowRoot && active.shadowRoot.activeElement; i++) {
+    active = active.shadowRoot.activeElement;
   }
-  if (!settled || !active) return false;
-  if (crossOrigin) return active === crossOrigin;  // can't see inside (E3)
-  for (let n = hit; n; n = n.parentElement) {
-    if (tagOf(n) === "label") {
-      const c = Object.getOwnPropertyDescriptor(HTMLLabelElement.prototype, "control").get.call(n);
-      if (c) return c === active;
-      break;
-    }
+  if (tagOf(hit) === "iframe") return active === hit ? "unknown" : "mismatch";  // E3
+  if (isNative(hit)) return active === hit ? "match" : "mismatch";
+  const label = closest(hit, "label");
+  if (label && label.control) return label.control === active ? "match" : "mismatch";
+  if (editable(hit)) {
+    let host = hit;  // editing host: the topmost editable ancestor of the hit
+    while (host.parentElement && editable(host.parentElement)) host = host.parentElement;
+    return active === host ? "match" : "mismatch";
   }
-  if (isNative(hit)) return active === hit;
-  const t = tagOf(active);
-  const editor = isNative(active) || active.isContentEditable === true || attr(active, "role") === "textbox";
-  if (!editor) return false;
-  if ((t === "body" || t === "html") && active.isContentEditable !== true) return false;
-  return active === hit || active.contains(hit);
-} catch (e) { return false; } })()"""
+  const box = closest(hit, "[role=textbox]");
+  if (box) return (active === box || box.contains(active)) ? "match" : "mismatch";
+  const t = active ? tagOf(active) : "";
+  const activeIsField = active && (isNative(active) || editable(active)
+      || E.getAttribute.call(active, "role") === "textbox");
+  return activeIsField && t !== "body" && t !== "html" ? "mismatch" : "unknown";
+} catch (e) { return "unknown"; } }"""
+
+
+async def focus_verdict(send: Callable[..., Awaitable[Any]], x: float, y: float) -> str:
+    """"match" | "mismatch" | "unknown" for a tap at viewport CSS (x, y).
+
+    ``send(method, params)`` talks to the page (a PageChannel's send).
+    """
+    try:
+        loc = await send("DOM.getNodeForLocation", {
+            "x": int(round(x)), "y": int(round(y)),
+            "includeUserAgentShadowDOM": False, "ignorePointerEventsNone": False,
+        })
+        backend = loc.get("backendNodeId") if isinstance(loc, dict) else None
+        if not isinstance(backend, int):
+            return "unknown"
+        obj = await send("DOM.resolveNode", {
+            "backendNodeId": backend, "objectGroup": "bw-focus-verdict",
+        })
+        object_id = ((obj or {}).get("object") or {}).get("objectId")
+        if not object_id:
+            return "unknown"
+        try:
+            res = await send("Runtime.callFunctionOn", {
+                "objectId": object_id, "functionDeclaration": FOCUS_VERDICT_FN,
+                "returnByValue": True,
+            })
+        finally:
+            with contextlib.suppress(Exception):
+                await send("Runtime.releaseObjectGroup", {"objectGroup": "bw-focus-verdict"})
+        value = ((res or {}).get("result") or {}).get("value")
+        return value if value in ("match", "mismatch", "unknown") else "unknown"
+    except Exception:  # noqa: BLE001 - can't tell; never "match"
+        return "unknown"
 
 #: The only keys the takeover page may forward (keyboard whitelist, #155).
 #: Maps key -> (DOM ``code``, Windows virtual key code); CDP also uses the
@@ -175,6 +181,10 @@ class FocusBinding:
 
 class _FocusNotConfirmed(Exception):
     """The click happened but the tapped field didn't verifiably get focus."""
+
+    def __init__(self, verdict: str) -> None:
+        super().__init__(verdict)
+        self.verdict = verdict
 
 
 @dataclass(frozen=True)
@@ -849,27 +859,17 @@ class HandoffLiveView:
             await action.channel.send("Input.dispatchMouseEvent", params, timeout=10.0)
         self._tab_poll_wake.set()
         if len(action.args) > 2 and action.args[2] and self._action_binding_is_current(action):
-            if not await self._tap_focused_an_editable(action, x, y):
-                raise _FocusNotConfirmed()
+            verdict = await self._tap_focus_verdict(action, x, y)
+            if verdict != "match":
+                raise _FocusNotConfirmed(verdict)
         if self._current_binding is action.binding:
             self._focus_failed = False
 
-    async def _tap_focused_an_editable(self, action: QueuedInput, x: float, y: float) -> bool:
-        """True when the remote focus is (on) the editable under the tap."""
-        ctx_id = await self._ensure_editables_context(
-            action.channel_gen, self._editables_doc_gen, action.channel,
-        )
-        if ctx_id is None:
-            return False  # can't prove it: never guess where text would go
-        expression = FOCUS_CHECK_JS.replace("%X%", repr(float(x))).replace("%Y%", repr(float(y)))
-        try:
-            res = await action.channel.send("Runtime.evaluate", {
-                "expression": expression, "contextId": ctx_id, "returnByValue": True,
-            }, timeout=EDITABLES_EVAL_TIMEOUT_S)
-        except Exception:  # noqa: BLE001 - treated as "not focused"
-            return False
-        value = (res.get("result") or {}).get("value") if isinstance(res, dict) else None
-        return value is True
+    async def _tap_focus_verdict(self, action: QueuedInput, x: float, y: float) -> str:
+        """Did the click focus the editable under it? (see ``focus_verdict``)"""
+        async def send(method: str, params: dict[str, Any]) -> Any:
+            return await action.channel.send(method, params, timeout=EDITABLES_EVAL_TIMEOUT_S)
+        return await focus_verdict(send, x, y)
 
     # ---- phone keyboard input (#155) --------------------------------------
 
@@ -984,9 +984,10 @@ class HandoffLiveView:
                             # couldn't be confirmed leaves Keyboard available:
                             # it's the explicit "type into whatever the page
                             # focused" fallback (E3), and the page says so.
-                            self._focus_failed = not isinstance(error, _FocusNotConfirmed)
+                            self._focus_failed = not (
+                                isinstance(error, _FocusNotConfirmed) and error.verdict == "unknown")
                         self._focus_moved(action)
-                        if isinstance(error, _FocusNotConfirmed):
+                        if isinstance(error, _FocusNotConfirmed) and error.verdict == "unknown":
                             self._notify_input(action.binding.owner, {
                                 "type": "error", "code": "focus_unconfirmed",
                                 "bindingId": action.binding.id, "requestId": action.request_id,

@@ -36,6 +36,7 @@ class SlowPage:
         self.delivery_focus = []
         # A page that cancels mousedown: the click "succeeds" but focus stays.
         self.cancel_focus = False
+        self.unknown_focus = False  # e.g. a cross-origin frame: can't tell
         self.fail_keys = False
 
     async def send(self, method, params=None, *, timeout=10):
@@ -75,9 +76,16 @@ class SlowPage:
             return {"frameTree": {"frame": {"id": "main"}}}
         elif method == "Page.createIsolatedWorld":
             return {"executionContextId": 1}
+        elif method == "DOM.getNodeForLocation":
+            return {"backendNodeId": 7}
+        elif method == "DOM.resolveNode":
+            return {"object": {"objectId": "hit"}}
+        elif method == "Runtime.callFunctionOn":
+            # The focus verdict for the last tap (see live_view.focus_verdict).
+            if self.unknown_focus:
+                return {"result": {"value": "unknown"}}
+            return {"result": {"value": "match" if self.focused.startswith("field-at-") else "mismatch"}}
         elif method == "Runtime.evaluate":
-            if "bw-focus-check" in params.get("expression", ""):
-                return {"result": {"value": self.focused.startswith("field-at-")}}
             return {"result": {"value": []}}
         return {}
 

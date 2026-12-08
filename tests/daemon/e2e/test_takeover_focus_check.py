@@ -1,14 +1,17 @@
-"""FOCUS_CHECK_JS in a real Chrome: identity of the tapped editable vs focus.
+"""The tap focus verdict in a real Chrome.
 
-The daemon trusts this script to decide whether typed text may follow a tap,
-so its cases run against Chromium's own hit-testing and focus model.
+The daemon only lets typed text follow a tap when ``focus_verdict`` says
+"match", and only offers the Keyboard fallback on "unknown". These cases run
+the production function over a real CDP session: Chromium does the hit test
+(frames, transforms, shadow DOM) and the focus bookkeeping. Every structure a
+review found is here as a "right focus / left-behind focus" pair.
 """
 from __future__ import annotations
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.async_api import async_playwright
 
-from browserwright.daemon.server.live_view import FOCUS_CHECK_JS
+from browserwright.daemon.server.live_view import focus_verdict
 
 from .conftest import _find_cft_binary
 
@@ -30,6 +33,11 @@ PAGES = {
         " srcdoc=\"<input id=a style='position:absolute;left:10px;top:10px'>"
         "<input id=b style='position:absolute;left:10px;top:100px'>\"></iframe>"
     ),
+    "body_editor": "<body contenteditable><p id=p style='margin:20px'>hello world</p></body>",
+    "label": (
+        "<label id=l style='position:absolute;left:10px;top:100px'>Name"
+        "<input id=a></label>"
+    ),
     "input_in_editor": (
         "<div id=ed contenteditable style='position:absolute;left:0;top:0;width:500px;height:300px'>"
         "text <input id=inner style='position:absolute;left:10px;top:100px'></div>"
@@ -39,6 +47,13 @@ PAGES = {
         "transform:scale(2);transform-origin:0 0'"
         " srcdoc=\"<body style='margin:0'><input id=a style='position:absolute;left:0;top:10px;width:40px'>"
         "<input id=b style='position:absolute;left:0;top:60px;width:40px'></body>\"></iframe>"
+    ),
+    "slightly_scaled_iframe": (
+        "<iframe id=f style='position:absolute;left:0;top:0;width:1000px;height:100px;border:0;"
+        "transform:scale(1.008);transform-origin:0 0'"
+        " srcdoc=\"<body style='margin:0'><input id=a style='position:absolute;left:0;top:10px;"
+        "width:500px;box-sizing:border-box'><input id=b style='position:absolute;left:500px;"
+        "top:10px;width:500px;box-sizing:border-box'></body>\"></iframe>"
     ),
     "nested_iframes": (
         "<iframe id=f1 style='position:absolute;left:0;top:0;width:400px;height:300px;border:0'"
@@ -50,6 +65,7 @@ PAGES = {
         "<input id=outside style='position:absolute;left:300px;top:10px'>"
         "<form id=frm><input name=getAttribute id=a"
         " style='position:absolute;left:10px;top:10px'>"
+        "<input name=closest id=c style='position:absolute;left:10px;top:150px'>"
         "<span id=s style='position:absolute;left:10px;top:100px'>not a field</span></form>"
     ),
     "deep_shadow": (
@@ -74,139 +90,181 @@ PAGES = {
         "width:100px;box-sizing:border-box'><input id=b style='position:absolute;left:100px;"
         "top:10px;width:100px;box-sizing:border-box'></body>\"></iframe>"
     ),
-    "body_editor": "<body contenteditable><p id=p style='margin:20px'>hello world</p></body>",
-    "label": (
-        "<label id=l style='position:absolute;left:10px;top:100px'>Name"
-        "<input id=a></label>"
+    "nested_editors": (
+        "<div id=outer contenteditable style='position:absolute;left:0;top:0;width:500px;height:300px'>"
+        "Outer editor<div contenteditable=false style='position:absolute;left:10px;top:100px'>"
+        "<div id=inner contenteditable onmousedown='event.preventDefault()'"
+        " style='width:200px;height:40px'>Inner</div></div></div>"
+    ),
+    "label_wraps_other_input": (
+        "<input id=a style='position:absolute;left:300px;top:10px'>"
+        "<label for=a style='position:absolute;left:10px;top:100px'>"
+        "<input id=b onmousedown='event.preventDefault()'></label>"
+    ),
+    "plain_pair": (
+        "<input id=a style='position:absolute;left:10px;top:10px'>"
+        "<input id=b onmousedown='event.preventDefault()' style='position:absolute;left:10px;top:100px'>"
     ),
 }
 
 
-def _check(page, x, y) -> bool:
-    return page.evaluate(FOCUS_CHECK_JS.replace("%X%", repr(float(x))).replace("%Y%", repr(float(y))))
-
-
-@pytest.fixture(scope="module")
-def browser():
-    with sync_playwright() as p:
-        b = p.chromium.launch(executable_path=str(_find_cft_binary()), headless=True)
+@pytest.fixture
+async def browser():
+    async with async_playwright() as p:
+        b = await p.chromium.launch(executable_path=str(_find_cft_binary()), headless=True)
         try:
             yield b
         finally:
-            b.close()
+            await b.close()
 
 
-def _page(browser, name):
-    page = browser.new_page()
-    page.set_content("<!doctype html>" + PAGES[name])
-    return page
+async def _page(browser, name):
+    page = await browser.new_page()
+    await page.set_content("<!doctype html>" + PAGES[name])
+    cdp = await page.context.new_cdp_session(page)
+
+    async def send(method, params):
+        return await cdp.send(method, params)
+
+    async def verdict(x, y):
+        return await focus_verdict(send, x, y)
+
+    return page, verdict
 
 
-def test_hidden_after_click_with_focus_left_on_a_is_not_b(browser):
-    page = _page(browser, "hidden_after_click")
-    page.focus("#a")
-    page.mouse.click(20, 110)  # click B: mousedown cancelled, B hides
-    assert page.evaluate("document.activeElement.id") == "a"
-    assert _check(page, 20, 110) is False
+async def test_hidden_after_click_with_focus_left_on_a_is_not_b(browser):
+    page, verdict = await _page(browser, "hidden_after_click")
+    await page.focus("#a")
+    await page.mouse.click(20, 110)
+    assert await page.evaluate("document.activeElement.id") == "a"
+    assert await verdict(20, 110) == "mismatch"
 
 
-def test_shadow_sibling_focus_mismatch_is_detected(browser):
-    page = _page(browser, "shadow_siblings")
-    page.evaluate("document.getElementById('host').shadowRoot.getElementById('a').focus()")
-    assert _check(page, 20, 110) is False   # tapped B, focus on A
-    page.evaluate("document.getElementById('host').shadowRoot.getElementById('b').focus()")
-    assert _check(page, 20, 110) is True
+async def test_shadow_siblings(browser):
+    page, verdict = await _page(browser, "shadow_siblings")
+    await page.evaluate("document.getElementById('host').shadowRoot.getElementById('a').focus()")
+    assert await verdict(20, 110) == "mismatch"
+    await page.evaluate("document.getElementById('host').shadowRoot.getElementById('b').focus()")
+    assert await verdict(20, 110) == "match"
 
 
-def test_same_origin_iframe_focus_mismatch_is_detected(browser):
-    page = _page(browser, "same_origin_iframe")
-    page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
-    page.evaluate("document.getElementById('f').contentDocument.getElementById('a').focus()")
-    assert _check(page, 20, 110) is False
-    page.evaluate("document.getElementById('f').contentDocument.getElementById('b').focus()")
-    assert _check(page, 20, 110) is True
+async def test_same_origin_iframe(browser):
+    page, verdict = await _page(browser, "same_origin_iframe")
+    await page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
+    await page.evaluate("document.getElementById('f').contentDocument.getElementById('a').focus()")
+    assert await verdict(20, 110) == "mismatch"
+    await page.evaluate("document.getElementById('f').contentDocument.getElementById('b').focus()")
+    assert await verdict(20, 110) == "match"
 
 
-def test_whole_page_editor_is_accepted(browser):
-    page = _page(browser, "body_editor")
-    page.mouse.click(40, 30)
-    assert _check(page, 40, 30) is True
+async def test_whole_page_editor(browser):
+    page, verdict = await _page(browser, "body_editor")
+    await page.mouse.click(40, 30)
+    assert await verdict(40, 30) == "match"
 
 
-def test_label_tap_counts_for_its_control(browser):
-    page = _page(browser, "label")
-    page.mouse.click(15, 105)
-    assert page.evaluate("document.activeElement.id") == "a"
-    assert _check(page, 15, 105) is True
+async def test_label_tap_counts_for_its_control(browser):
+    page, verdict = await _page(browser, "label")
+    await page.mouse.click(15, 105)
+    assert await page.evaluate("document.activeElement.id") == "a"
+    assert await verdict(15, 105) == "match"
 
 
-def test_native_input_inside_an_editor_keeps_its_own_identity(browser):
-    page = _page(browser, "input_in_editor")
-    page.focus("#inner")
-    assert _check(page, 20, 110) is True    # tapped the input, it has focus
-    page.focus("#ed")
-    assert _check(page, 20, 110) is False   # tapped the input, editor kept focus
+async def test_native_input_inside_an_editor_keeps_its_own_identity(browser):
+    page, verdict = await _page(browser, "input_in_editor")
+    await page.focus("#inner")
+    assert await verdict(20, 110) == "match"
+    await page.focus("#ed")
+    assert await verdict(20, 110) == "mismatch"
 
 
-def test_scaled_iframe_maps_the_point_into_the_frame(browser):
-    page = _page(browser, "scaled_iframe")
-    page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
+async def test_scaled_iframe(browser):
+    page, verdict = await _page(browser, "scaled_iframe")
+    await page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
     frame = "document.getElementById('f').contentDocument"
-    # B is at frame (0..40, 60..) -> top-level (0..80, 120..) at scale 2.
-    page.evaluate(f"{frame}.getElementById('b').focus()")
-    assert _check(page, 20, 130) is True
-    page.evaluate(f"{frame}.getElementById('a').focus()")
-    assert _check(page, 20, 130) is False
+    await page.evaluate(f"{frame}.getElementById('b').focus()")
+    assert await verdict(20, 130) == "match"
+    await page.evaluate(f"{frame}.getElementById('a').focus()")
+    assert await verdict(20, 130) == "mismatch"
 
 
-def test_nested_same_origin_frames_are_followed(browser):
-    page = _page(browser, "nested_iframes")
+async def test_slightly_scaled_iframe_uses_the_browsers_own_hit_test(browser):
+    page, verdict = await _page(browser, "slightly_scaled_iframe")
+    await page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
+    await page.evaluate("document.getElementById('f').contentDocument.getElementById('a').focus()")
+    await page.mouse.click(506, 20)  # 506 / 1.008 ≈ 502 inside the frame: B
+    assert await page.evaluate(
+        "document.getElementById('f').contentDocument.activeElement.id") == "b"
+    assert await verdict(506, 20) == "match"
+    await page.evaluate("document.getElementById('f').contentDocument.getElementById('a').focus()")
+    assert await verdict(506, 20) == "mismatch"
+
+
+async def test_nested_same_origin_frames(browser):
+    page, verdict = await _page(browser, "nested_iframes")
     inner = ("document.getElementById('f1').contentDocument"
              ".getElementById('f2').contentDocument")
-    page.wait_for_function(f"{inner} && {inner}.getElementById('b')")
-    page.evaluate(f"{inner}.getElementById('b').focus()")
-    assert _check(page, 20, 110) is True
-    page.evaluate(f"{inner}.getElementById('a').focus()")
-    assert _check(page, 20, 110) is False
+    await page.wait_for_function(f"{inner} && {inner}.getElementById('b')")
+    await page.evaluate(f"{inner}.getElementById('b').focus()")
+    assert await verdict(20, 110) == "match"
+    await page.evaluate(f"{inner}.getElementById('a').focus()")
+    assert await verdict(20, 110) == "mismatch"
 
 
-def test_shadowed_dom_methods_never_throw(browser):
-    # Walking up from the span reaches the form, whose `getAttribute` is
-    # shadowed by the control named "getAttribute".
-    page = _page(browser, "shadowed_form")
-    page.focus("#outside")
-    assert _check(page, 20, 105) is False
-    page.focus("#a")
-    assert _check(page, 20, 20) is True
+async def test_shadowed_dom_names_never_throw(browser):
+    page, verdict = await _page(browser, "shadowed_form")
+    await page.focus("#outside")
+    assert await verdict(20, 105) == "mismatch"
+    await page.focus("#a")
+    assert await verdict(20, 20) == "match"
 
 
-def test_exhausted_shadow_descent_is_never_a_pass(browser):
-    page = _page(browser, "deep_shadow")
-    page.focus("#ed")
-    page.mouse.click(20, 110)   # the deep input cancels mousedown; editor keeps focus
-    assert _check(page, 20, 110) is False
+async def test_exhausted_shadow_depth_is_never_a_pass(browser):
+    page, verdict = await _page(browser, "deep_shadow")
+    await page.focus("#ed")
+    await page.mouse.click(20, 110)
+    assert await verdict(20, 110) != "match"
 
 
-def test_contenteditable_inside_a_same_origin_frame_is_accepted(browser):
-    page = _page(browser, "iframe_editor")
-    page.wait_for_function("document.getElementById('f').contentDocument.getElementById('ed')")
-    page.mouse.click(40, 30)
-    assert page.evaluate(
-        "document.getElementById('f').contentDocument.activeElement.id") == "ed"
-    assert _check(page, 40, 30) is True
+async def test_contenteditable_inside_a_same_origin_frame(browser):
+    page, verdict = await _page(browser, "iframe_editor")
+    await page.wait_for_function("document.getElementById('f').contentDocument.getElementById('ed')")
+    await page.mouse.click(40, 30)
+    assert await verdict(40, 30) == "match"
 
 
-def test_role_textbox_span_inside_an_editor_follows_the_focused_editor(browser):
-    page = _page(browser, "textbox_span")
-    page.mouse.click(20, 55)
-    assert page.evaluate("document.activeElement.id") == "ed"
-    assert _check(page, 20, 55) is True
+async def test_role_textbox_span_inside_an_editor(browser):
+    page, verdict = await _page(browser, "textbox_span")
+    await page.mouse.click(20, 55)
+    assert await page.evaluate("document.activeElement.id") == "ed"
+    assert await verdict(20, 55) == "match"
 
 
-def test_fractional_frame_width_is_not_mistaken_for_a_transform(browser):
-    page = _page(browser, "fractional_iframe")
-    page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
-    page.mouse.click(179.2, 20)
-    assert page.evaluate(
-        "document.getElementById('f').contentDocument.activeElement.id") == "b"
-    assert _check(page, 179.2, 20) is True
+async def test_fractional_frame_width(browser):
+    page, verdict = await _page(browser, "fractional_iframe")
+    await page.wait_for_function("document.getElementById('f').contentDocument.getElementById('b')")
+    await page.mouse.click(179.2, 20)
+    assert await verdict(179.2, 20) == "match"
+
+
+async def test_nested_editor_left_behind_on_the_outer_one(browser):
+    page, verdict = await _page(browser, "nested_editors")
+    await page.focus("#outer")
+    await page.mouse.click(30, 115)  # inner cancels mousedown: outer keeps focus
+    assert await page.evaluate("document.activeElement.id") == "outer"
+    assert await verdict(30, 115) == "mismatch"
+
+
+async def test_label_for_a_wrapping_input_b(browser):
+    page, verdict = await _page(browser, "label_wraps_other_input")
+    await page.focus("#a")
+    await page.mouse.click(20, 110)  # B cancels mousedown: A keeps focus
+    assert await page.evaluate("document.activeElement.id") == "a"
+    assert await verdict(20, 110) == "mismatch"
+
+
+async def test_plain_mismatch_is_mismatch_not_unknown(browser):
+    page, verdict = await _page(browser, "plain_pair")
+    await page.focus("#a")
+    await page.mouse.click(20, 110)
+    assert await verdict(20, 110) == "mismatch"

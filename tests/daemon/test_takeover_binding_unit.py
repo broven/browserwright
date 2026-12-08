@@ -227,15 +227,36 @@ async def test_another_viewers_success_does_not_clear_lost_text():
             assert handoff.state == "pending"
 
 
-async def test_keyboard_stays_available_when_focus_was_only_unconfirmed():
+async def test_keyboard_is_refused_after_a_verified_focus_mismatch():
     async with takeover() as (_server, _registry, _handoff, ws, pages, _tabs, context):
         page = pages["a"]
-        page.cancel_focus = True   # the click happens; focus doesn't move
+        page.cancel_focus = True   # the click happens; focus verifiably stays on the old field
         await editable_tap(ws, context, 91, x=200)
-        note = await receive(ws, lambda msg: msg.get("code") == "focus_unconfirmed")
-        assert "Keyboard" in note["message"]
-        # Explicit fallback: the user chooses to type into whatever has focus.
+        await receive(ws, lambda msg: msg.get("code") == "focus_moved")
         await ws.send(json.dumps({"type": "bind", "requestId": 92,
             "targetId": context["targetId"], "focusGen": context["focusGen"]}))
         reply = await receive(ws, lambda msg: msg.get("requestId") == 92)
+        assert reply.get("code") == "focus_failed"
+        await ws.send(json.dumps({"type": "insert", "text": "Y", "bindingId": 999,
+            "targetId": context["targetId"], "focusGen": context["focusGen"]}))
+        await asyncio.sleep(0.1)
+        assert page.delivery_focus == [], "typed into the previously focused field"
+
+
+async def test_keyboard_fallback_is_offered_only_when_focus_is_unknown():
+    async with takeover() as (_server, _registry, _handoff, ws, pages, _tabs, context):
+        page = pages["a"]
+        page.unknown_focus = True   # e.g. the tap landed on a cross-origin frame
+        await editable_tap(ws, context, 93, x=200)
+        note = await receive(ws, lambda msg: msg.get("code") == "focus_unconfirmed")
+        assert "Keyboard" in note["message"]
+        await ws.send(json.dumps({"type": "bind", "requestId": 94,
+            "targetId": context["targetId"], "focusGen": context["focusGen"]}))
+        reply = await receive(ws, lambda msg: msg.get("requestId") == 94)
         assert reply.get("type") == "binding"
+        binding = {"targetId": reply["targetId"], "focusGen": reply["focusGen"],
+                   "bindingId": reply["bindingId"]}
+        await ws.send(json.dumps({"type": "insert", "text": "Z", **binding}))
+        await asyncio.wait_for(page.inserted.wait(), 1)
+        # The explicit fallback types into whatever the page has focused.
+        assert page.delivery_focus == [("Z", page.focused)]
