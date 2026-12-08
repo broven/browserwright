@@ -82,7 +82,8 @@ async def test_no_endpoint_warns_and_handoff_start_still_returns(caplog):
     reg.close()
 
 
-_HANDOFF = SimpleNamespace(reason="Sign in to Example", session_name="login-session")
+_HANDOFF = SimpleNamespace(reason="Sign in to Example", session_name="login-session",
+                           scrub_field=lambda text: text)  # no filled values
 
 
 # ---- failure paths never log the endpoint ---------------------------------
