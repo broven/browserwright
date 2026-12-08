@@ -57,6 +57,14 @@ ReadFrontTabFn = Callable[[str], Awaitable[dict[str, str]]]
 HandoffHook = Callable[["Handoff"], Any]
 
 
+#: Daemon-made fields of takeover / control messages; never page-derived.
+PROTOCOL_FIELDS = frozenset({
+    "type", "state", "id", "code", "dialogId", "dialogType", "targetId",
+    "bindingId", "requestId", "focusGen", "gen", "seq", "created", "guard_id",
+    "active", "reason_code", "session_id", "expires_at", "timeout_s",
+})
+
+
 @dataclass
 class Handoff:
     """One handoff record in daemon memory."""
@@ -138,12 +146,22 @@ class Handoff:
             return value
         return self._redacted_field(value) if self._contains_sensitive(value) else value
 
+    def has_sensitive(self) -> bool:
+        """Whether anything (own, snapshot or live session values) must be scrubbed."""
+        return bool(self._all_sensitive())
+
     def scrub_payload(self, value: Any) -> Any:
-        """Recursively scrub one outgoing payload (ws text or HTTP JSON)."""
+        """Recursively scrub one outgoing payload (ws text or HTTP JSON).
+
+        Protocol fields are never rewritten: they are daemon-made, never carry
+        page text, and a value that happens to equal one ('pending') must not
+        change the protocol.
+        """
         if isinstance(value, str):
             return self.scrub_field(value)
         if isinstance(value, dict):
-            return {key: self.scrub_payload(item) for key, item in value.items()}
+            return {key: (item if key in PROTOCOL_FIELDS else self.scrub_payload(item))
+                    for key, item in value.items()}
         if isinstance(value, (list, tuple)):
             return [self.scrub_payload(item) for item in value]
         return value

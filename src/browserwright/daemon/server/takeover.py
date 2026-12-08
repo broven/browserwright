@@ -859,7 +859,8 @@ class TakeoverServer:
     def _scrub_json(self, handoff_id: str, raw: str) -> str:
         """Scrub one live-view text message on its way to a viewer."""
         h = self._registry.get(handoff_id)
-        if h is None or not h.sensitive_values:
+        # Includes values inherited from earlier handoffs of the session.
+        if h is None or not h.has_sensitive():
             return raw
         try:
             payload = json.loads(raw)

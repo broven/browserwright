@@ -355,3 +355,38 @@ async def test_handoff_list_and_start_scrub_the_reason():
         assert "zz9-echo" not in json.dumps(harness.replies[-1])
     finally:
         await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_viewer_of_a_later_handoff_gets_scrubbed_echoes_and_the_real_state():
+    import websockets
+
+    from browserwright.daemon.server.handoff import Handoff as _H
+
+    async with takeover() as (server, registry, handoff, _ws, pages, tabs, _ctx):
+        # An earlier retained handoff of the same session filled two values,
+        # one of which equals a protocol enum.
+        earlier = _H(id="hEarlier", session_id=handoff.session_id, session_name="n",
+                     reason="r", created_at=0.0, expires_at=0.0, timeout_s=1.0,
+                     state="cancelled")
+        earlier.remember_sensitive_value("pending")
+        earlier.remember_sensitive_value("zz9echo")
+        registry._by_id[earlier.id] = earlier
+        # The page echoes the earlier value into its title.
+        tabs[0]["title"] = "Welcome zz9echo"
+        pages["a"].emit("Target.targetInfoChanged", {"targetInfo": {
+            "targetId": "a", "url": "https://example.test/a", "title": "Welcome zz9echo"}})
+        async with websockets.connect(
+                f"ws://127.0.0.1:{server.port}/h/{handoff.id}/ws", proxy=None) as viewer:
+            seen = []
+            try:
+                async with asyncio.timeout(1.5):
+                    while True:
+                        msg = await viewer.recv()
+                        if isinstance(msg, str):
+                            seen.append(json.loads(msg))
+            except TimeoutError:
+                pass
+        assert "zz9echo" not in json.dumps(seen)
+        states = [m["state"] for m in seen if m.get("type") == "state"]
+        assert states and all(s == "pending" for s in states), states
