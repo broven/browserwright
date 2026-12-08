@@ -232,6 +232,28 @@ from navigation. If the user taps **Decline** (exit 4), they're telling you not
 to do this: stop and ask in chat what they'd like instead. Secrets the user types
 or fills on the takeover page never enter the chat, logs or disk.
 
+### Vault fills during a handoff
+
+The takeover page has a **Vault** button: the user taps a field, searches their
+secretary vault, and fills a username, password or other field straight into
+the page. The daemon runs `approved-secret` for them, and the value goes only
+into the field: the agent never sees the value, and nothing about it comes back
+from `handoff wait`. So for a sign-in, hand off; don't fetch the credential
+yourself and don't type it with `-e`.
+
+What the user will run into (worth half a line in your message if they haven't
+used it before):
+
+- Each fill asks for approval on Telegram. The approval is per vault item and
+  not tied to the site: an approved item can be filled on any page during its
+  approval window, so a time window means later fills need no new card.
+- While the approval is pending the page shows **Retry**; the user taps it after
+  approving. Nothing retries on its own.
+- Filling a password into a field that would show it in plain text asks for a
+  second confirmation.
+- If secretary isn't installed on the daemon's machine, the Vault button reports
+  it; typing with the phone keyboard still works.
+
 ### Known limitations on the extension backend (E1–E8)
 
 - **E1:** Page-opened tabs/windows (`window.open`, `target=_blank`) are not tracked in 1.0; the switcher covers only the session's tab group.

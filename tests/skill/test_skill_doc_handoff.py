@@ -22,3 +22,14 @@ def test_print_skill_teaches_the_handoff_loop_and_exit_codes():
     assert "HandoffActive" in doc
     assert "Known limitations on the extension backend (E1–E8)" in doc
     assert "native browser UI" in doc
+
+
+def test_print_skill_explains_vault_fills_to_the_agent():
+    doc = render()
+    # The agent never gets the value and must not fetch it itself.
+    assert "Vault" in doc and "approved-secret" in doc
+    assert "never sees the value" in doc
+    # What the user will run into, so the agent's one-line message can warn them.
+    assert "not tied to the site" in doc
+    assert "Retry" in doc
+    assert "secretary isn't installed" in doc
