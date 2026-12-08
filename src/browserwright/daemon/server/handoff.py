@@ -86,6 +86,10 @@ _PROTOCOL_IDS = frozenset({
     "timeout_s",
 })
 _ID_RE = _re.compile(r"[A-Za-z0-9_.:-]{1,80}")
+#: Backend-provided ids nested inside a message's list items:
+#: (message type, list key, item field). Kept when id-shaped; the client
+#: echoes them back to route actions (e.g. the tab switcher's targetId).
+_NESTED_IDS = frozenset({("tabs", "tabs", "targetId")})
 
 
 def _is_protocol_value(msg_type: Any, key: str, value: Any) -> bool:
@@ -196,6 +200,15 @@ class Handoff:
         """
         return self._scrub(value, top=True)
 
+    def _scrub_item(self, msg_type: Any, list_key: str, item: Any) -> Any:
+        if not isinstance(item, dict):
+            return self._scrub(item, top=False)
+        return {
+            f: (v if (msg_type, list_key, f) in _NESTED_IDS and isinstance(v, str)
+                and _ID_RE.fullmatch(v) else self._scrub(v, top=False))
+            for f, v in item.items()
+        }
+
     def _scrub(self, value: Any, *, top: bool) -> Any:
         if isinstance(value, str):
             return self.scrub_field(value)
@@ -205,6 +218,9 @@ class Handoff:
             for key, item in value.items():
                 if top and _is_protocol_value(msg_type, key, item):
                     out[key] = item  # fixed vocabulary / daemon id: never page text
+                elif top and isinstance(item, list) and any(
+                        (msg_type, key, f) in _NESTED_IDS for f in ("targetId",)):
+                    out[key] = [self._scrub_item(msg_type, key, x) for x in item]
                 else:
                     out[key] = self._scrub(item, top=False)
             return out

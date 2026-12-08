@@ -417,3 +417,20 @@ def test_stream_hidden_reason_survives_an_inherited_value_equal_to_it():
         "type": "stream", "active": False, "reason": "hidden"}
     # ...but a state message's free-text reason is still scrubbed.
     assert h.scrub_payload({"type": "state", "state": "pending", "reason": "hidden"})["reason"] == "•••"
+
+
+def test_tab_ids_survive_while_tab_titles_are_scrubbed():
+    h = _handoff()
+    h.remember_sensitive_value("7")            # a filled value that collides with an id
+    h.remember_sensitive_value("zz9echo")
+    msg = {"type": "tabs", "tabs": [
+        {"targetId": "ext-tab-71", "url": "https://e.test/", "title": "hi zz9echo", "shown": True},
+    ]}
+    out = h.scrub_payload(msg)
+    tab = out["tabs"][0]
+    assert tab["targetId"] == "ext-tab-71"     # routable: the switcher echoes it back
+    assert tab["title"] == "•••"
+    assert tab["shown"] is True
+    # Only tabs[].targetId is exempt: the same key elsewhere nested is scrubbed.
+    other = h.scrub_payload({"type": "editables", "rects": [{"targetId": "ext-tab-71"}]})
+    assert other["rects"][0]["targetId"] == "•••"
