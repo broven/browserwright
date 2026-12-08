@@ -62,6 +62,7 @@ SCREENCAST_EVERY_NTH_FRAME = 1
 TAB_POLL_INTERVAL_S = 0.75
 EDITABLES_POLL_INTERVAL_S = 0.75
 VISIBILITY_POLL_INTERVAL_S = 3.0
+INPUT_MEMBERSHIP_CACHE_S = 0.3
 EDITABLES_EVAL_TIMEOUT_S = 3.0
 EDITABLES_WORLD_NAME = "browserwright-editables"
 
@@ -461,7 +462,7 @@ class HandoffLiveView:
         self._main_frame_id: str | None = None
         self._seq = 0
         self._last_frame: tuple[str, bytes] | None = None
-        self._incoming: asyncio.Queue[tuple[int, int, PageChannel, dict[str, Any]] | None] = (
+        self._incoming: asyncio.Queue[tuple[int, int, int, PageChannel, dict[str, Any]] | None] = (
             asyncio.Queue()
         )
         self._worker_task: asyncio.Task[None] | None = None
@@ -491,6 +492,9 @@ class HandoffLiveView:
         self._started = False
         self._streaming = False
         self._gap_announced = False
+        self._gap_epoch = 0
+        self._gap_reason: str | None = None
+        self._frame_after_gap = False
         self._visibility_hidden = False
         # Editable rects for phone keyboard input (#155). The isolated-world
         # execution context is tied to one channel generation and re-created
@@ -508,6 +512,7 @@ class HandoffLiveView:
         self._action_queue: asyncio.Queue[QueuedInput] = asyncio.Queue()
         self._action_worker: asyncio.Task[None] | None = None
         self._active_input_action: QueuedInput | None = None
+        self._input_member_cache: tuple[int, str, float, bool] | None = None
         self._binding_counter = 0
         self._current_binding: FocusBinding | None = None
         self._bindings: dict[int, FocusBinding] = {}
@@ -702,10 +707,11 @@ class HandoffLiveView:
                         viewer.enqueue_control(json.dumps(active_dialog))
                     if self._last_editables_json is not None:
                         viewer.enqueue_control(self._last_editables_json)
-                    if self._visibility_hidden and self._gap_announced:
-                        viewer.enqueue_control(json.dumps({
-                            "type": "stream", "active": False, "reason": "hidden",
-                        }))
+                    if self._gap_epoch and not self._frame_after_gap:
+                        gap: dict[str, Any] = {"type": "stream", "active": False}
+                        if self._gap_reason is not None:
+                            gap["reason"] = self._gap_reason
+                        viewer.enqueue_control(json.dumps(gap))
                     elif self._last_frame is not None:
                         viewer.enqueue_frame(*self._last_frame)
             except BaseException:
@@ -943,11 +949,40 @@ class HandoffLiveView:
     def _action_binding_is_current(self, action: QueuedInput) -> bool:
         return self._action_context_is_current(action) and self._current_binding is action.binding
 
+    async def _input_member_is_current(self, action: QueuedInput) -> bool:
+        """Check the live tab set before dispatch; share at most 300 ms of truth."""
+        if not self._action_binding_is_current(action):
+            return False
+        if self._list_tabs is None:
+            return True
+        loop = asyncio.get_running_loop()
+        key = (action.channel_gen, action.binding.target_id)
+        cached = self._input_member_cache
+        if cached is not None and cached[:2] == key and loop.time() - cached[2] < INPUT_MEMBERSHIP_CACHE_S:
+            member = cached[3]
+        else:
+            checked_at = loop.time()  # include query latency in the freshness budget
+            try:
+                tabs = await asyncio.wait_for(self._fetch_tabs_locked(), timeout=EDITABLES_EVAL_TIMEOUT_S)
+            except Exception:  # unknown is fail-closed for input, not a destructive empty set
+                self._focus_moved(action)
+                return False
+            if not self._action_binding_is_current(action):
+                return False
+            member = any(t["targetId"] == action.binding.target_id for t in tabs)
+            self._input_member_cache = (*key, checked_at, member)
+        if not member:
+            # Synchronous revocation retires this worker and all queued input,
+            # marking accepted text undelivered before any further CDP send.
+            self._revoke_shown_locked()
+            return False
+        return True
+
     async def _run_tap(self, action: QueuedInput) -> None:
         self._schedule_tab_pokes()
         x, y = action.args[0], action.args[1]
         for phase in ("mouseMoved", "mousePressed", "mouseReleased"):
-            if not self._action_binding_is_current(action):
+            if not await self._input_member_is_current(action):
                 return
             params = {"type": phase, "x": x, "y": y}
             if phase != "mouseMoved":
@@ -1106,7 +1141,7 @@ class HandoffLiveView:
                         self._focus_moved(action)
                         continue
                     self._active_input_action = action
-                    if action.kind in ("insert", "key") and not await self._focus_watch(action, "check"):
+                    if action.kind == "key" and not await self._focus_watch(action, "check"):
                         # Focus left the field this binding was verified for
                         # (and not as a result of our own input): revoke.
                         if self._current_binding is action.binding:
@@ -1116,9 +1151,15 @@ class HandoffLiveView:
                     if action.kind == "tap":
                         await self._run_tap(action)
                     elif action.kind == "insert":
-                        # The check above also marked "our input started", so a
-                        # focus move inside the page's input handler is followed.
-                        await action.channel.send("Input.insertText", {"text": action.args[0]}, timeout=10.0)
+                        # Order: membership (≤300 ms old), then the focus
+                        # watch's one-step check-and-mark, then the send.
+                        if await self._input_member_is_current(action):
+                            if not await self._focus_watch(action, "check"):
+                                if self._current_binding is action.binding:
+                                    self._current_binding = None
+                                self._focus_moved(action)
+                                continue
+                            await action.channel.send("Input.insertText", {"text": action.args[0]}, timeout=10.0)
                     else:
                         await self._dispatch_key(action)
                 except asyncio.CancelledError:
@@ -1174,7 +1215,7 @@ class HandoffLiveView:
             "modifiers": KEY_MODIFIER_SHIFT if shift else 0,
         }
         async def emit(event_type: str, **extra: Any) -> bool:
-            if not self._action_binding_is_current(action):
+            if not await self._input_member_is_current(action):
                 return False
             await ch.send(
                 "Input.dispatchKeyEvent", {"type": event_type, **base, **extra}, timeout=10.0,
@@ -2076,6 +2117,9 @@ class HandoffLiveView:
         if not self._stopped and not self._gap_announced:
             # One notice per gap; cleared on restart or the next live frame.
             self._gap_announced = True
+            self._gap_epoch += 1
+            self._gap_reason = reason
+            self._frame_after_gap = False
             # A frame still queued for a slow viewer predates the gap; sending
             # it after this notice would read as "the stream came back".
             for viewer in list(self._viewers):
@@ -2207,7 +2251,7 @@ class HandoffLiveView:
         method = event.get("method")
         params = event.get("params") or {}
         if method == "Page.screencastFrame":
-            self._incoming.put_nowait((gen, self._focus_gen, ch, params))
+            self._incoming.put_nowait((gen, self._focus_gen, self._gap_epoch, ch, params))
             return
         if method == "Page.frameNavigated":
             frame = params.get("frame") if isinstance(params, dict) else None
@@ -2292,8 +2336,9 @@ class HandoffLiveView:
                 item = await self._incoming.get()
                 if item is None:
                     return
-                gen, focus_gen, ch, params = item
-                if self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen:
+                gen, focus_gen, gap_epoch, ch, params = item
+                if (self._stopped or gen != self._channel_gen or focus_gen != self._focus_gen
+                        or gap_epoch != self._gap_epoch):
                     # A stale document's queued JPEG is not relabelled as the
                     # new document. Still ack it so the current stream can advance.
                     if not self._stopped and params.get("sessionId") is not None:
@@ -2341,6 +2386,7 @@ class HandoffLiveView:
                     "focusGen": focus_gen,
                 })
                 self._last_frame = (header_json, jpeg_bytes)
+                self._frame_after_gap = True
                 self._gap_announced = False  # the next frame clears the page's gap hint
 
                 # Hand frame to every viewer's single-slot send queue FIRST.

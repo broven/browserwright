@@ -115,7 +115,10 @@ the port and fix, and never silently falls back to another port.
     `Page.stopScreencast` + `Target.detachFromTarget` on `close()`.
   - `ExtensionUpstream` maps `target_id` to Chrome `tabId`, routes `send()` via
     `relay.send_cdp(tab_id, ...)`, and subscribes via `relay.add_event_listener`
-    filtered to `tabId`.
+    filtered to `tabId`. Its live-view `list_tabs` returns every live group
+    member from `query_group_tabs`, including unattached tabs. Opening a page
+    channel attaches the debugger on demand and revalidates membership afterward;
+    `scoped_target_infos` / facade `get_targets` remain attached-ghost-only.
 - **Screencast fan-out & backpressure (`daemon/server/live_view.py`):** one
   `HandoffLiveView` belongs to each pending handoff. Since #153 it enables
   `Page` on session tabs at handoff start, before any viewer, so dialogs opened
@@ -153,7 +156,10 @@ the port and fix, and never silently falls back to another port.
     own Chrome, unlock the Mac / bring Chrome to the front."* (E4). Failed or
     timed-out probes are unknown and do nothing; old-channel/document results
     are discarded. A joining viewer receives the hidden gap, not a cached
-    pre-gap picture. The next frame clears the hint and gap.
+    pre-gap picture, even if a later visibility probe already says `visible`.
+    Only a frame received after the latest gap clears the hint and gap. Both
+    daemon receipt queues and phone image decoding are stamped with a gap epoch;
+    an old JPEG's delayed `onload` is not recovery.
   - Waiting for a first frame or a daemon-announced stream gap shows the same
     hint after 5 s; ordinary silence from a static visible page does not.
   - `GET /api/handoffs` reports `active_screencasts`, `active_screencast_ids`,
@@ -395,6 +401,15 @@ page and the daemon never branch on backend (ADR-0003).
   rejected with *"Focus moved; tap the field again"*. Retired CDP waits cannot
   hold up a new focus. The Keyboard fallback sends an explicit `bind` queue
   barrier when it has no just-flushed tap; it cannot resurrect a failed click.
+- **Dispatch-time membership.** Before sending an insert, each key phase or
+  each tap phase, the backend-agnostic input worker rechecks `list_tabs`.
+  A result is cached for at most **300 ms** (query latency counts toward that
+  budget). Thus a tab that leaves the session's group/owned set may still receive
+  input within the remaining **≤300 ms** cache window; this bounded window is
+  accepted for typing cost. A negative result synchronously revokes the shown
+  channel and binding, rejects with the usual tap-again notice, and counts
+  already-accepted queued text as undelivered. An unknown/failed query rejects
+  input without treating unknown membership as an empty set or destroying tabs.
 - **Local ack buffer.** The proxy still focuses synchronously in the gesture,
   but commits/keys remain in memory until the binding acknowledgement and are
   then sent FIFO. A quick Hand back/Decline waits for that local flush. Nothing
