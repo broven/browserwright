@@ -16,18 +16,24 @@
 #   2. Policy: exactly this grant, and nothing else that reaches the Service
 #      (no wider grant, no legacy ACL, no autoApprovers entry):     (you, once)
 #        {"src": ["group:admin"], "dst": ["svc:browserwright-dev"], "ip": ["tcp:443"]}
-#   3. this script: prove the local target, then `tailscale serve`  (sudo)
-#   4. Services page: approve THIS host by hand                     (you)
+#   3. Services page: decide THIS host's approval before serving   (you)
+#      - start closed: revoke an approval left from an earlier run, then
+#        approve it after step 4; or
+#      - keep the approval: then step 4 goes live at once.
+#   4. this script with --publish: prove the local target, then
+#      `tailscale serve`                                              (sudo)
 #
 # Step 3 checks, on the response to the Service's own host name, that
 # 127.0.0.1:$PORT is a browserwright takeover listener (title), that it is not
 # the machine-global daemon's port, and that it refuses a foreign Host (403).
-# Until you approve the host in step 4 nobody can reach the Service.
+# Without --publish it only runs the checks and prints these steps: serving is
+# always an explicit decision for this run.
 #
 # Dev only: no homepage card. Production exposure is decided at release time.
 #
 # Usage:
-#   scripts/dev-takeover-tailnet.sh            # step 3 (idempotent)
+#   scripts/dev-takeover-tailnet.sh            # check the target, print the steps; no changes
+#   scripts/dev-takeover-tailnet.sh --publish  # step 4: serve (idempotent)
 #   scripts/dev-takeover-tailnet.sh --remove   # take this host's serve down
 set -euo pipefail
 
@@ -38,7 +44,8 @@ GLOBAL_TAKEOVER_PORT=19991                          # the machine-global daemon:
 usage() { sed -n '/^# Usage:/,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 
 case "$#:${1:-}" in
-  0:) mode=setup ;;
+  0:) mode=check ;;
+  1:--publish) mode=publish ;;
   1:--remove) mode=remove ;;
   1:-h|1:--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
@@ -58,7 +65,11 @@ SUFFIX=$(python3 -I -c 'import json,sys; print((json.load(sys.stdin).get("MagicD
 TAGS=$(python3 -I -c 'import json,sys; print(",".join(json.load(sys.stdin)["Self"].get("Tags") or []))' <<<"$self_json")
 [ -n "$TAGS" ] || { echo "This node has no tag; a Service host must be tagged (runbook prerequisite)."; exit 2; }
 [ -n "$SUFFIX" ] || { echo "MagicDNS is off; the Service needs a ts.net name."; exit 2; }
-[ "$PORT" != "$GLOBAL_TAKEOVER_PORT" ] || {
+# One canonical decimal port for the checks, the probes and serve alike
+# ("019991" would otherwise slip past the global-port check).
+[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PORT" -le 65535 ] || {
+  echo "BROWSERWRIGHT_DEV_TAKEOVER_PORT must be a port number (1-65535) without leading zeros."; exit 2; }
+[ "$PORT" -ne "$GLOBAL_TAKEOVER_PORT" ] || {
   echo "Port $PORT is the machine-global daemon's takeover listener; only a DEV daemon may be published."; exit 2; }
 PUBLIC_HOST="browserwright-dev.${SUFFIX}"
 
@@ -80,17 +91,30 @@ if [ "$code_public" != "200" ] || ! grep -q '<title>Browserwright Handoffs</titl
   exit 2
 fi
 
+GRANT='{"src": ["group:admin"], "dst": ["'"$SVC"'"], "ip": ["tcp:443"]}'
+if [ "$mode" = check ]; then
+  cat <<EOF
+
+The local target is fine. Before serving, in the admin console:
+  1. Services: $SVC exists with port tcp:443.
+  2. Policy: exactly this grant reaches it, and nothing wider (no other grant,
+     no legacy ACL, no autoApprovers entry):
+       $GRANT
+  3. The Service's page: decide this host's ($(hostname)) approval. If it is still
+     approved from an earlier run, serving goes live at once; revoke it first to
+     start closed, and approve it after serving.
+Then run:  $0 --publish
+EOF
+  exit 0
+fi
+
 echo "== serve: $SVC -> http://127.0.0.1:${PORT} (sudo)"
 # Until the host is approved the CLI may say an admin must approve it. That is expected.
 sudo tailscale serve --bg --service="$SVC" --https=443 "http://127.0.0.1:${PORT}"
 
 cat <<EOF
 
-This host now offers $SVC. Nobody can reach it until you, in the admin console:
-  - check the policy has exactly this grant for it and nothing wider (no legacy ACL,
-    no autoApprovers entry):
-      {"src": ["group:admin"], "dst": ["$SVC"], "ip": ["tcp:443"]}
-  - approve this host ($(hostname)) on the Service's page.
-Then open https://${PUBLIC_HOST}/ from a tailnet client (the first HTTPS request can
-take 15-35 s while the certificate is issued; runbook pitfall 8).
+This host now serves $SVC. If you started closed, approve this host ($(hostname)) on
+the Service's page now. Then open https://${PUBLIC_HOST}/ from a tailnet client (the
+first HTTPS request can take 15-35 s while the certificate is issued; runbook pitfall 8).
 EOF

@@ -34,10 +34,16 @@ fi
     "sudo": """#!/usr/bin/env bash
 exec "$@"
 """,
+    # The script must never reach for a credential; a regression must not
+    # reach the host's real secretary either.
+    "approved-secret": """#!/usr/bin/env bash
+echo "approved-secret $*" >> "$FAKE_LOG"
+exit 97
+""",
 }
 
 
-async def run_script(tmp_path: Path, port: int, *args: str):
+async def run_script(tmp_path: Path, port, *args: str):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     for name, body in FAKES.items():
@@ -88,7 +94,7 @@ def with_lookalike(pages: dict, tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        return asyncio.run(run_script(tmp_path, server.server_port))
+        return asyncio.run(run_script(tmp_path, server.server_port, "--publish"))
     finally:
         server.shutdown()
 
@@ -96,17 +102,34 @@ def with_lookalike(pages: dict, tmp_path):
 INDEX = "<title>Browserwright Handoffs</title>"
 
 
-def test_serves_a_real_dev_listener_and_leaves_grant_and_approval_to_the_user(tmp_path):
+def test_without_publish_it_only_checks_and_prints_the_manual_steps(tmp_path):
     rc, out, calls = with_listener(PUBLIC, tmp_path)
     assert rc == 0, out
-    assert len(calls) == 1 and calls[0].startswith(
-        f"tailscale serve --bg --service={SVC} --https=443 http://127.0.0.1:"), calls
+    assert calls == []
     assert '{"src": ["group:admin"], "dst": ["svc:browserwright-dev"], "ip": ["tcp:443"]}' in out
+    assert "serving goes live at once" in out and "--publish" in out
+
+
+def test_publish_serves_exactly_the_checked_listener(tmp_path):
+    async def main():
+        registry = HandoffRegistry()
+        server = TakeoverServer(cfg=Config(takeover_port=0, takeover_public_url=PUBLIC),
+                                daemon=SimpleNamespace(handoffs=registry))
+        await server.start()
+        try:
+            return server.port, await run_script(tmp_path, server.port, "--publish")
+        finally:
+            await server.stop()
+            await registry.aclose()
+
+    port, (rc, out, calls) = asyncio.run(main())
+    assert rc == 0, out
+    assert calls == [f"tailscale serve --bg --service={SVC} --https=443 http://127.0.0.1:{port}"]
     assert "approve this host" in out
 
 
 def test_refuses_a_listener_without_the_public_host(tmp_path):
-    rc, out, calls = with_listener(None, tmp_path)
+    rc, out, calls = with_listener(None, tmp_path, "--publish")
     assert rc == 2 and f"BD_TAKEOVER_PUBLIC_URL={PUBLIC}" in out, out
     assert calls == []
 
@@ -127,14 +150,17 @@ def test_refuses_a_server_that_answers_any_host(tmp_path):
     assert calls == []
 
 
-def test_refuses_the_global_takeover_port(tmp_path):
-    rc, out, calls = asyncio.run(run_script(tmp_path, 19991))
-    assert rc == 2 and "machine-global" in out
-    assert calls == []
+def test_refuses_the_global_takeover_port_in_any_spelling(tmp_path):
+    for port, why in (("19991", "machine-global"), ("019991", "without leading zeros"),
+                      ("19991 ", "without leading zeros"), ("70000", "1-65535")):
+        rc, out, calls = asyncio.run(run_script(tmp_path, port, "--publish"))
+        assert rc == 2 and why in out, (port, out)
+        assert calls == [], (port, calls)
 
 
 def test_unknown_arguments_never_serve(tmp_path):
-    for args, want_rc in ((("--help",), 0), (("--rmove",), 2), (("--remove", "x"), 2)):
+    for args, want_rc in ((("--help",), 0), (("--rmove",), 2), (("--remove", "x"), 2),
+                          (("--publish", "--remove"), 2)):
         rc, out, calls = with_listener(PUBLIC, tmp_path, *args)
         assert rc == want_rc and "Usage:" in out, (args, out)
         assert calls == [], (args, calls)
