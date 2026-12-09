@@ -24,8 +24,10 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import tempfile
 from collections.abc import Awaitable, Callable
-from typing import Protocol
+from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -84,19 +86,129 @@ class Notifier(Protocol):
         ...
 
 
+def bark_endpoint_file_path(environ: dict[str, str] | None = None) -> pathlib.Path:
+    """Return the path to the notifyuser Bark endpoint file."""
+    env = os.environ if environ is None else environ
+    config_home = env.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return pathlib.Path(config_home) / "notifyuser" / "endpoint"
+
+
 def resolve_bark_endpoint(environ: dict[str, str] | None = None) -> str:
     """Resolve the Bark push endpoint (env beats file), or ``""`` if unset."""
     env = os.environ if environ is None else environ
     value = (env.get("BARK_ENDPOINT") or "").strip()
     if value:
         return value
-    config_home = env.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     try:
-        return (
-            pathlib.Path(config_home) / "notifyuser" / "endpoint"
-        ).read_text(encoding="utf-8").strip()
+        return bark_endpoint_file_path(env).read_text(encoding="utf-8").strip()
     except OSError:
         return ""
+
+
+def mask_bark_endpoint(endpoint: str) -> str:
+    """Return a display-safe masked preview of a Bark endpoint URL.
+
+    Keeps the scheme and host visible so the user can recognize their server,
+    while masking the path (which embeds the Bark device key).
+    """
+    value = (endpoint or "").strip()
+    if not value:
+        return ""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return "••••"
+    if not parts.scheme or not parts.netloc:
+        return "••••"
+    path = parts.path.strip("/")
+    if not path:
+        return f"{parts.scheme}://{parts.netloc}"
+    if len(path) > 6:
+        masked_path = f"••••{path[-4:]}"
+    else:
+        masked_path = "••••"
+    return f"{parts.scheme}://{parts.netloc}/{masked_path}"
+
+
+def bark_endpoint_status(environ: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return non-secret Bark configuration status for UI and doctor."""
+    env = os.environ if environ is None else environ
+    file_path = bark_endpoint_file_path(env)
+    env_value = (env.get("BARK_ENDPOINT") or "").strip()
+    if env_value:
+        return {
+            "configured": True,
+            "source": "env",
+            "masked": mask_bark_endpoint(env_value),
+            "file_path": str(file_path),
+        }
+    file_value = ""
+    try:
+        file_value = file_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        file_value = ""
+    if file_value:
+        return {
+            "configured": True,
+            "source": "file",
+            "masked": mask_bark_endpoint(file_value),
+            "file_path": str(file_path),
+        }
+    return {
+        "configured": False,
+        "source": "none",
+        "masked": "",
+        "file_path": str(file_path),
+    }
+
+
+def validate_bark_endpoint(endpoint: str) -> str:
+    """Validate and normalize a Bark endpoint URL (empty string clears it)."""
+    if not isinstance(endpoint, str):
+        raise ValueError("Bark endpoint must be a string")
+    value = endpoint.strip()
+    if not value:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError("Bark endpoint must not contain whitespace or control characters")
+    parts = urlsplit(value)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise ValueError("Bark endpoint must be a valid http:// or https:// URL")
+    return value
+
+
+def save_bark_endpoint(
+    endpoint: str, environ: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """Atomically write (0600) or clear the notifyuser Bark endpoint file.
+
+    Returns the updated :func:`bark_endpoint_status`. Never logs the endpoint.
+    """
+    value = validate_bark_endpoint(endpoint)
+    path = bark_endpoint_file_path(environ)
+    if not value:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return bark_endpoint_status(environ)
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=".endpoint.", dir=str(path.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(value + "\n")
+        os.replace(str(tmp_path), str(path))
+        os.chmod(str(path), 0o600)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return bark_endpoint_status(environ)
 
 
 class BarkNotifier:
@@ -159,6 +271,56 @@ class BarkNotifier:
                 "Bark handoff push failed (HTTP %s, code %r)",
                 response.status_code, code,
             )
+
+    async def send_test_push(self) -> tuple[bool, str]:
+        """Send a test notification to the currently resolved Bark endpoint.
+
+        Returns ``(ok, human_message)``. Never includes the endpoint URL in logs
+        or the returned message.
+        """
+        endpoint = self._resolve_endpoint()
+        if not endpoint:
+            return False, "No Bark endpoint is configured."
+
+        payload = {
+            "title": "Browserwright Test",
+            "body": "Bark notifications are configured for browserwright handoffs.",
+            "group": BARK_GROUP,
+            "level": BARK_LEVEL,
+        }
+        _ACTIVE_ENDPOINTS.add(endpoint)
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=False,
+                trust_env=False,
+                timeout=self._timeout_s,
+                transport=self._transport,
+            ) as client:
+                response = await client.post(
+                    endpoint,
+                    data=payload,
+                    headers={"User-Agent": f"browserwright/{__version__}"},
+                )
+        except Exception:  # noqa: BLE001 - never log or return the URL
+            logger.warning("Bark test push failed (network error)")
+            return False, "Test push failed (network error)."
+        finally:
+            _ACTIVE_ENDPOINTS.discard(endpoint)
+
+        code: object = None
+        try:
+            body = response.json()
+            if isinstance(body, dict):
+                code = body.get("code")
+        except ValueError:
+            code = None
+        if code != 200:
+            logger.warning(
+                "Bark test push failed (HTTP %s, code %r)",
+                response.status_code, code,
+            )
+            return False, f"Test push rejected (HTTP {response.status_code}, code {code!r})."
+        return True, "Test push sent."
 
 
 def handoff_created_hook(

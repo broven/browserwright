@@ -448,6 +448,31 @@ def doctor_checks() -> dict:
             "traceback above for a syntax/dependency error",
         )
 
+    # 8. Bark push notification config (#177): local, zero side effects.
+    #    Warn (not fail) when unset so users know handoffs will not push to
+    #    their phone until configured.
+    try:
+        from .daemon.server.notify import bark_endpoint_status
+
+        bark = bark_endpoint_status()
+        if bark["configured"]:
+            via = (
+                "BARK_ENDPOINT"
+                if bark["source"] == "env"
+                else bark["file_path"]
+            )
+            add("bark", "pass", f"Bark push configured (via {via})", "")
+        else:
+            add(
+                "bark",
+                "warn",
+                "Bark push not configured (handoffs will not send phone notifications)",
+                f"set BARK_ENDPOINT, write {bark['file_path']}, or configure "
+                "it on the takeover Settings page (/settings)",
+            )
+    except Exception:  # noqa: BLE001 - doctor must never raise
+        pass
+
     any_fail = any(c["status"] == "fail" for c in checks)
     return {
         "schema_version": 1,
