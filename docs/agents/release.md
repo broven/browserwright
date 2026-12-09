@@ -43,11 +43,11 @@ answers after the first release run under this handbook.
   (RELEASING.md "How a release is built"); a patch can go through `mise run chore`.
   Ask again: there is any breaking change (major), or the user did not ask for a
   release in this session — the owner decides when a tag is pushed.
-- **1.0.0: is it time, and what goes in the release body?**
-  `docs/release-notes/1.0.0.md` is a draft with breaking changes (ADR-0017 attach
-  tab ownership). `release.yml` sets `generate_release_notes: true` and does not
-  read that file. Default: none — always ask before cutting `v1.0.0`, and ask
-  whether to paste the draft into the GitHub Release body.
+- **Release body for a major?** Answered at v1.0.0 (2026-12-09): the user chose
+  a final `v1.0.0` and the draft `docs/release-notes/<ver>.md` goes on top of the
+  GitHub Release body (heading without "(draft)"), the generated changelog below
+  it (`gh release edit vX.Y.Z --notes-file`). Default from now on: same. Ask again
+  before any next major.
 - **Final tag or release candidate (`vX.Y.Z-rc*`)?** Default: final. Ask again:
   the extension changed in a way the user wants to try unpacked first — rc tags
   publish to PyPI, npm and the GitHub Release but never to the store
@@ -102,7 +102,13 @@ while nothing has been published (for example a stamping failure before upload).
    because it reinstalls with `uv tool install browserwright --force --refresh`.
    Restore the previous extension files from that version's GitHub Release zip
    as in the PyPI fallback.
-7. **Backfill** this file (see "回填").
+7. **Other hosts.** The user also runs global installs on `infra` (user `orca`)
+   and `omarchy` (user `metajs`), both systemd-owned. On each: `browserwright-daemon
+   activity` must say `idle`, then `uv tool install browserwright --force --refresh`
+   and `browserwright-daemon restart` (verify `owner: systemd`, the new
+   `daemon_version`). Run it in a login shell (`bash -lc`): on omarchy `uv` is a
+   mise shim not on the non-login PATH.
+8. **Backfill** this file (see "回填").
 
 ## 4. 怎么验证
 
@@ -151,6 +157,17 @@ Each: symptom → cause → handling → next time.
 - The connected extension stays on the old version after `upgrade-global` →
   extensions ≤0.6.12 don't understand `reloadExtension` → reload once by hand at
   `chrome://extensions`.
+
+- `npm view @browserwright/pi@X.Y.Z` 404s right after a green `publish-npm` →
+  registry CDN lag → trust the job log line `+ @browserwright/pi@X.Y.Z` and recheck
+  a minute later.
+- A host's receipt says `git = ...?rev=main` (infra, omarchy before v1.0.0) →
+  it was installed from git, so it never followed releases and `version` says
+  `0.0.0` → reinstall from PyPI as in step 7.
+- The fast gate fails 5 tests on macOS (`test_vault_unit` ×4,
+  `test_systemd_unit::test_daemon_fix_reports_the_systemd_owner`) on a clean
+  `main` while Linux CI is green → host-specific, not a release blocker; confirm
+  they also fail on the previous `main` before tagging.
 
 ## 回填
 
