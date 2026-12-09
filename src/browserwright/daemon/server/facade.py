@@ -307,6 +307,7 @@ class PlaywrightFacade:
             # primitive that the socket file used to be.
             body = _ipc.make_pong_body(os.getpid()).decode("utf-8")
             resp = conn.respond(http.HTTPStatus.OK, body)
+            resp.headers.pop("Content-Type", None)  # drop respond()'s text/plain: []= appends
             resp.headers["Content-Type"] = "application/json"
             return resp
         if path == "/__status__":
@@ -359,7 +360,7 @@ class PlaywrightFacade:
     def _http_json(self, conn: ServerConnection, payload: Any):
         body = json.dumps(payload)
         resp = conn.respond(http.HTTPStatus.OK, body)
-        # Replace the default text/plain Content-Type (mirrors relay.__status__).
+        resp.headers.pop("Content-Type", None)  # drop respond()'s text/plain: []= appends
         resp.headers["Content-Type"] = "application/json"
         return resp
 

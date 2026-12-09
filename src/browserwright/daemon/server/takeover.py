@@ -651,6 +651,7 @@ class TakeoverServer:
             except OSError:
                 return conn.respond(http.HTTPStatus.NOT_FOUND, "not found\n")
             resp = conn.respond(http.HTTPStatus.OK, body)
+            resp.headers.pop("Content-Type", None)  # drop respond()'s text/plain: []= appends
             resp.headers["Content-Type"] = ctype
             resp.headers["Cache-Control"] = "no-store"
             return resp
@@ -688,12 +689,14 @@ class TakeoverServer:
 
     def _respond_html(self, conn: ServerConnection, status: http.HTTPStatus, body: str):
         resp = conn.respond(status, body)
+        resp.headers.pop("Content-Type", None)  # drop respond()'s text/plain: []= appends
         resp.headers["Content-Type"] = "text/html; charset=utf-8"
         resp.headers["Cache-Control"] = "no-store"
         return resp
 
     def _respond_json(self, conn: ServerConnection, status: http.HTTPStatus, payload: Any):
         resp = conn.respond(status, json.dumps(payload))
+        resp.headers.pop("Content-Type", None)  # drop respond()'s text/plain: []= appends
         resp.headers["Content-Type"] = "application/json; charset=utf-8"
         resp.headers["Cache-Control"] = "no-store"
         return resp
