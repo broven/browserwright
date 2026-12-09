@@ -1366,6 +1366,7 @@ class RelayServer:
         if path.startswith("/__status__"):
             body = json.dumps(self.status_payload())
             resp = conn.respond(http.HTTPStatus.OK, body)
+            resp.headers.pop("Content-Type", None)  # drop respond()'s text/plain: []= appends
             resp.headers["Content-Type"] = "application/json"
             return resp
 
