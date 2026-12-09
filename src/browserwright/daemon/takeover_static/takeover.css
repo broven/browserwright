@@ -85,8 +85,31 @@ h1 {
   border-color: var(--warn);
 }
 
+.badge.ok {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
 .badge.ended {
   color: var(--muted);
+}
+
+a.settings-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  text-decoration: none;
+}
+
+a.settings-link:hover {
+  border-color: var(--accent);
+  color: #93c5fd;
 }
 
 .card {
@@ -236,11 +259,18 @@ h1 {
   pointer-events: none;
 }
 
-.zoom-reset {
+.stage-controls {
   position: absolute;
   top: 8px;
   right: 8px;
   z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zoom-reset,
+.stage-tool-btn {
   padding: 5px 10px;
   font-size: 0.78rem;
   font-weight: 600;
@@ -250,12 +280,38 @@ h1 {
   border: 1px solid var(--border);
 }
 
+.zoom-reset:hover,
+.stage-tool-btn:hover {
+  border-color: var(--accent);
+}
+
+body.stage-fullscreen {
+  overflow: hidden;
+}
+
+.live-stage.is-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  width: 100vw;
+  height: 100dvh;
+  max-height: none;
+  border-radius: 0;
+  border: 0;
+  background: #090b10;
+}
+
+.live-stage.is-fullscreen .live-frame {
+  max-height: 100dvh;
+  max-width: 100vw;
+}
+
 /* #155: summons the proxy input for canvas editors / cross-origin frames. */
 .keyboard-btn {
   position: fixed;
   left: 12px;
   bottom: calc(12px + env(safe-area-inset-bottom));
-  z-index: 10;
+  z-index: 45;
   padding: 6px 12px;
   font-size: 0.82rem;
   font-weight: 600;
@@ -478,4 +534,145 @@ a.back-link {
 .dialog-actions button {
   padding: 10px 18px;
   font-size: 0.95rem;
+}
+
+/* ---- Passkey / WebAuthn hint banner (#176) ---- */
+
+.passkey-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.passkey-banner-dismiss {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  font-size: 1rem;
+  line-height: 1.2;
+  border-radius: 6px;
+  background: transparent;
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+/* ---- Settings page (#177) ---- */
+
+.settings-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.settings-desc {
+  margin: 0 0 12px 0;
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+
+.settings-desc code,
+.settings-current code,
+.settings-env-note code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem;
+  background: #0d1018;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--text);
+}
+
+.settings-current {
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: #111622;
+  border: 1px solid var(--border);
+  font-size: 0.85rem;
+  word-break: break-all;
+}
+
+.settings-env-note {
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+  font-size: 0.83rem;
+}
+
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-label {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-actions button {
+  padding: 10px 16px;
+  font-size: 0.9rem;
+}
+
+.status-note.status-ok {
+  color: var(--ok);
+}
+
+.status-note.status-error {
+  color: var(--danger);
+}
+
+/* ---- Desktop responsive expansion (#175) ---- */
+
+@media (min-width: 768px) {
+  body {
+    padding: 16px;
+  }
+
+  .container.handoff-container {
+    max-width: min(1400px, calc(100vw - 32px));
+  }
+
+  .handoff-container .live-frame {
+    max-height: 76vh;
+  }
+
+  .handoff-container .handoff-footer-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+  }
+
+  .handoff-container .handoff-footer-actions .actions {
+    flex: 1 1 auto;
+    margin-top: 0;
+    max-width: 420px;
+  }
+
+  .handoff-container .handoff-footer-actions #vault-btn {
+    width: auto;
+    margin-top: 0;
+    min-width: 120px;
+  }
 }

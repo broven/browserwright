@@ -22,6 +22,7 @@ class HandoffResult:
     reason: str
     created: bool = True
     requested_reason: str | None = None
+    bark_configured: bool | None = None
 
     def __repr__(self) -> str:
         header = (
@@ -41,6 +42,11 @@ class HandoffResult:
                     f"(requested: {self.requested_reason!r})."
                 )
             lines.append(note)
+        if self.bark_configured is False:
+            lines.append(
+                "Note: Bark push is not configured — no phone notification was sent "
+                "(configure via takeover /settings, ~/.config/notifyuser/endpoint, or BARK_ENDPOINT)."
+            )
         lines.append(
             f"Next step: tell the user in one line to open {self.url}, then run:\n"
             f"  browserwright handoff wait {self.id}\n"
@@ -93,6 +99,12 @@ def handoff(reason: str, timeout: int | float = 900) -> HandoffResult:
         guard_id = payload["guard_id"] if "guard_id" in payload else hid
         apply_stamp(guard_id, gen)
 
+    bark_configured = (
+        payload.get("bark_configured")
+        if isinstance(payload.get("bark_configured"), bool)
+        else None
+    )
+
     return HandoffResult(
         id=hid,
         url=str(payload["url"]),
@@ -102,6 +114,7 @@ def handoff(reason: str, timeout: int | float = 900) -> HandoffResult:
         reason=str(payload.get("reason") or reason),
         created=bool(payload.get("created", True)),
         requested_reason=reason,
+        bark_configured=bark_configured,
     )
 
 

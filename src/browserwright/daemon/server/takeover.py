@@ -40,7 +40,7 @@ import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import idna
 import websockets
@@ -60,6 +60,7 @@ from .live_view import (
     LiveViewViewer,
     stale_input_payload,
 )
+from .notify import BarkNotifier, bark_endpoint_status, save_bark_endpoint
 
 from .vault import (
     MISSING_MESSAGE,
@@ -90,7 +91,24 @@ _STATIC_ASSETS: dict[str, str] = {
     "takeover.css": "text/css; charset=utf-8",
     "takeover_geom.js": "application/javascript; charset=utf-8",
     "takeover.js": "application/javascript; charset=utf-8",
+    "settings.js": "application/javascript; charset=utf-8",
 }
+
+_SAFE_BACK_PATH_RE = re.compile(r"^/h/[A-Za-z0-9_-]+$")
+
+
+def _safe_back_href(raw_path: str) -> str:
+    """Extract a safe relative ``from`` path for the Settings back link."""
+    if "?" not in raw_path:
+        return "/"
+    query = raw_path.split("?", 1)[1]
+    vals = parse_qs(query).get("from")
+    if not vals:
+        return "/"
+    candidate = vals[0].strip()
+    if _SAFE_BACK_PATH_RE.match(candidate):
+        return candidate
+    return "/"
 
 _SCHEME_AT_START_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*):")
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
@@ -569,10 +587,38 @@ class TakeoverServer:
                 "disallowed Host header (anti-DNS-rebinding)\n",
             )
 
-        path = (request.path or "/").split("?", 1)[0]
+        raw_path = request.path or "/"
+        path = raw_path.split("?", 1)[0]
 
         if path == "/":
             return self._respond_html(conn, http.HTTPStatus.OK, self._render_index())
+
+        if path == "/settings":
+            back_href = _safe_back_href(raw_path)
+            return self._respond_html(
+                conn,
+                http.HTTPStatus.OK,
+                self._render_settings_page(back_href=back_href),
+            )
+
+        if path == "/settings/ws":
+            try:
+                origin_hdr = (
+                    request.headers.get("Origin")
+                    or request.headers.get("origin")
+                )
+            except (AttributeError, KeyError):
+                origin_hdr = None
+            if not self._origin_allowed(origin_hdr):
+                logger.warning(
+                    "takeover: refusing settings ws upgrade with disallowed Origin %r",
+                    origin_hdr,
+                )
+                return conn.respond(
+                    http.HTTPStatus.FORBIDDEN,
+                    "disallowed Origin header (anti-CSRF)\n",
+                )
+            return None  # allow upgrade -> _handle_ws -> _handle_settings_ws
 
         if path == "/api/handoffs":
             base = self.public_base_url
@@ -710,9 +756,68 @@ class TakeoverServer:
             '<link rel="stylesheet" href="/static/takeover.css">\n'
             "</head><body><div class=\"container\">\n"
             "<header><h1>Pending Handoffs</h1>"
-            f'<span class="badge">{len(pending)}</span></header>\n'
+            '<div class="header-right">'
+            f'<span class="badge">{len(pending)}</span>'
+            '<a class="settings-link" href="/settings" aria-label="Settings" title="Settings">Settings</a>'
+            "</div></header>\n"
             f"{content}\n"
             "</div></body></html>\n"
+        )
+
+    def _render_settings_page(self, *, back_href: str = "/") -> str:
+        status = bark_endpoint_status()
+        back_q = html.escape(back_href, quote=True)
+        back_label = "&larr; Back to handoff" if back_href.startswith("/h/") else "&larr; All handoffs"
+        configured = bool(status["configured"])
+        badge_cls = "badge ok" if configured else "badge pending"
+        badge_text = "configured" if configured else "not configured"
+        masked = html.escape(status["masked"] or "")
+        file_path = html.escape(status["file_path"])
+        env_hidden = "" if status["source"] == "env" else " hidden"
+        masked_hidden = "" if masked else " hidden"
+        return (
+            "<!doctype html>\n"
+            '<html lang="en"><head><meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            "<title>Browserwright Settings</title>\n"
+            '<link rel="stylesheet" href="/static/takeover.css">\n'
+            "</head><body><div class=\"container\" id=\"settings-app\">\n"
+            f'<header><a class="back-link" href="{back_q}">{back_label}</a>'
+            '<div class="header-right">'
+            '<span class="badge">settings</span>'
+            '</div></header>\n'
+            '<div class="card">\n'
+            '<div class="settings-section-head">\n'
+            '<h1>Bark Notifications</h1>\n'
+            f'<span id="bark-status-badge" class="{badge_cls}">{badge_text}</span>\n'
+            '</div>\n'
+            '<p class="settings-desc">'
+            'Send a push notification to your phone whenever a new handoff starts. '
+            f'Saved to <code>{file_path}</code> (mode 0600).'
+            '</p>\n'
+            f'<div id="bark-current" class="settings-current"{masked_hidden}>'
+            'Active endpoint: <code id="bark-masked">'
+            f'{masked}</code>'
+            '</div>\n'
+            f'<div id="bark-env-note" class="settings-env-note"{env_hidden}>'
+            '<code>BARK_ENDPOINT</code> is set in the daemon environment and currently '
+            'takes precedence over the saved file.'
+            '</div>\n'
+            '<form id="bark-form" class="settings-form" novalidate>\n'
+            '<label for="bark-endpoint-input" class="settings-label">Bark push URL</label>\n'
+            '<input id="bark-endpoint-input" class="address-input" type="url" '
+            'inputmode="url" autocomplete="off" autocorrect="off" autocapitalize="off" '
+            'spellcheck="false" placeholder="https://api.day.app/YOUR_DEVICE_KEY">\n'
+            '<div class="settings-actions">\n'
+            '<button type="submit" id="bark-save-btn" class="btn-primary">Save</button>\n'
+            '<button type="button" id="bark-test-btn" class="btn-secondary">Send test push</button>\n'
+            '<button type="button" id="bark-clear-btn" class="btn-secondary">Clear</button>\n'
+            '</div>\n'
+            '</form>\n'
+            '<div id="settings-status" class="status-note" role="status"></div>\n'
+            "</div></div>\n"
+            '<script src="/static/settings.js" defer></script>\n'
+            "</body></html>\n"
         )
 
     def _render_pending_page(self, h: Handoff, *, domain: str, url: str = "") -> str:
@@ -729,13 +834,14 @@ class TakeoverServer:
             '<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">\n'
             f"<title>Handoff — {dom}</title>\n"
             '<link rel="stylesheet" href="/static/takeover.css">\n'
-            "</head><body><div class=\"container\" id=\"handoff-app\" "
+            "</head><body><div class=\"container handoff-container\" id=\"handoff-app\" "
             f'data-handoff-id="{hid_q}" data-state="pending" '
             f'data-expires-at="{h.expires_at:.3f}">\n'
             '<header><a class="back-link" href="/">&larr; All handoffs</a>'
             '<div class="header-right">'
             f'<span id="time-left" class="time-pill">{left} left</span>'
             '<span id="state-badge" class="badge pending">pending</span>'
+            f'<a class="settings-link" href="/settings?from=/h/{hid_q}" aria-label="Settings" title="Settings">Settings</a>'
             '</div></header>\n'
             '<div class="card">\n'
             '<div class="domain-bar">\n'
@@ -751,11 +857,22 @@ class TakeoverServer:
             '<button type="submit" id="address-go" class="btn-go">Go</button>\n'
             '</form>\n'
             '<div id="tab-bar" class="tab-bar" role="tablist" aria-label="Session tabs" hidden></div>\n'
+            '<div id="passkey-banner" class="passkey-banner" role="status" hidden>\n'
+            '<span class="passkey-banner-text">'
+            'Passkey prompts are not visible in remote view (automatic fallback is active). '
+            'If this page stays on passkey verification, click <strong>Try another way</strong> '
+            'to sign in with a password or 2FA.'
+            '</span>\n'
+            '<button type="button" id="passkey-banner-dismiss" class="passkey-banner-dismiss" aria-label="Dismiss">&times;</button>\n'
+            '</div>\n'
             '<div id="live-stage" class="live-stage">\n'
             '<div id="live-viewport" class="live-viewport">\n'
             '<img id="live-frame" class="live-frame" draggable="false" alt="Live browser view" hidden>\n'
             '</div>\n'
+            '<div class="stage-controls">\n'
             '<button type="button" id="zoom-reset" class="zoom-reset" hidden>1&times; Reset</button>\n'
+            '<button type="button" id="fullscreen-btn" class="stage-tool-btn" aria-label="Toggle fullscreen" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>\n'
+            '</div>\n'
             '<button type="button" id="keyboard-btn" class="keyboard-btn" aria-label="Show keyboard">Keyboard</button>\n'
             '<div id="no-frames-hint" class="no-frames-hint" hidden>'
             'No picture from the browser. If this is your own Chrome, unlock the Mac / bring Chrome to the front.'
@@ -766,11 +883,13 @@ class TakeoverServer:
             '<input id="proxy-input" class="proxy-input" type="text" autocomplete="off" '
             'autocorrect="off" autocapitalize="off" spellcheck="false" '
             'aria-hidden="true" tabindex="-1">\n'
+            '<div class="handoff-footer-actions">\n'
             '<div id="action-buttons" class="actions">'
             '<button type="button" data-action="handback">Hand back</button>'
             '<button type="button" data-action="decline">Decline</button>'
             "</div>\n"
             '<button type="button" id="vault-btn" class="btn-secondary">Vault</button>\n'
+            '</div>\n'
             '<div id="status-note" class="status-note"></div>\n'
             "</div></div>\n"
             '<div id="js-dialog-backdrop" class="dialog-backdrop" hidden>\n'
@@ -830,7 +949,10 @@ class TakeoverServer:
             '<link rel="stylesheet" href="/static/takeover.css">\n'
             "</head><body><div class=\"container\">\n"
             '<header><a class="back-link" href="/">&larr; All handoffs</a>'
-            f'<span class="badge ended">{state}</span></header>\n'
+            '<div class="header-right">'
+            f'<span class="badge ended">{state}</span>'
+            '<a class="settings-link" href="/settings" aria-label="Settings" title="Settings">Settings</a>'
+            '</div></header>\n'
             '<div class="card">\n'
             f'<p class="reason">This handoff has ended ({state}).</p>\n'
             f'<div class="meta"><span>Session: {sname}</span>'
@@ -848,7 +970,10 @@ class TakeoverServer:
             '<link rel="stylesheet" href="/static/takeover.css">\n'
             "</head><body><div class=\"container\">\n"
             '<header><a class="back-link" href="/">&larr; All handoffs</a>'
-            '<span class="badge ended">not found</span></header>\n'
+            '<div class="header-right">'
+            '<span class="badge ended">not found</span>'
+            '<a class="settings-link" href="/settings" aria-label="Settings" title="Settings">Settings</a>'
+            '</div></header>\n'
             '<div class="card">\n'
             "<p class=\"reason\">This handoff has ended or does not exist.</p>\n"
             "</div></div></body></html>\n"
@@ -889,8 +1014,117 @@ class TakeoverServer:
             "final": h.final,
         }
 
+    async def _handle_settings_ws(self, conn: ServerConnection) -> None:
+        """WebSocket control channel for ``/settings`` (Bark push config).
+
+        Logs message types only — never logs endpoint URLs or request bodies.
+        """
+        try:
+            await conn.send(json.dumps({
+                "type": "settings",
+                "bark": bark_endpoint_status(),
+            }))
+        except websockets.exceptions.ConnectionClosed:
+            return
+
+        try:
+            async for raw in conn:
+                if isinstance(raw, bytes):
+                    await conn.send(json.dumps({
+                        "type": "error",
+                        "code": "unsupported_binary",
+                        "message": "binary frames are not supported",
+                    }))
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    await conn.send(json.dumps({
+                        "type": "error",
+                        "code": "invalid_json",
+                        "message": "expected JSON object",
+                    }))
+                    continue
+                if not isinstance(msg, dict) or not isinstance(msg.get("type"), str):
+                    await conn.send(json.dumps({
+                        "type": "error",
+                        "code": "invalid_message",
+                        "message": "message must be a JSON object with string type",
+                    }))
+                    continue
+
+                msg_type = msg["type"]
+                # Log type only; never log body (may carry Bark device key).
+                logger.debug("takeover settings ws: recv type=%s", msg_type)
+
+                if msg_type == "get_settings":
+                    await conn.send(json.dumps({
+                        "type": "settings",
+                        "bark": bark_endpoint_status(),
+                    }))
+                elif msg_type == "set_bark_endpoint":
+                    raw_endpoint = msg.get("endpoint")
+                    if not isinstance(raw_endpoint, str):
+                        await conn.send(json.dumps({
+                            "type": "error",
+                            "code": "invalid_endpoint",
+                            "message": "Bark endpoint must be a string",
+                        }))
+                        continue
+                    try:
+                        status = save_bark_endpoint(raw_endpoint)
+                    except ValueError as exc:
+                        await conn.send(json.dumps({
+                            "type": "error",
+                            "code": "invalid_endpoint",
+                            "message": str(exc),
+                        }))
+                        continue
+                    except OSError:
+                        logger.warning("takeover settings: failed to persist Bark endpoint")
+                        await conn.send(json.dumps({
+                            "type": "error",
+                            "code": "save_failed",
+                            "message": "Failed to save Bark endpoint file.",
+                        }))
+                        continue
+                    cleared = not raw_endpoint.strip()
+                    await conn.send(json.dumps({
+                        "type": "settings",
+                        "bark": status,
+                    }))
+                    await conn.send(json.dumps({
+                        "type": "settings_saved",
+                        "message": (
+                            "Bark endpoint cleared."
+                            if cleared
+                            else "Bark endpoint saved."
+                        ),
+                    }))
+                elif msg_type == "test_bark":
+                    notifier = getattr(self._daemon, "notifier", None)
+                    if notifier is None or not hasattr(notifier, "send_test_push"):
+                        notifier = BarkNotifier()
+                    ok, message = await notifier.send_test_push()
+                    await conn.send(json.dumps({
+                        "type": "test_bark_result",
+                        "ok": ok,
+                        "message": message,
+                    }))
+                else:
+                    await conn.send(json.dumps({
+                        "type": "error",
+                        "code": "unknown_type",
+                        "message": f"unknown message type: {msg_type}",
+                    }))
+        except websockets.exceptions.ConnectionClosed:
+            pass
+
     async def _handle_ws(self, conn: ServerConnection) -> None:
         path = (conn.request.path or "/").split("?", 1)[0]
+        if path == "/settings/ws":
+            await self._handle_settings_ws(conn)
+            return
         # /h/<id>/ws
         hid = path[len("/h/"):-len("/ws")].strip("/")
         h = self._registry.get(hid)

@@ -55,8 +55,8 @@ from .upstream import PageChannel
 logger = logging.getLogger("browserwright.daemon.server.takeover")
 
 SCREENCAST_FORMAT = "jpeg"
-SCREENCAST_QUALITY = 60
-SCREENCAST_MAX_WIDTH = 1280
+SCREENCAST_QUALITY = 70
+SCREENCAST_MAX_WIDTH = 1600
 SCREENCAST_MAX_HEIGHT = 1280
 SCREENCAST_EVERY_NTH_FRAME = 1
 TAB_POLL_INTERVAL_S = 0.75
@@ -527,6 +527,10 @@ class HandoffLiveView:
         # the handoff. Changing shown/watcher roles never removes either.
         self._channels: dict[str, PageChannel] = {}
         self._channel_subscriptions: dict[str, Callable[[], None]] = {}
+        # Issue #176: per-channel virtual WebAuthn authenticator ids installed
+        # while a tab is actively screencasted so invisible native passkey
+        # prompts reject immediately and let login flows fall back to password/2FA.
+        self._webauthn_auth_ids: dict[PageChannel, str | None] = {}
         # Open JS dialogs keyed by target: a dialog stays open in its tab even
         # when the user switches the live view away, so switching back must
         # re-show its modal (CDP never re-emits javascriptDialogOpening).
@@ -2122,6 +2126,7 @@ class HandoffLiveView:
             self._last_frame = None
             self._main_frame_id = None
             self._reset_editables_for_target()
+        await self._disable_webauthn_fallback_locked(ch)
         # Retain cleanup ownership if this await is cancelled. Handoff end can
         # still find and close every channel, even an interrupted retirement.
         await ch.close()
@@ -2377,6 +2382,53 @@ class HandoffLiveView:
             )
             self._announce_stream_gap()
 
+    async def _enable_webauthn_fallback_locked(self, ch: PageChannel) -> None:
+        """Suppress invisible native passkey dialogs during remote takeover (#176).
+
+        Installs an unverified virtual CTAP2 authenticator with ``enableUI=False``
+        so ``navigator.credentials.get({publicKey})`` rejects immediately with
+        ``NotAllowedError`` instead of hanging on an invisible OS passkey sheet,
+        allowing sites like Google Sign-In to fall back to password / 2FA.
+        Best-effort: silently skipped if the upstream doesn't support WebAuthn.
+        """
+        if ch in self._webauthn_auth_ids:
+            return
+        try:
+            await ch.send("WebAuthn.enable", {"enableUI": False}, timeout=2.0)
+            self._webauthn_auth_ids[ch] = None
+            res = await ch.send(
+                "WebAuthn.addVirtualAuthenticator",
+                {
+                    "options": {
+                        "protocol": "ctap2",
+                        "transport": "internal",
+                        "hasResidentKey": True,
+                        "hasUserVerification": True,
+                        "isUserVerified": False,
+                        "automaticPresenceSimulation": True,
+                    }
+                },
+                timeout=2.0,
+            )
+            if isinstance(res, dict) and isinstance(res.get("authenticatorId"), str):
+                self._webauthn_auth_ids[ch] = res["authenticatorId"]
+        except Exception:  # noqa: BLE001 - best-effort; never block screencast
+            pass
+
+    async def _disable_webauthn_fallback_locked(self, ch: PageChannel) -> None:
+        if ch not in self._webauthn_auth_ids:
+            return
+        auth_id = self._webauthn_auth_ids.pop(ch, None)
+        if auth_id:
+            with contextlib.suppress(Exception):
+                await ch.send(
+                    "WebAuthn.removeVirtualAuthenticator",
+                    {"authenticatorId": auth_id},
+                    timeout=2.0,
+                )
+        with contextlib.suppress(Exception):
+            await ch.send("WebAuthn.disable", {}, timeout=2.0)
+
     async def _start_screencast_locked(self, ch: PageChannel) -> None:
         with contextlib.suppress(Exception):
             await ch.send("Page.bringToFront", {})
@@ -2391,11 +2443,13 @@ class HandoffLiveView:
             },
         )
         self._set_streaming(True)
+        await self._enable_webauthn_fallback_locked(ch)
         logger.debug("live_view(%s): screencast started", self.handoff_id)
         self._ensure_editables_loop()
         self._editables_wake.set()
 
     async def _stop_screencast_locked(self, ch: PageChannel) -> None:
+        await self._disable_webauthn_fallback_locked(ch)
         if self._streaming:
             self._set_streaming(False)
             with contextlib.suppress(Exception):

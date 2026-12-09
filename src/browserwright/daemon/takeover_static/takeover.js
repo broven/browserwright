@@ -16,6 +16,9 @@
   const viewportEl = document.getElementById("live-viewport");
   const frameImg = document.getElementById("live-frame");
   const zoomResetBtn = document.getElementById("zoom-reset");
+  const fullscreenBtn = document.getElementById("fullscreen-btn");
+  const passkeyBannerEl = document.getElementById("passkey-banner");
+  const passkeyDismissBtn = document.getElementById("passkey-banner-dismiss");
   const noFramesHintEl = document.getElementById("no-frames-hint");
   const loadingEl = document.getElementById("stage-loading");
   const tabBarEl = document.getElementById("tab-bar");
@@ -62,6 +65,8 @@
   let sessionTabs = [];
   let activeDialog = null;
   let zoomState = { scale: 1, tx: 0, ty: 0 };
+  let isFullscreen = false;
+  let dismissedPasskeyUrl = "";
   let currentBlobUrl = null;
   let previousBlobUrl = null;
   let noFramesTimer = null;
@@ -240,6 +245,88 @@
     timerEl.textContent = formatRemaining(left) + " left";
   }
 
+  function isPasskeyChallengeUrl(url) {
+    if (!url || typeof url !== "string") return false;
+    try {
+      const parsed = new URL(url);
+      const path = (parsed.pathname || "").toLowerCase();
+      return (
+        path.indexOf("/challenge/pk") !== -1 ||
+        path.indexOf("/webauthn") !== -1 ||
+        path.indexOf("/passkey") !== -1
+      );
+    } catch (_e) {
+      const lower = url.toLowerCase();
+      return (
+        lower.indexOf("/challenge/pk") !== -1 ||
+        lower.indexOf("/webauthn") !== -1 ||
+        lower.indexOf("/passkey") !== -1
+      );
+    }
+  }
+
+  function updatePasskeyBanner(url) {
+    if (!passkeyBannerEl) return;
+    if (currentState !== "pending" || !isPasskeyChallengeUrl(url)) {
+      passkeyBannerEl.hidden = true;
+      if (!isPasskeyChallengeUrl(url)) {
+        dismissedPasskeyUrl = "";
+      }
+      return;
+    }
+    passkeyBannerEl.hidden = dismissedPasskeyUrl === url;
+  }
+
+  function setFullscreen(active) {
+    if (!stageEl) return;
+    isFullscreen = Boolean(active);
+    stageEl.classList.toggle("is-fullscreen", isFullscreen);
+    document.body.classList.toggle("stage-fullscreen", isFullscreen);
+    if (fullscreenBtn) {
+      fullscreenBtn.textContent = isFullscreen ? "Exit fullscreen" : "Fullscreen";
+      fullscreenBtn.setAttribute("aria-pressed", isFullscreen ? "true" : "false");
+    }
+    if (zoomState.scale > 1.001 && geom) {
+      const rect = stageEl.getBoundingClientRect();
+      applyZoomState(geom.clampPan(zoomState.scale, zoomState.tx, zoomState.ty, rect.width, rect.height));
+    }
+    refreshProxyFocusRing();
+  }
+
+  if (fullscreenBtn) {
+    fullscreenBtn.addEventListener("pointerdown", function (ev) {
+      ev.stopPropagation();
+    });
+    fullscreenBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      setFullscreen(!isFullscreen);
+    });
+  }
+
+  if (passkeyDismissBtn) {
+    passkeyDismissBtn.addEventListener("click", function () {
+      dismissedPasskeyUrl = currentTab.url || (urlEl ? urlEl.textContent : "") || "__dismissed__";
+      if (passkeyBannerEl) passkeyBannerEl.hidden = true;
+    });
+  }
+
+  window.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && isFullscreen) {
+      if ((dialogBackdrop && !dialogBackdrop.hidden) || (vaultBackdrop && !vaultBackdrop.hidden)) {
+        return;
+      }
+      setFullscreen(false);
+    }
+  });
+
+  window.addEventListener("resize", function () {
+    if (stageEl && zoomState.scale > 1.001 && geom) {
+      const rect = stageEl.getBoundingClientRect();
+      applyZoomState(geom.clampPan(zoomState.scale, zoomState.tx, zoomState.ty, rect.width, rect.height));
+    }
+    refreshProxyFocusRing();
+  });
+
   function updateDomainAndUrlDisplay(url) {
     const dom = domainFromUrl(url);
     if (vaultDomain) vaultDomain.textContent = dom;
@@ -253,6 +340,11 @@
     if (addressInput && document.activeElement !== addressInput && url) {
       addressInput.value = url;
     }
+    updatePasskeyBanner(url);
+  }
+
+  if (urlEl && urlEl.textContent) {
+    updatePasskeyBanner(urlEl.textContent);
   }
 
   // The daemon says when the picture stopped without a new tab taking over
@@ -481,6 +573,8 @@
       badgeEl.className = "badge " + (currentState === "pending" ? "pending" : "ended");
     }
     if (currentState !== "pending") {
+      if (isFullscreen) setFullscreen(false);
+      if (passkeyBannerEl) passkeyBannerEl.hidden = true;
       hideNoFramesHint();
       hideDialogModal();
       if (addressInput) addressInput.disabled = true;
@@ -1077,6 +1171,9 @@
     stageEl.addEventListener("pointerdown", function (ev) {
       if (currentState !== "pending") return;
       if (zoomResetBtn && (ev.target === zoomResetBtn || zoomResetBtn.contains(ev.target))) {
+        return;
+      }
+      if (fullscreenBtn && (ev.target === fullscreenBtn || fullscreenBtn.contains(ev.target))) {
         return;
       }
       if (keyboardBtn && (ev.target === keyboardBtn || keyboardBtn.contains(ev.target))) {

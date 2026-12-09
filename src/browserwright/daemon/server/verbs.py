@@ -992,6 +992,9 @@ class SessionVerbsMixin:
         stamp = registry.stamp_for_session(session_id)
         # Ended (or ended and replaced by another handoff) while arming.
         ended_while_arming = stamp["id"] != h.id
+        from .notify import resolve_bark_endpoint
+
+        bark_configured = bool(resolve_bark_endpoint())
         await self._send_to_client(client.client_id, _result_response(req_id, {
             "id": h.id,
             "url": f"{base_url.rstrip('/')}/h/{h.id}",
@@ -1002,6 +1005,7 @@ class SessionVerbsMixin:
             "created": created,
             "gen": stamp["gen"],
             "guard_id": stamp["id"],
+            "bark_configured": bark_configured,
         }))
         if ended_while_arming:
             # An executor adopted from an older daemon ignores `guard_id` and
