@@ -505,11 +505,27 @@ the control surface and the cdp surface.
 
 ### Layer 1 / Layer 2
 Layer 1 = `src/browserwright/daemon/` — the daemon, backends, relay, endpoint.
-Layer 2 = the rest of `src/browserwright/` — the agent CLI, sessions,
-primitives, site skills, memory.
+Layer 2 = the rest of `src/browserwright/` — the agent CLI, stdio **MCP server**,
+sessions, primitives, site skills, memory.
 
 **Trap:** raw CDP belongs to Layer 1. If Layer 2 code is opening a websocket to
 Chrome, it is either a test (mock it) or a mistake (don't).
+
+### MCP server
+The Layer 2 stdio Model Context Protocol surface (`browserwright mcp`,
+ADR-0019). Exposes structured, backend-agnostic browser tools (session
+lifecycle, navigation/interaction, views/tabs, human handoff, `execute`, and
+`search`) over newline-delimited JSON-RPC 2.0 to code-mode hosts and external
+behavior-tree engines.
+
+**Trap:** the MCP server is **stateless with respect to session lifetime**.
+Every session-scoped browser tool takes an explicit `session_id` (`search`
+mirrors `browserwright search`, ADR-0015, accepting an optional `session_id`
+or managing its own throwaway session), and exiting the MCP process never ends
+any session — teardown belongs to `session_end` or daemon idle pruning so
+suspend/resume callers can reconnect to the same tab group across processes.
+It also exposes only the browser substrate (never `site-skills` or
+`memory.md`, and never a host-side tool-search wrapper).
 
 ### handoff
 A daemon-tracked pause of one session's mutating browser calls while a human

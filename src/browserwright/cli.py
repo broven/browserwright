@@ -70,6 +70,7 @@ Usage:
   browserwright memory replace --pattern PAT --with 'TEXT' (--site SITE | --global) [--yes]
 
   browserwright version [--json | check]
+  browserwright mcp                      (stdio MCP server, 22 structured browser tools)
   browserwright --print-skill            (alias: print-skill)
 
 Global option (valid before or after any subcommand):
@@ -1653,6 +1654,10 @@ def main(argv: Optional[list[str]] = None) -> None:
         sys.exit(_cmd_recover(rest, session_id=global_session))
     if cmd == "userscript":
         sys.exit(_cmd_userscript(rest, session_id=global_session))
+    if cmd == "mcp":
+        from .mcp import run_stdio_server
+
+        sys.exit(run_stdio_server(rest))
 
     print(f"unknown command: {cmd!r}", file=sys.stderr)
     print(HELP, file=sys.stderr)
