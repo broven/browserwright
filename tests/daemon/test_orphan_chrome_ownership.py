@@ -15,8 +15,11 @@ from browserwright.daemon.config import Config
 from browserwright.daemon.server import listener as listener_mod
 from browserwright.daemon.server.upstream import (
     OWNED_PROFILE_PREFIX,
-    PROFILE_OWNER_LOCK,
     CdpUpstream,
+    acquire_profile_owner_lock,
+    profile_owner_lock_path,
+    release_profile_owner_lock,
+    try_claim_orphan_profile_lock,
 )
 
 
@@ -76,7 +79,7 @@ def test_orphan_sweep_spares_live_daemon_profile_and_reaps_after_sigkill(
         time.sleep(0.05)
         assert fake_chrome.poll() is None, "sweep killed another live daemon's Chrome"
         assert profile_dir.is_dir(), "sweep deleted another live daemon's profile dir"
-        assert (profile_dir / PROFILE_OWNER_LOCK).is_file()
+        assert profile_owner_lock_path(profile_dir).is_file()
 
         # Simulate daemon crash (SIGKILL): kernel releases the flock atomically,
         # while the orphan Chrome remains running.
@@ -90,11 +93,55 @@ def test_orphan_sweep_spares_live_daemon_profile_and_reaps_after_sigkill(
         fake_chrome.wait(timeout=5)
         assert not _pid_alive(fake_chrome.pid)
         assert not profile_dir.exists()
+        # The stable lock file lives outside the deleted profile dir so future
+        # launchers and sweepers always share the same inode.
+        assert profile_owner_lock_path(profile_dir).is_file()
     finally:
         for proc in (fake_chrome, holder):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+def test_lock_inode_survives_sweep_interleaving_between_open_and_flock(
+    tmp_path, monkeypatch
+):
+    """Regression (#162 review): if launcher opens the lock file before a
+    concurrent sweeper rmtrees the profile dir, the launcher's subsequent flock
+    still guards the exact same inode so a later sweeper cannot claim it.
+    """
+    cache_root = tmp_path / "shared-cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_root))
+    profile_dir = cache_root / "browserwright-daemon" / "profiles" / f"{OWNED_PROFILE_PREFIX}1"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    lock_path = profile_owner_lock_path(profile_dir)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # Launcher opens the lock path BEFORE sweeper runs.
+    preopened_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    holder = None
+    try:
+        # Sweeper claims the profile, removes profile_dir, and releases lock.
+        listener_mod._cleanup_orphan_cdp_chrome()
+        assert not profile_dir.exists()
+
+        # The pre-opened FD still refers to the live lock file's inode!
+        assert os.fstat(preopened_fd).st_ino == os.stat(lock_path).st_ino
+
+        # Now launcher acquires the lock in a child process and recreates the
+        # profile dir (as Chrome does on launch).
+        holder = _spawn_lock_holder(profile_dir)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+
+        # A subsequent sweeper MUST see the lock held on the same inode.
+        claimed, fd = try_claim_orphan_profile_lock(profile_dir)
+        assert claimed is False and fd is None
+        assert acquire_profile_owner_lock(profile_dir, session_id="1") is None
+    finally:
+        release_profile_owner_lock(preopened_fd)
+        if holder is not None and holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=5)
 
 
 @pytest.mark.asyncio

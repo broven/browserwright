@@ -195,6 +195,27 @@ def test_session_new_no_human_input_extension_and_mcp_parity(
     assert reg.get(outcome_fast.structured["session_id"])["human_input"] is False
 
 
+@pytest.mark.parametrize("bad_args", [
+    ["--no-human-input=garbage"],
+    ["--no-human-input", "garbage"],
+    ["--no-human-input=false"],
+    ["--no-human-input", "false"],
+    ["--json=garbage"],
+    ["--json", "false"],
+])
+def test_session_new_rejects_invalid_values_for_boolean_flags_without_writing_ledger(
+    isolated_ledger, capsys, bad_args
+):
+    rc = _run_cli([
+        "session", "new", "--backend=cdp", "--create", "--name=bad-flag",
+        *bad_args,
+    ])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "boolean flag" in captured.err
+    assert reg.list_all() == []
+
+
 def test_print_skill_states_agent_positioning_and_no_human_input(capsys):
     rc = _run_cli(["--print-skill"])
     assert rc == 0

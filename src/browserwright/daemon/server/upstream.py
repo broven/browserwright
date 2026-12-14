@@ -221,11 +221,22 @@ class Upstream(Protocol):
 OWNED_PROFILE_PREFIX = "bs-s"
 
 #: Non-inheritable flock file held by the daemon that launched a create-owned
-#: Chrome profile. Because the kernel releases flocks atomically on process
+#: Chrome profile. Stored in a sibling ``.locks/`` directory outside the
+#: profile directory itself — never unlinked by ``rmtree(profile_dir)`` — so
+#: concurrent launchers and orphan sweepers always contend on the exact same
+#: inode (issue #162). Because the kernel releases flocks atomically on process
 #: death (even SIGKILL), another daemon starting up against a shared
 #: ``XDG_CACHE_HOME`` can prove whether a ``bs-s*`` profile is still owned by a
-#: live peer before sweeping it (issue #162).
-PROFILE_OWNER_LOCK = ".bw-owner.lock"
+#: live peer before sweeping it.
+PROFILE_LOCKS_DIR = ".locks"
+
+
+def profile_owner_lock_path(profile_dir: Any) -> Any:
+    """Stable, never-deleted lock file path for ``profile_dir``."""
+    from pathlib import Path as _Path
+
+    pdir = _Path(profile_dir)
+    return pdir.parent / PROFILE_LOCKS_DIR / f"{pdir.name}.lock"
 
 
 def _try_flock_nb(fd: int) -> bool:
@@ -240,25 +251,46 @@ def _try_flock_nb(fd: int) -> bool:
         return False
 
 
+def _open_and_lock_profile(profile_dir: Any) -> int | None:
+    """Open the stable lock file for ``profile_dir`` and take a non-blocking
+    exclusive flock, verifying the locked fd still matches the path's inode.
+    """
+    lock_path = profile_owner_lock_path(profile_dir)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(3):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            return None
+        if not _try_flock_nb(fd):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            return None
+        # Defense-in-depth: confirm nobody unlinked/replaced the lock file
+        # between open() and flock().
+        try:
+            fd_stat = os.fstat(fd)
+            path_stat = os.stat(lock_path)
+            if fd_stat.st_ino == path_stat.st_ino and fd_stat.st_dev == path_stat.st_dev:
+                return fd
+        except OSError:
+            pass
+        release_profile_owner_lock(fd)
+    return None
+
+
 def acquire_profile_owner_lock(
     profile_dir: Any,
     *,
     session_id: str | None = None,
 ) -> int | None:
-    """Acquire an exclusive non-blocking owner lock inside ``profile_dir``.
+    """Acquire an exclusive non-blocking owner lock for ``profile_dir``.
 
     Returns the open, non-inheritable file descriptor on success, or ``None``
     when another live daemon already holds the lock.
     """
-    from pathlib import Path as _Path
-
-    pdir = _Path(profile_dir)
-    pdir.mkdir(parents=True, exist_ok=True)
-    lock_path = pdir / PROFILE_OWNER_LOCK
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    if not _try_flock_nb(fd):
-        with contextlib.suppress(OSError):
-            os.close(fd)
+    fd = _open_and_lock_profile(profile_dir)
+    if fd is None:
         return None
     # Record diagnostic ownership metadata (never authoritative — the kernel
     # flock is the sole liveness authority).
@@ -292,17 +324,8 @@ def try_claim_orphan_profile_lock(profile_dir: Any) -> tuple[bool, int | None]:
     release ``fd`` via :func:`release_profile_owner_lock` after sweeping), or
     ``(False, None)`` when a live daemon holds its owner lock.
     """
-    from pathlib import Path as _Path
-
-    pdir = _Path(profile_dir)
-    lock_path = pdir / PROFILE_OWNER_LOCK
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        return False, None
-    if not _try_flock_nb(fd):
-        with contextlib.suppress(OSError):
-            os.close(fd)
+    fd = _open_and_lock_profile(profile_dir)
+    if fd is None:
         return False, None
     return True, fd
 

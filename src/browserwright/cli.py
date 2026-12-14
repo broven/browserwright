@@ -1146,8 +1146,18 @@ def _cmd_session(args: list[str], *, session_id: Optional[str] = None) -> int:
                   "this session only.",
                   file=sys.stderr)
             return 1
-        human_input = not bool(kw.get("no-human-input"))
-        json_out = bool(kw.get("json") or kw.get("output") == "json")
+        raw_no_human = kw.get("no-human-input")
+        if raw_no_human is not None and raw_no_human is not True:
+            print("usage error: --no-human-input is a boolean flag and takes no value",
+                  file=sys.stderr)
+            return 1
+        raw_json = kw.get("json")
+        if raw_json is not None and raw_json is not True:
+            print("usage error: --json is a boolean flag and takes no value",
+                  file=sys.stderr)
+            return 1
+        human_input = raw_no_human is not True
+        json_out = raw_json is True or kw.get("output") == "json"
         try:
             made = session_create.new(
                 backend=backend, create=bool(kw.get("create")),
