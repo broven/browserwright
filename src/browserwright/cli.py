@@ -35,7 +35,7 @@ Usage:
                          call running out of its own timeout= exits 8
                          (OperationTimeout) when the code does not catch it.
 
-  browserwright session new --backend=<extension|cdp> --name=SESSION_LABEL [--reuse] [--create | --attach=PORT]
+  browserwright session new --backend=<extension|cdp> --name=SESSION_LABEL [--reuse] [--create | --attach=PORT] [--no-human-input] [--json]
   browserwright recover --session=<id>          (the one recovery verb: exit 0 healthy, 4 needs-human)
   browserwright session reset <id>
   browserwright session end <id>          (also `session end --session=<id>`)
@@ -1134,30 +1134,56 @@ def _cmd_session(args: list[str], *, session_id: Optional[str] = None) -> int:
                       file=sys.stderr)
                 return 1
             print("usage: browserwright session new --backend=<extension|cdp> "
-                  "--name=SESSION_LABEL [--reuse] [--create | --attach=<port|url>]",
+                  "--name=SESSION_LABEL [--reuse] [--create | --attach=<port|url>] "
+                  "[--no-human-input] [--json]",
                   file=sys.stderr)
             print("--name is a short task-specific session label. Extension sessions "
                   "use it as the Chrome tab group title; cdp sessions use it only to "
                   "label the browser session. --create launches an isolated browser "
                   "we own; --attach borrows one we don't — a local port (9222) or a "
-                  "CDP URL (ws://…, or https://… for a cloud/anti-detect browser).",
+                  "CDP URL (ws://…, or https://… for a cloud/anti-detect browser). "
+                  "--no-human-input disables simulated pointer/keyboard delays for "
+                  "this session only.",
                   file=sys.stderr)
             return 1
+        raw_no_human = kw.get("no-human-input")
+        if raw_no_human is not None and raw_no_human is not True:
+            print("usage error: --no-human-input is a boolean flag and takes no value",
+                  file=sys.stderr)
+            return 1
+        raw_json = kw.get("json")
+        if raw_json is not None and raw_json is not True:
+            print("usage error: --json is a boolean flag and takes no value",
+                  file=sys.stderr)
+            return 1
+        human_input = raw_no_human is not True
+        json_out = raw_json is True or kw.get("output") == "json"
         try:
             made = session_create.new(
                 backend=backend, create=bool(kw.get("create")),
                 attach=kw.get("attach"), name=kw.get("name"),
                 reuse=bool(kw.get("reuse")),
+                human_input=human_input,
             )
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 1
         sid = made.id
+        if json_out:
+            name_str = str(kw.get("name") or "").strip()
+            print(json.dumps(
+                session_create.new_session_payload(
+                    made, backend=backend, name=name_str),
+                sort_keys=True,
+            ))
+            return 0
+        suffix = "" if made.human_input else " (human_input=off)"
         if made.reused:
             print(f"OK: reusing session {sid} (--reuse matched an existing "
-                  f"{backend} session named {kw.get('name')!r})", file=sys.stderr)
+                  f"{backend} session named {kw.get('name')!r}){suffix}",
+                  file=sys.stderr)
         else:
-            print(f"OK: session {sid} created", file=sys.stderr)
+            print(f"OK: session {sid} created{suffix}", file=sys.stderr)
         if not made.daemon.up:
             print(f"warning: the daemon is not answering yet — "
                   f"{made.daemon.detail}; `browserwright doctor` says why",

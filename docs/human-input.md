@@ -126,6 +126,11 @@ character.
 
 ## Opt-outs
 
+- Per session: `browserwright session new ... --no-human-input` (or MCP
+  `session_new` with `human_input: false`). Stored on that session's ledger
+  record and applied only to that session's executor, without restarting the
+  daemon or affecting sibling sessions. Inside a `--no-human-input` session,
+  an individual call can still pass `human=True` unless disabled globally.
 - Per call: `locator.click(..., human=False)`, `locator.fill(..., human=False)`,
   and the same keyword on `page.click`/`page.fill`/`frame.click`/`frame.fill`.
   These run exactly the native Playwright behavior.

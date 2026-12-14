@@ -220,6 +220,115 @@ class Upstream(Protocol):
 #: never disagree about which profiles are ours.
 OWNED_PROFILE_PREFIX = "bs-s"
 
+#: Non-inheritable flock file held by the daemon that launched a create-owned
+#: Chrome profile. Stored in a sibling ``.locks/`` directory outside the
+#: profile directory itself — never unlinked by ``rmtree(profile_dir)`` — so
+#: concurrent launchers and orphan sweepers always contend on the exact same
+#: inode (issue #162). Because the kernel releases flocks atomically on process
+#: death (even SIGKILL), another daemon starting up against a shared
+#: ``XDG_CACHE_HOME`` can prove whether a ``bs-s*`` profile is still owned by a
+#: live peer before sweeping it.
+PROFILE_LOCKS_DIR = ".locks"
+
+
+def profile_owner_lock_path(profile_dir: Any) -> Any:
+    """Stable, never-deleted lock file path for ``profile_dir``."""
+    from pathlib import Path as _Path
+
+    pdir = _Path(profile_dir)
+    return pdir.parent / PROFILE_LOCKS_DIR / f"{pdir.name}.lock"
+
+
+def _try_flock_nb(fd: int) -> bool:
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - POSIX only
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except (BlockingIOError, OSError):
+        return False
+
+
+def _open_and_lock_profile(profile_dir: Any) -> int | None:
+    """Open the stable lock file for ``profile_dir`` and take a non-blocking
+    exclusive flock, verifying the locked fd still matches the path's inode.
+    """
+    lock_path = profile_owner_lock_path(profile_dir)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(3):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            return None
+        if not _try_flock_nb(fd):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            return None
+        # Defense-in-depth: confirm nobody unlinked/replaced the lock file
+        # between open() and flock().
+        try:
+            fd_stat = os.fstat(fd)
+            path_stat = os.stat(lock_path)
+            if fd_stat.st_ino == path_stat.st_ino and fd_stat.st_dev == path_stat.st_dev:
+                return fd
+        except OSError:
+            pass
+        release_profile_owner_lock(fd)
+    return None
+
+
+def acquire_profile_owner_lock(
+    profile_dir: Any,
+    *,
+    session_id: str | None = None,
+) -> int | None:
+    """Acquire an exclusive non-blocking owner lock for ``profile_dir``.
+
+    Returns the open, non-inheritable file descriptor on success, or ``None``
+    when another live daemon already holds the lock.
+    """
+    fd = _open_and_lock_profile(profile_dir)
+    if fd is None:
+        return None
+    # Record diagnostic ownership metadata (never authoritative — the kernel
+    # flock is the sole liveness authority).
+    meta = json.dumps({
+        "pid": os.getpid(),
+        "session": session_id,
+        "bs_home": os.environ.get("BS_HOME", ""),
+    }) + "\n"
+    with contextlib.suppress(OSError):
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, meta.encode("utf-8"))
+    return fd
+
+
+def release_profile_owner_lock(fd: int | None) -> None:
+    """Release and close an owner lock acquired by :func:`acquire_profile_owner_lock`."""
+    if fd is None:
+        return
+    with contextlib.suppress(Exception):
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def try_claim_orphan_profile_lock(profile_dir: Any) -> tuple[bool, int | None]:
+    """Try to claim a ``bs-s*`` profile directory for orphan cleanup.
+
+    Returns ``(True, fd)`` when no live daemon owns the directory (caller MUST
+    release ``fd`` via :func:`release_profile_owner_lock` after sweeping), or
+    ``(False, None)`` when a live daemon holds its owner lock.
+    """
+    fd = _open_and_lock_profile(profile_dir)
+    if fd is None:
+        return False, None
+    return True, fd
+
 # 30s upstream heartbeat — spec §10 open question "Browser.getVersion 心跳频率"
 # resolved to 30s.
 HEARTBEAT_INTERVAL = 30.0
@@ -290,6 +399,7 @@ class CdpUpstream:
         self.owns_browser = owns_browser
         self._browser_pid: int | None = None
         self._browser_profile_dir: str | None = None
+        self._profile_lock_fd: int | None = None
         self._recovery: Any | None = None
         # Daemon-owned flatten CDP page channels (e.g. takeover live view),
         # keyed by their own flatten sessionId so _reader_loop routes their
@@ -497,13 +607,17 @@ class CdpUpstream:
                 raise ValueError("raw-CDP upstream requires a websocket URL")
             from ..resolver import resolve
 
+            launched_ws_url: str | None = None
             if self.owns_browser and self.session_id is not None:
-                await self._launch_browser()
-            try:
-                ws_url = (await resolve(self._cfg)).ws_url
-            except Exception as e:
-                logger.warning("upstream resolve failed: %s", e)
-                raise
+                launched_ws_url = await self._launch_browser()
+            if launched_ws_url:
+                ws_url = launched_ws_url
+            else:
+                try:
+                    ws_url = (await resolve(self._cfg)).ws_url
+                except Exception as e:
+                    logger.warning("upstream resolve failed: %s", e)
+                    raise
             if timeout is None:
                 timeout = self._cfg.timeout
         if timeout is None:
@@ -568,12 +682,16 @@ class CdpUpstream:
                     await asyncio.shield(self.close(reason="open_aborted"))
                 raise
 
-    async def _launch_browser(self) -> None:
+    async def _launch_browser(self) -> str | None:
         """Launch the Chrome a ``--create`` session owns: a dedicated process
         on its own port with profile ``bs-s{id}``.
 
         Idempotent: once launched (pid set) this no-ops, so a reconnect never
         spawns a second Chrome while the first is still ours.
+
+        Returns the ws URL from ``launch_chrome`` when newly launched so
+        :meth:`open` can skip a redundant ``/json/version`` round-trip, or
+        ``None`` on warm reconnect (or test doubles omitting ``ws_url``).
 
         Port selection: reuse the port the ledger pinned into the Config, else
         allocate a free one and pin it back onto ``self._cfg`` so the resolve
@@ -584,8 +702,10 @@ class CdpUpstream:
         surfaces to the client as an ordinary upstream-open failure.
         """
         if self._browser_pid is not None:
-            return  # already launched (warm reconnect)
+            return None  # already launched (warm reconnect)
+        import hashlib as _hashlib
         from ..launch_chrome import launch_chrome as _launch_chrome
+        from ..platforms import cache_dir as _cache_dir
 
         cfg = self._cfg
         port = cfg.backends.cdp.port
@@ -606,14 +726,36 @@ class CdpUpstream:
                 ),
             )
 
+        profiles_root = _cache_dir() / "profiles"
         profile = f"{OWNED_PROFILE_PREFIX}{self.session_id}"
+        lock_fd = acquire_profile_owner_lock(
+            profiles_root / profile, session_id=self.session_id)
+        if lock_fd is None:
+            # Another live daemon sharing XDG_CACHE_HOME already owns
+            # `bs-s{id}` (e.g. two isolated BS_HOMEs both allocated session 1).
+            # Scope to a unique suffix still under OWNED_PROFILE_PREFIX so the
+            # two browsers never collide on the same profile dir (#162).
+            seed = f"{os.environ.get('BS_HOME', '')}:{os.getpid()}:{port}".encode()
+            suffix = _hashlib.sha256(seed).hexdigest()[:8]
+            base = f"{OWNED_PROFILE_PREFIX}{self.session_id}"[:55]
+            profile = f"{base}-{suffix}"
+            lock_fd = acquire_profile_owner_lock(
+                profiles_root / profile, session_id=self.session_id)
+
         logger.info("launching cdp Chrome for session %s on port %d (profile %s)",
                     self.session_id, port, profile)
-        out = await _launch_chrome(cfg, profile=profile, persistent=True,
-                                   port=port, timeout=max(cfg.timeout, 30.0))
+        try:
+            out = await _launch_chrome(cfg, profile=profile, persistent=True,
+                                       port=port, timeout=max(cfg.timeout, 30.0))
+        except BaseException:
+            release_profile_owner_lock(lock_fd)
+            raise
+        self._profile_lock_fd = lock_fd
         extras = out.get("extras") or {}
         self._browser_pid = extras.get("pid")
         self._browser_profile_dir = extras.get("profile_path")
+        ws_url = out.get("ws_url")
+        return ws_url if isinstance(ws_url, str) and ws_url else None
 
     def _kill_browser(self) -> bool:
         """SIGTERM the Chrome this adapter launched (best-effort; it may
@@ -625,6 +767,9 @@ class CdpUpstream:
         always the case for an attach-owned adapter."""
         pid = self._browser_pid
         if pid is None:
+            if self._profile_lock_fd is not None:
+                release_profile_owner_lock(self._profile_lock_fd)
+                self._profile_lock_fd = None
             return True
         import signal as _signal
         try:
@@ -640,6 +785,10 @@ class CdpUpstream:
         except (PermissionError, OSError) as e:
             logger.warning("could not terminate cdp Chrome pid %s: %r", pid, e)
             return False
+        finally:
+            if self._browser_pid is None and self._profile_lock_fd is not None:
+                release_profile_owner_lock(self._profile_lock_fd)
+                self._profile_lock_fd = None
 
     async def send_text(self, frame: str) -> None:
         """Forward a downstream frame to upstream verbatim."""

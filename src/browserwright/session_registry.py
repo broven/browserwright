@@ -63,7 +63,8 @@ def _locked() -> Iterator[dict]:
 
 
 def allocate(*, backend: str, owner: str,
-             workspace: Optional[object] = None, name: Optional[str] = None) -> str:
+             workspace: Optional[object] = None, name: Optional[str] = None,
+             human_input: bool = True) -> str:
     now = time.time()
     with _locked() as data:
         sid = str(data["next_id"])
@@ -71,10 +72,23 @@ def allocate(*, backend: str, owner: str,
         record = {
             "id": sid, "backend": backend,
             "workspace": workspace, "owner": owner, "name": name,
+            "human_input": bool(human_input),
             "created_at": now, "last_seen": now,
         }
         data["sessions"][sid] = record
         return sid
+
+
+def human_input_enabled(record: Optional[dict]) -> bool:
+    """Whether simulated human-like input defaults are enabled for ``record``.
+
+    Legacy records created before per-session ``human_input`` existed omit the
+    key and default to ``True`` so existing behaviour never changes.
+    """
+    if not isinstance(record, dict):
+        return True
+    value = record.get("human_input", True)
+    return True if value is None else bool(value)
 
 
 def get(session_id: str) -> Optional[dict]:

@@ -561,11 +561,13 @@ class _Worker:
                     self._on_facade_dead()
             if self._connected:
                 return
+        from .. import session_registry as reg
         from ..session import Session, set_session
         from ..session_ctx import resolve_session
 
         # Bind the session from the ledger (same as inline.py's entrypoint).
         rec = resolve_session(self._session_id)
+        self._session_human_input = reg.human_input_enabled(rec)
         set_session(Session(record=rec))
         # Enter the sync_playwright() driver ONCE — on the FIRST cold-start only.
         # On a retry after a failed connect we REUSE the live driver (just re-run
@@ -1593,7 +1595,10 @@ class _Worker:
         from ..repl.screenshot_defaults import install_screenshot_defaults
 
         install_screenshot_defaults(self._context)
-        install_human_input(self._context)
+        install_human_input(
+            self._context,
+            enabled=getattr(self, "_session_human_input", True),
+        )
         # Install outermost so HandoffActive fires before human_input or any
         # Playwright CDP traffic runs.
         install_handoff_guard()

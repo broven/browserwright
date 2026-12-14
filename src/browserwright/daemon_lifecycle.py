@@ -292,13 +292,15 @@ def _wait_until_up(child, ep: DaemonEndpoint, wait: float) -> DaemonVerdict:
     again a fresh resolution falls through to the built-in default — which,
     for an isolated dev daemon, is the machine-global one (ADR-0012)."""
     deadline = time.monotonic() + wait
+    delay = 0.025
     while True:
         last = diagnose(endpoint=ep)
         if last.up or time.monotonic() >= deadline:
             return last
         if child is None or child.poll() is not None:
             return diagnose(endpoint=ep)
-        time.sleep(0.2)
+        time.sleep(delay)
+        delay = min(0.2, delay * 1.5)
 
 
 # ---- the browserwright-daemon adapter --------------------------------------

@@ -63,6 +63,7 @@ class ExecRelayError(Exception):
 async def _dial_executor(sock_path: str) -> tuple:
     deadline = asyncio.get_running_loop().time() + _CONNECT_RETRY_S
     last: OSError | None = None
+    delay = 0.015
     while True:
         try:
             return await asyncio.open_unix_connection(sock_path)
@@ -72,7 +73,8 @@ async def _dial_executor(sock_path: str) -> tuple:
                 raise ExecRelayError(
                     f"could not connect executor socket {sock_path!r}: {e}"
                 ) from last
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(delay)
+            delay = min(0.05, delay * 1.5)
 
 
 async def resolve_executor_sock(daemon, session_id: str) -> str:

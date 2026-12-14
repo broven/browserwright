@@ -5,6 +5,10 @@ Two CLIs work together:
 - `browserwright-daemon` resolves and proxies browser connections. It owns the long-lived daemon, the extension relay, and the Playwright CDP facade.
 - `browserwright` is the agent-facing CLI. Use it for sessions, inline `-s/-e` scripts, reusable tasks, memory, and userscripts.
 
+## Positioning: Agent Interactive Browser Entrypoint
+
+`browserwright` is designed for **AI agents interacting with a browser in real time** (exploring pages, operating real logged-in sessions, ad-hoc verification, and human handoff) — it is **not** a project E2E test framework. For project development and regression E2E test suites, use a dedicated browser test framework such as Playwright directly.
+
 ## Version Discipline
 
 The installed package version is the authority for the CLI, daemon, generated skill document, and extension. Before using the extension backend, run:
@@ -35,6 +39,8 @@ browserwright session end --session=$sid
 ```
 
 Use `--backend=extension` for the user's daily Chrome. Use `--backend=cdp --create` for an isolated Chrome that the daemon owns. Use `--backend=cdp --attach=<port|url>` to bind to a browser someone else owns — a local port, or a `ws://`/`wss://`/`http://` endpoint for an anti-detect, fingerprint or cloud profile. Each attached session opens and owns its own tab (plus any popups and `context.new_page()` tabs it creates) inside the browser's shared default context so sign-ins and cookies stay shared; ending it closes only its own tabs and leaves the browser and other tabs running. Each attached session carries its own endpoint, so one daemon can drive many external browsers at once. A remote endpoint is reached through the proxy in *your* environment when you run `session new` (`http_proxy`/`https_proxy`/`all_proxy`); it is fixed for the session's life. To go direct, open the session with `NO_PROXY=<host>` set (CIDR such as `100.64.0.0/10` works).
+
+Simulated human-like pointer and keyboard input is **enabled by default** on every session. When driving a local dev server or internal admin page where anti-bot input timing is unnecessary, pass `--no-human-input` on `session new` (applies only to that session, no daemon restart needed). Add `--json` on `session new` for structured output (`session_id`, `daemon_url`, `cdp_url`, `human_input`, `reused`).
 
 ## When A Call Fails
 

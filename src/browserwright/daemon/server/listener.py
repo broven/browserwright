@@ -563,6 +563,10 @@ def _cleanup_orphan_cdp_chrome() -> None:
     import shutil as _shutil
     import signal as _signal
     from ..platforms import cache_dir
+    from .upstream import (
+        release_profile_owner_lock,
+        try_claim_orphan_profile_lock,
+    )
 
     profiles_root = cache_dir() / "profiles"
     if not profiles_root.is_dir():
@@ -570,28 +574,51 @@ def _cleanup_orphan_cdp_chrome() -> None:
     for entry in profiles_root.iterdir():
         if not entry.name.startswith(OWNED_PROFILE_PREFIX) or not entry.is_dir():
             continue
-        # Try to identify + kill the Chrome that owns this profile via its
-        # SingletonLock symlink (target == "<hostname>-<pid>").
-        lock = entry / "SingletonLock"
+        # Issue #162: prove no live daemon currently owns this profile dir
+        # before signalling its Chrome or removing it.
+        claimed, lock_fd = try_claim_orphan_profile_lock(entry)
+        if not claimed:
+            logger.debug("orphan-cleanup: skipping profile %s held by another live daemon",
+                         entry.name)
+            continue
         try:
-            target = _os.readlink(lock)
-            pid = int(target.rsplit("-", 1)[-1])
-        except (OSError, ValueError):
-            pid = None
-        if pid is not None:
+            # Try to identify + kill the Chrome that owns this profile via its
+            # SingletonLock symlink (target == "<hostname>-<pid>").
+            lock = entry / "SingletonLock"
             try:
-                _os.kill(pid, _signal.SIGTERM)
-                logger.info("orphan-cleanup: SIGTERM stray cdp Chrome pid %d "
-                            "(profile %s)", pid, entry.name)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-        # Remove the leftover profile dir so the next launch of this session id
-        # starts from a clean, lock-free profile.
-        try:
-            _shutil.rmtree(entry, ignore_errors=True)
-            logger.info("orphan-cleanup: removed stale profile dir %s", entry.name)
-        except OSError as e:
-            logger.debug("orphan-cleanup: could not remove %s: %r", entry, e)
+                target = _os.readlink(lock)
+                pid = int(target.rsplit("-", 1)[-1])
+            except (OSError, ValueError):
+                pid = None
+            if pid is not None:
+                try:
+                    _os.kill(pid, _signal.SIGTERM)
+                    logger.info("orphan-cleanup: SIGTERM stray cdp Chrome pid %d "
+                                "(profile %s)", pid, entry.name)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pid = None
+                if pid is not None:
+                    # Wait briefly for Chrome to exit before removing its
+                    # profile dir so shutdown writeback does not leave behind
+                    # an unremovable non-empty directory.
+                    wait_end = time.monotonic() + 1.0
+                    while time.monotonic() < wait_end:
+                        try:
+                            _os.kill(pid, 0)
+                        except ProcessLookupError:
+                            break
+                        except OSError:
+                            break
+                        time.sleep(0.025)
+            # Remove the leftover profile dir so the next launch of this session id
+            # starts from a clean, lock-free profile.
+            try:
+                _shutil.rmtree(entry, ignore_errors=True)
+                logger.info("orphan-cleanup: removed stale profile dir %s", entry.name)
+            except OSError as e:
+                logger.debug("orphan-cleanup: could not remove %s: %r", entry, e)
+        finally:
+            release_profile_owner_lock(lock_fd)
 
 
 # ---- log wiring ------------------------------------------------------------

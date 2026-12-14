@@ -407,6 +407,7 @@ def handle_session_new(args: dict[str, Any]) -> ToolCallOutcome:
         create = _optional_bool(args, "create", False)
         attach = _optional_str(args, "attach")
         reuse = _optional_bool(args, "reuse", False)
+        human_input = _optional_bool(args, "human_input", True)
         if backend not in ("extension", "cdp"):
             raise ValueError("backend must be 'extension' or 'cdp'")
         made = session_create.new(
@@ -415,6 +416,7 @@ def handle_session_new(args: dict[str, Any]) -> ToolCallOutcome:
             attach=attach,
             name=name,
             reuse=reuse,
+            human_input=human_input,
         )
     except Exception as exc:  # noqa: BLE001
         return _error_from_exception(exc)
@@ -423,6 +425,7 @@ def handle_session_new(args: dict[str, Any]) -> ToolCallOutcome:
         "session_id": made.id,
         "backend": backend,
         "name": name,
+        "human_input": made.human_input,
         "reused": made.reused,
         "daemon_up": made.daemon.up,
         "daemon_detail": made.daemon.detail,

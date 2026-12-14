@@ -295,43 +295,54 @@ async def _wait_for_chrome_ready(
     child_exited_at: float | None = None
     child_exit_code: int | None = None
 
-    while time.monotonic() < deadline:
-        # Note when the child died (could be benign fork-exec hand-off OR a
-        # real failure like SingletonLock). Keep polling either way.
-        if proc.poll() is not None and child_exited_at is None:
-            child_exited_at = time.monotonic()
-            child_exit_code = proc.returncode
+    import contextlib as _contextlib
 
-        # Primary: DevToolsActivePort.
-        try:
-            lines = active_file.read_text().splitlines()
-            if len(lines) >= 2 and lines[0].strip() and lines[1].strip():
-                return lines[0].strip(), lines[1].strip()
-        except (FileNotFoundError, OSError):
-            pass
+    poll_delay = 0.02
+    async with _contextlib.AsyncExitStack() as stack:
+        http_client: httpx.AsyncClient | None = (
+            await stack.enter_async_context(
+                httpx.AsyncClient(timeout=0.5, trust_env=False)
+            )
+            if fallback_url is not None
+            else None
+        )
+        while time.monotonic() < deadline:
+            # Note when the child died (could be benign fork-exec hand-off OR a
+            # real failure like SingletonLock). Keep polling either way.
+            if proc.poll() is not None and child_exited_at is None:
+                child_exited_at = time.monotonic()
+                child_exit_code = proc.returncode
 
-        # Secondary: /json/version on the known port. We only try this when
-        # --port was explicit — with --port 0 we don't know what port Chrome
-        # picked, so DevToolsActivePort is our only option.
-        if fallback_url is not None:
+            # Primary: DevToolsActivePort.
             try:
-                async with httpx.AsyncClient(timeout=0.5, trust_env=False) as client:
-                    resp = await client.get(fallback_url)
-                if resp.status_code == 200:
-                    body = resp.json()
-                    ws_url_full = body.get("webSocketDebuggerUrl") if isinstance(body, dict) else None
-                    if isinstance(ws_url_full, str) and ws_url_full:
-                        # ws_url_full is `ws://127.0.0.1:N/devtools/browser/UUID`
-                        # — split into port + path for the caller's URL builder.
-                        from urllib.parse import urlparse
-                        parsed = urlparse(ws_url_full)
-                        port_str = str(parsed.port or requested_port)
-                        ws_path = parsed.path
-                        return port_str, ws_path
-            except (httpx.HTTPError, OSError) as e:
-                last_http_err = f"{type(e).__name__}: {e}"
+                lines = active_file.read_text().splitlines()
+                if len(lines) >= 2 and lines[0].strip() and lines[1].strip():
+                    return lines[0].strip(), lines[1].strip()
+            except (FileNotFoundError, OSError):
+                pass
 
-        await asyncio.sleep(0.1)
+            # Secondary: /json/version on the known port. We only try this when
+            # --port was explicit — with --port 0 we don't know what port Chrome
+            # picked, so DevToolsActivePort is our only option.
+            if http_client is not None and fallback_url is not None:
+                try:
+                    resp = await http_client.get(fallback_url)
+                    if resp.status_code == 200:
+                        body = resp.json()
+                        ws_url_full = body.get("webSocketDebuggerUrl") if isinstance(body, dict) else None
+                        if isinstance(ws_url_full, str) and ws_url_full:
+                            # ws_url_full is `ws://127.0.0.1:N/devtools/browser/UUID`
+                            # — split into port + path for the caller's URL builder.
+                            from urllib.parse import urlparse
+                            parsed = urlparse(ws_url_full)
+                            port_str = str(parsed.port or requested_port)
+                            ws_path = parsed.path
+                            return port_str, ws_path
+                except (httpx.HTTPError, OSError) as e:
+                    last_http_err = f"{type(e).__name__}: {e}"
+
+            await asyncio.sleep(poll_delay)
+            poll_delay = min(0.1, poll_delay * 1.5)
 
     # Timed out. Distinguish two failure modes for the error message:
     #   (a) child exited AND nothing answered → likely SingletonLock or

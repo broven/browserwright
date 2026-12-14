@@ -253,10 +253,13 @@ def _recovery_is_reusable(row: dict) -> bool:
 
 
 def find_reusable(*, backend: str, name: str,
-                  owner: Optional[str] = None) -> Optional[dict]:
+                  owner: Optional[str] = None,
+                  human_input: Optional[bool] = None) -> Optional[dict]:
     """The most recent ledger session with this ``backend`` and ``name``
     (and, when given, ``owner`` — so a cdp ``--attach`` request never gets
-    back a ``--create`` session of the same name, or vice versa).
+    back a ``--create`` session of the same name, or vice versa — and
+    ``human_input`` so ``--reuse --no-human-input`` never silently returns a
+    human-input session).
 
     ``session new --reuse`` (ADR-0013 rule 4) hands an agent back a healthy or
     daemon-recoverable session instead of a second one.  Legacy rows without a
@@ -267,6 +270,7 @@ def find_reusable(*, backend: str, name: str,
         r for r in reg.list_all()
         if r.get("backend") == backend and r.get("name") == name
         and (owner is None or r.get("owner") == owner)
+        and (human_input is None or reg.human_input_enabled(r) == human_input)
         and _recovery_is_reusable(r)
     ]
     return matches[-1] if matches else None
@@ -275,20 +279,45 @@ def find_reusable(*, backend: str, name: str,
 @dataclass(frozen=True)
 class NewSession:
     """What :func:`new` did: the session id, whether ``--reuse`` handed back
-    an existing one, and the daemon verdict after :func:`daemon_lifecycle.ensure`."""
+    an existing one, the daemon verdict after :func:`daemon_lifecycle.ensure`,
+    and whether simulated human input is enabled for this session."""
 
     id: str
     reused: bool
     daemon: lifecycle.DaemonVerdict
+    human_input: bool = True
+
+
+def new_session_payload(made: NewSession, *, backend: str, name: str) -> dict:
+    """Structured JSON payload for ``browserwright session new --json``.
+
+    Exposes the daemon's own session-scoped ``/cdp`` URL (never raw external
+    attach credentials).
+    """
+    from .repl.playwright_handle import _session_scoped_ws_url
+
+    ep = made.daemon.endpoint
+    return {
+        "session_id": made.id,
+        "backend": backend,
+        "name": name,
+        "human_input": made.human_input,
+        "reused": made.reused,
+        "daemon_up": made.daemon.up,
+        "daemon_detail": made.daemon.detail,
+        "daemon_url": ep.url,
+        "cdp_url": _session_scoped_ws_url(ep.ws("/cdp"), made.id),
+    }
 
 
 def new(*, backend: str, create: bool = False, attach: Optional[object] = None,
-        name: Optional[str] = None, reuse: bool = False) -> NewSession:
+        name: Optional[str] = None, reuse: bool = False,
+        human_input: bool = True) -> NewSession:
     """Register a session (or, with ``reuse``, find one) and ensure the daemon.
 
-    With ``reuse`` and an existing session of the same backend and name, no
-    new row is allocated: the existing id comes back with ``reused=True``, so
-    the CLI can say so.
+    With ``reuse`` and an existing session of the same backend, name, owner, and
+    ``human_input`` setting, no new row is allocated: the existing id comes
+    back with ``reused=True``, so the CLI can say so.
 
     - ``extension`` → an *attach* session sharing the one global daemon's
       relay-backed upstream; the tab group is created lazily on first use, so
@@ -313,6 +342,7 @@ def new(*, backend: str, create: bool = False, attach: Optional[object] = None,
             "tab group title; for CDP sessions it labels the isolated browser "
             "session. It need not be unique."
         )
+    human_input = bool(human_input)
     # #38: a ledger carrying retired-backend rows would list them forever.
     # Sweeping here means the first thing a user does after upgrading clears
     # them, not only a daemon restart.
@@ -321,15 +351,23 @@ def new(*, backend: str, create: bool = False, attach: Optional[object] = None,
         owner = None
         if backend == "cdp":
             owner = "create" if create else ("attach" if attach is not None else None)
-        existing = find_reusable(backend=backend, name=name, owner=owner)
+        existing = find_reusable(
+            backend=backend, name=name, owner=owner, human_input=human_input)
         if existing is not None:
             sid = str(existing["id"])
             reg.touch(sid)
-            return NewSession(sid, True, lifecycle.ensure("session new"))
+            return NewSession(
+                sid, True, lifecycle.ensure("session new"),
+                human_input=reg.human_input_enabled(existing),
+            )
     if backend == "extension":
         sid = reg.allocate(backend="extension",
-                           owner="attach", name=name)
-        return NewSession(sid, False, lifecycle.ensure("session new"))
+                           owner="attach", name=name,
+                           human_input=human_input)
+        return NewSession(
+            sid, False, lifecycle.ensure("session new"),
+            human_input=human_input,
+        )
     if backend == "cdp":
         if create and attach is not None:
             raise ValueError(
@@ -357,8 +395,12 @@ def new(*, backend: str, create: bool = False, attach: Optional[object] = None,
                 if proxy is not None:
                     workspace["proxy"] = proxy
         sid = reg.allocate(backend="cdp", owner=owner,
-                           name=name, workspace=workspace)
-        return NewSession(sid, False, lifecycle.ensure("session new"))
+                           name=name, workspace=workspace,
+                           human_input=human_input)
+        return NewSession(
+            sid, False, lifecycle.ensure("session new"),
+            human_input=human_input,
+        )
     raise ValueError(_unknown_backend_message(backend))
 
 

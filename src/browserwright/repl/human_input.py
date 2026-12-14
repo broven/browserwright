@@ -27,6 +27,7 @@ from fractions import Fraction
 from typing import Any
 
 _CONTEXTS: weakref.WeakSet[Any] = weakref.WeakSet()
+_CONTEXT_DEFAULTS: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictionary()
 _SCROLL_CONTEXTS: weakref.WeakSet[Any] = weakref.WeakSet()
 _POINTERS: weakref.WeakKeyDictionary[Any, tuple[float, float]] = weakref.WeakKeyDictionary()
 _BUTTONS: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
@@ -130,8 +131,13 @@ _SHIFT_KEYS = dict(zip('~!@#$%^&*()_+{}|:"<>?', (
 
 
 def _enabled(page: Any, human: bool | None) -> bool:
-    return (page.context in _CONTEXTS and human is not False
-            and os.environ.get("BW_HUMAN_INPUT", "1").lower() not in {"0", "false", "off"})
+    if page.context not in _CONTEXTS or human is False:
+        return False
+    if os.environ.get("BW_HUMAN_INPUT", "1").lower() in {"0", "false", "off"}:
+        return False
+    if human is True:
+        return True
+    return _CONTEXT_DEFAULTS.get(page.context, True)
 
 
 class _Budget:
@@ -634,16 +640,30 @@ def _register_scroll_engine(context: Any) -> None:
                                {'selectorEngine': engine}))
 
 
-def install_human_input(context: Any) -> None:
-    """Register the executor context and patch its sync API input methods."""
+def _ensure_scroll_engine(context: Any) -> None:
+    if context not in _SCROLL_CONTEXTS:
+        _register_scroll_engine(context)
+        _SCROLL_CONTEXTS.add(context)
+
+
+def install_human_input(context: Any, *, enabled: bool = True) -> None:
+    """Register the executor context and patch its sync API input methods.
+
+    When ``enabled=False`` (e.g. a session created with ``--no-human-input``),
+    the sync methods still accept the ``human=`` keyword and default to native
+    Playwright input. The scroll selector engine is still registered on the
+    context up front (one cheap protocol call per executor) because Playwright
+    only attaches selector engines to documents created after registration —
+    skipping it would break an explicit ``human=True`` call on an already-loaded
+    page.
+    """
     global _INSTALLED
     from playwright.sync_api import BrowserContext, Frame, Locator, Mouse, Page
     if not isinstance(context, BrowserContext):
         return
-    if context not in _SCROLL_CONTEXTS:
-        _register_scroll_engine(context)
-        _SCROLL_CONTEXTS.add(context)
+    _ensure_scroll_engine(context)
     _CONTEXTS.add(context)
+    _CONTEXT_DEFAULTS[context] = bool(enabled)
     if _INSTALLED:
         return
     _INSTALLED = True
