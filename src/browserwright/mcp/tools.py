@@ -112,7 +112,14 @@ TOOL_METADATA: list[dict[str, Any]] = [
                 },
                 "reuse": {
                     "type": "boolean",
-                    "description": "Reuse the latest healthy/recoverable session matching backend and name.",
+                    "description": "Reuse the latest healthy/recoverable session matching backend, name, and human_input.",
+                },
+                "human_input": {
+                    "type": "boolean",
+                    "description": (
+                        "Use simulated human-like pointer/keyboard input (default true). "
+                        "Set false for fast native input on local/internal pages."
+                    ),
                 },
             },
             "required": ["backend", "name"],
@@ -121,6 +128,7 @@ TOOL_METADATA: list[dict[str, Any]] = [
             "session_id": {"type": "string"},
             "backend": {"type": "string"},
             "name": {"type": "string"},
+            "human_input": {"type": "boolean"},
             "reused": {"type": "boolean"},
             "daemon_up": {"type": "boolean"},
             "daemon_detail": {"type": "string"},

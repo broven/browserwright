@@ -21,7 +21,9 @@ def resolve_session(session_id: Optional[str] = None) -> dict:
     rec = reg.get(sid)
     if rec is None:
         raise NoSession(f"unknown session id {sid!r} (not in ledger).")
-    reg.touch(sid)
+    updated = reg.touch(sid)
+    if isinstance(updated, dict):
+        return updated
     return rec
 
 

@@ -371,8 +371,15 @@ def _run_request_on_executor(
     # Session idle is "time since the last user/agent instruction", not
     # executor process liveness. Touch before contacting the executor so a
     # wedged or long-running executor cannot prevent the durable idle clock
-    # from reflecting that a new instruction arrived.
-    reg.touch(sid)
+    # from reflecting that a new instruction arrived. Skip a redundant lock +
+    # full-file rewrite when resolve_session already bumped this record moments
+    # ago.
+    rec = getattr(sess, "session_record", None)
+    last_seen = rec.get("last_seen") if isinstance(rec, dict) else None
+    if not (isinstance(last_seen, (int, float)) and (time.time() - last_seen) < 1.0):
+        updated = reg.touch(sid)
+        if isinstance(updated, dict) and isinstance(rec, dict):
+            rec["last_seen"] = updated.get("last_seen", time.time())
     # One absolute deadline for the pre-request work (ADR-0014): the retries in
     # `_ensure_executor_lease` / `_connect` are inner waits, so they are capped
     # by what the caller's `timeout_ms` leaves rather than by their own budget.

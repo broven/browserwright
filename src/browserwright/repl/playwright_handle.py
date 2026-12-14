@@ -71,6 +71,11 @@ def _page_bind_timeout_s() -> float:
 #: The bind budget when nothing overrides it. Tests monkeypatch this name.
 _PAGE_BIND_TIMEOUT_S = 10.0
 _PAGE_BIND_POLL_INTERVAL_S = 0.05
+#: Cap each ``expect_page`` event-pump slice so a page that arrived just before
+#: arming (or whose initial readiness probe transiently failed) is re-checked
+#: promptly instead of stalling the entire bind budget waiting for a second page
+#: event that will never arrive.
+_PAGE_BIND_PUMP_SLICE_S = 0.25
 
 
 class FacadeUnavailable(BrowserwrightError):
@@ -486,13 +491,19 @@ def _wait_for_target_page(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
-        # Pump the sync event loop: ``context.pages`` is a Python-side cache
-        # fed by the "page" channel event, which playwright's sync API only
-        # delivers while a sync call is in flight (issue #30). Without the
-        # pump, an announce that lands mid-wait leaves the event queued, the
-        # cache empty, and this loop polling nothing until PageBindTimeout.
-        _pump_page_events(context, timeout=remaining)
-        time.sleep(min(_PAGE_BIND_POLL_INTERVAL_S, remaining))
+        # Pump the sync event loop in bounded slices: ``context.pages`` is a
+        # Python-side cache fed by the "page" channel event, which playwright's
+        # sync API only delivers while a sync call is in flight (issue #30).
+        # Bounding each slice prevents ``expect_page`` from consuming the whole
+        # bind budget when the page already landed right before arming (or when
+        # ``_page_responds`` transiently failed during initial target setup).
+        pump_budget = min(remaining, _PAGE_BIND_PUMP_SLICE_S)
+        t0 = time.monotonic()
+        _pump_page_events(context, timeout=pump_budget)
+        elapsed = time.monotonic() - t0
+        left = deadline - time.monotonic()
+        if left > 0 and elapsed < _PAGE_BIND_POLL_INTERVAL_S:
+            time.sleep(min(_PAGE_BIND_POLL_INTERVAL_S - elapsed, left))
 
 
 def _pump_page_events(context: Any, *, timeout: float) -> None:

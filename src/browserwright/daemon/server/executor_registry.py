@@ -406,6 +406,7 @@ class ExecutorRegistry:
         `ensureExecutor` control-plane RPC well under the daemon keepalive
         window. We still detect a child that dies before binding."""
         deadline = time.monotonic() + _SPAWN_READY_TIMEOUT_S
+        delay = 0.015
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise RuntimeError(
@@ -417,7 +418,8 @@ class ExecutorRegistry:
                 executor_id is None or record.get("executor_id") == executor_id
             ):
                 return str(record["sock"])
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(delay)
+            delay = min(0.05, delay * 1.5)
         raise RuntimeError(
             f"executor for session {session_id!r} never became ready")
 
