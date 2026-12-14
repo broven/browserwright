@@ -1,0 +1,3 @@
+runtime = "sandbox"
+size = "4C8G"
+note = "需启动 Chromium 与扩展跑浏览器 E2E，默认 sandbox 4C8G"
