@@ -116,8 +116,14 @@ browserwright -s "$sid" --env PATH -e 'run_task("local.example/build")'
 translate paths or make a client-machine executable available to a daemon on a
 different host. No variable, including `PATH`, is selected by default.
 
-The same mechanism forwards credentials injected into the short-lived CLI
-process by a secret broker:
+For agents, prefer the Secretary HTTP MCP tools over any local secret CLI:
+`secret_http` makes server-side HTTP calls with `{{field}}` templates (host-bound
+Grants, auto-scrubbed responses, no plaintext in context), and
+`secret_proxy_lease` issues a fake `sec_ph_...` placeholder plus a
+`/p/<lease_id>` proxy URL for local tools that must use the credential. Use the
+`approved-secret exec` local-shell form below only when the runtime actually
+invokes a local shell command outside MCP and needs the value forwarded into the
+short-lived CLI process:
 
 ```bash
 approved-secret exec \

@@ -92,18 +92,32 @@ real browser (end-user supplied, not needed to develop or test):
 | `BD_PORT` / `BD_BACKEND` | Targeting a specific daemon port / backend (e.g. `rdp` with an isolated profile) |
 | `BD_CDP_WS` / `BD_CDP_URL` | Binding the `env` backend to an externally-owned browser's CDP endpoint |
 
-If a future task introduces a *required* secret, wire it through the
-approved-secret broker rather than any plaintext file: the owner stores the real
-value in Bitwarden, the task wraps its command as
+If a future task introduces a *required* secret, wire it through the Secretary
+service rather than any plaintext file: the owner stores the real value in
+Bitwarden (the Secretary vault) and adds a row to the table above.
+
+**Primary path for Code Agents: Secretary native Streamable HTTP MCP
+(`POST /mcp`, per-client Bearer auth, zero plaintext in/out).** Use:
+
+- `secret_list` — search the vault catalog (names / notes / field presence only)
+- `secret_ask_owner` — create a vault item with Owner-supplied fields via a one-time Entry Form link (no plaintext passes through the agent)
+- `secret_http` — server-side HTTP/REST calls with `{{field}}` templates in
+  headers, query, or body; Grants bind to the target host and the response
+  is auto-scrubbed, so plaintext never enters the agent context
+- `secret_proxy_lease` / `secret_proxy_revoke` — issue fake `sec_ph_...`
+  placeholders plus a `/p/<lease_id>` proxy URL for local tools that need
+  credentials
+- `env_caps`, `env_open`, `env_grant`, `env_exec`, `env_status`, `env_close` —
+  ephemeral privileged k3s bastion when a task needs elevated host access
+
+For non-MCP local scripts / shells, fall back to the `approved-secret` CLI:
 
 ```bash
 approved-secret exec '<Bitwarden entry>' password=SOME_ENV -- <cmd>
 ```
 
-(which prompts for approval on the owner's phone and injects the value into that
-one child process only), and the entry gets a row in the table above. See the
-global `use-approved-secrets` skill for the full command contract. Today none is
-needed.
+It prompts for approval on the owner's phone and injects the value into that one
+child process only. Today no secret is needed for this repo.
 
 ## Project skill note
 
