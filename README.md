@@ -18,10 +18,10 @@ One installable package, two CLIs that work together:
 └── docs/                     deeper docs (architecture.md, daemon.md, session-workspaces.md, …)
 ```
 
-Contributing or hacking on this repo? Start at **[AGENTS.md](AGENTS.md)** — it
-points to [ONBOARD.md](ONBOARD.md) (clone → install → test loop),
-[docs/architecture.md](docs/architecture.md) (architecture orientation),
-[TESTING.md](TESTING.md) (test-suite map), and [RELEASING.md](RELEASING.md)
+Contributing or hacking on this repo? Start at **[AGENTS.md](https://github.com/broven/browserwright/blob/main/AGENTS.md)** — it
+points to [ONBOARD.md](https://github.com/broven/browserwright/blob/main/ONBOARD.md) (clone → install → test loop),
+[docs/architecture.md](https://github.com/broven/browserwright/blob/main/docs/architecture.md) (architecture orientation),
+[TESTING.md](https://github.com/broven/browserwright/blob/main/TESTING.md) (test-suite map), and [RELEASING.md](https://github.com/broven/browserwright/blob/main/RELEASING.md)
 (releases + updating the global install). This README covers the end-user path
 only.
 
@@ -122,7 +122,7 @@ browserwright-daemon serve
 
 Cutting a release, updating a machine's global install (`mise run
 upgrade-global`), the extension reload flow, and the dev-link workflow are all
-documented in **[RELEASING.md](RELEASING.md)** and **[ONBOARD.md](ONBOARD.md)**.
+documented in **[RELEASING.md](https://github.com/broven/browserwright/blob/main/RELEASING.md)** and **[ONBOARD.md](https://github.com/broven/browserwright/blob/main/ONBOARD.md)**.
 
 ## Smoke test
 
@@ -147,11 +147,11 @@ Clean up: `kill <pid>` (the `launch-chrome --json` output includes the pid).
 
 ### Sessions: create once, pass everywhere
 
-A **session** is the isolation key that lets multiple agents drive browsers without colliding. Create one, then every later call carries its id (via `--session` or `BD_SESSION`):
+A **session** is the isolation key that lets multiple agents drive browsers without colliding. Create one, then pass its ID to the commands that use it:
 
 ```bash
-sid=$(browserwright session new --backend=extension)
-BD_SESSION=$sid browserwright <<'PY'
+sid=$(browserwright session new --backend=extension --name=demo)
+browserwright -s "$sid" --code-stdin <<'PY'
 page.goto("https://news.ycombinator.com", wait_until="load")
 print(page.title())
 PY
@@ -159,7 +159,7 @@ browserwright whoami --session=$sid
 browserwright session end --session=$sid
 ```
 
-A bare heredoc with no session/`BD_PORT` context exits 2 with guidance — the daemon is never silently shared.
+Pass both the session ID and `--code-stdin` when submitting an inline script.
 
 One global daemon serves every session (one TCP endpoint, default `http://127.0.0.1:19990`; no per-instance name). The session's backend is fixed at `session new` and never changes. On `extension` the session's "browser" is a Chrome **tab group** (named after the session) inside the user's real Chrome; `session end` closes the whole group. On `cdp` the daemon launches and owns a dedicated, isolated Chrome (profile `bs-s<id>`) that dies with the session. **Isolation caveat:** cdp sessions get isolated profiles (separate cookies/storage), but extension tab groups isolate only the *tab set* — all extension sessions share the user's one profile, so they share cookies/login/origin storage with each other and with the user.
 
@@ -167,7 +167,7 @@ One global daemon serves every session (one TCP endpoint, default `http://127.0.
 
 ```bash
 # (a) Inline heredoc — one-off scripts; drive the injected Playwright `page`
-BD_SESSION=$sid browserwright <<'PY'
+browserwright -s "$sid" --code-stdin <<'PY'
 page.goto("https://news.ycombinator.com", wait_until="load")
 print(page.title())
 print(snapshot())          # [ref=eN] aria tree → page.locator("aria-ref=eN")
@@ -189,12 +189,6 @@ browserwright task wikipedia.org/lookup --title="Wikipedia"
 | Externally-owned CDP endpoint (anti-detect / cloud browser) | `cdp` attach | `browserwright session new --backend=cdp --attach=ws://… --name=…` (attach-owned — never closed on `session end`). Repeat for as many profiles as you need; one daemon serves them all |
 
 Interactive wizard: `browserwright install` — walks the decision tree and writes your pick.
-
-**Scaling `env` to N profiles:** one daemon has one shared upstream, so drive N
-external profiles with N isolated daemons — each with its own `XDG_RUNTIME_DIR`,
-its own `--facade-port` (the endpoint, and the thing clients address with
-`BW_DAEMON_URL`), and `BD_CDP_WS`, one `env` session apiece.
-See [docs/session-workspaces.md](docs/session-workspaces.md) §"Env Backend".
 
 **Driving this machine's browser from another machine (ADR-0011):** the daemon
 serves one TCP endpoint (default `127.0.0.1:19990`) carrying every client-facing
@@ -241,6 +235,27 @@ can only see and operate the tabs in that group; the group is created on first
 use, closed when the connection drops (ws heartbeat + 15-min orphan reaper),
 and never reused across connections. Add `?label=` so the group title tells
 you who owns it: `connect_over_cdp("ws://<tailnet-ip>:19990/cdp?label=hermes")`.
+
+### Attach to a hosted Chrome
+
+With the local daemon running, set `CDP_URL` to the full browser-level WebSocket
+URL from a browser you control. For example, generate an authenticated
+`wss://` endpoint using [Cloudbrowser's CDP connection
+guide](https://cloudbrowser.tv/docs/connections). Keep that URL private.
+
+```bash
+sid=$(browserwright session new --backend=cdp --attach="$CDP_URL" --name=hosted-smoke)
+browserwright -s "$sid" --code-stdin <<'PYCODE'
+page.goto("data:text/html,%3Ctitle%3EHosted%20CDP%3C/title%3E")
+print(page.title())
+PYCODE
+browserwright session end --session="$sid"
+```
+
+This opens a tab in the browser's default profile and prints `Hosted CDP`.
+Each attached session manages the tabs it opens. Those sessions share the
+profile's cookies and storage. Ending a session closes its tabs and leaves the
+browser and its other tabs running. See [external browser ownership](https://github.com/broven/browserwright/blob/main/docs/session-workspaces.md#attaching-an-external-browser).
 
 ### Userscripts
 
@@ -320,4 +335,4 @@ rm -rf ~/.cache/browserwright-daemon ~/.browserwright
 
 ## License
 
-[GNU AGPL-3.0](LICENSE) — copyleft: modifications must stay open source, including when offered as a network service. If you build on this code, your derivative must be AGPL too. See [LICENSE](LICENSE) for the full terms.
+[GNU AGPL-3.0](https://github.com/broven/browserwright/blob/main/LICENSE) — copyleft: modifications must stay open source, including when offered as a network service. If you build on this code, your derivative must be AGPL too. See [LICENSE](https://github.com/broven/browserwright/blob/main/LICENSE) for the full terms.
